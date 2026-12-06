@@ -119,6 +119,7 @@ async function fixture(options = {}) {
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`)
           res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
         }
+        res.write('data: [DONE]\n\n')
         res.end()
       })
     })

@@ -18,4 +18,3 @@
 ╰──────────────────────────────────────────────╯
 esc interrupt ↑↓ select   Enter confirm   Esc ca
 /workspace/project                              
- 

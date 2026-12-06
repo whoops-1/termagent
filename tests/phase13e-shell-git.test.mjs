@@ -41,7 +41,7 @@ test('13E: foreground bash records durable output and completed termination', as
     const stored = await fs.readFile(result.metadata.shell.outputPath, 'utf8')
     assert.match(stored, /shell-ok/)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -54,7 +54,7 @@ test('13E: nonzero exits are distinguished from successful completion', async ()
     assert.equal(result.metadata.shell.status, 'nonzero')
     assert.equal(result.metadata.shell.exitCode, 7)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -71,7 +71,7 @@ test('13E: timeout terminates a foreground process distinctly', async () => {
     const task = await manager.get(result.metadata.shell.taskId)
     assert.equal(task.timeoutMs, 50)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -93,7 +93,7 @@ test('13E: explicit background execution returns immediately and settles durably
     assert.ok(await fs.stat(done.outputPath))
     assert.ok((await manager.history(id)).some((event) => event.type === 'completed'))
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -115,7 +115,7 @@ test('13E: long-running foreground bash auto-promotes after the configured budge
   } finally {
     if (previous === undefined) delete process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS
     else process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS = previous
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -135,7 +135,7 @@ test('13E: abort cancels the shell and records cancelled termination', async () 
     assert.equal(task.status, 'cancelled')
     assert.equal(task.termination, 'cancelled')
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 test('13E: stderr-only commands remain visible in durable output', async () => {
@@ -148,7 +148,7 @@ test('13E: stderr-only commands remain visible in durable output', async () => {
     assert.match(result.output, /stderr-only/)
     assert.match(await fs.readFile(result.metadata.shell.outputPath, 'utf8'), /stderr-only/)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -170,7 +170,7 @@ test('13E: prompt-like output is flagged as likely interactive', async () => {
     assert.equal(result.termination, 'timeout')
     assert.equal(result.interactiveLikely, true)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -200,7 +200,7 @@ test('13E: cancellation removes the managed shell process', async () => {
       try { process.kill(task.pid, 0); resolve(true) } catch { resolve(false) }
     }), false)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -221,7 +221,7 @@ test('13E: git tool blocks destructive operations while allowing ordinary status
     const git = getTool(tools, 'git')
     await assert.rejects(() => git.execute({ args: ['reset', '--hard', 'HEAD'] }, ctx(root)), /destructive git/i)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 test('13E: excessive background output is terminated with an explicit output-limit state', async () => {
@@ -243,7 +243,7 @@ test('13E: excessive background output is terminated with an explicit output-lim
     assert.equal(result.termination, 'output-limit')
     assert.ok(result.outputBytes > 65536)
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -257,6 +257,6 @@ test('13E: git arguments are shell-quoted so metacharacters remain literal', asy
     assert.equal(await fs.stat(path.join(root, 'SHOULD_NOT_EXIST')).then(() => true, () => false), false)
     assert.equal(result.metadata.git.status, 'nonzero')
   } finally {
-    await fs.rm(root, { recursive: true, force: true })
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })

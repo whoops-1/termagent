@@ -113,6 +113,9 @@ test('use_skill refuses model-disabled and non-user-invocable skills as requeste
     await withHome(home, async () => {
       await assert.rejects(loadSkill(project, 'hidden', { requireUserInvocable: true }), /cannot be invoked directly/i)
       await assert.rejects(loadSkill(project, 'model-off'), /disabled for model invocation/i)
+      const humanLoaded = await loadSkill(project, 'model-off', { requireUserInvocable: true })
+      assert.equal(humanLoaded.descriptor.userInvocable, true)
+      assert.equal(humanLoaded.descriptor.disableModelInvocation, true)
     })
   } finally { await rm(home, { recursive: true, force: true }); await rm(project, { recursive: true, force: true }) }
 })
@@ -148,6 +151,10 @@ test('agent performs initial user-input discovery without loading unrelated bodi
       const provider = mockProvider([{ text: 'done', check(messages) {
         const system = messages.find(m => m.role === 'system')?.content || ''
         assert.match(system, /deploy/)
+        // A lexical miss must not hide another skill's description from the model.
+        assert.match(system, /database/)
+        assert.match(system, /Available skills/)
+        assert.match(system, /call the skill tool with its exact ID/i)
         assert.doesNotMatch(system, /DEPLOY_BODY/)
         assert.doesNotMatch(system, /DB_BODY/)
       } }])
@@ -281,8 +288,12 @@ test('repeated identical use_skill calls are bounded by the existing loop guard'
       }
       const agent = new Agent(provider, registry, store, 0)
       await agent.run({ sessionId: session.id, messages: [], cwd: project, instructions: 'test', prompt: 'repeat the skill' })
-      assert.equal(provider.calls, 4)
-      assert.equal((await store.load(session.id)).events.some(e => e.type === 'skill.skip' && /loop/i.test(e.data.reason || '')), false)
+      const persisted = await store.load(session.id)
+      assert.equal(provider.calls, 33)
+      const toolMessages = persisted.messages.filter(message => message.role === 'tool')
+      assert.equal(toolMessages.length, 33)
+      assert.match(toolMessages.map(message => message.content).join('\n'), /same use_skill call was requested 32 times/i)
+      assert.equal(persisted.events.some(e => e.type === 'skill.skip' && /loop/i.test(e.data.reason || '')), false)
     })
   } finally { await rm(home, { recursive: true, force: true }); await rm(project, { recursive: true, force: true }) }
 })
@@ -297,6 +308,7 @@ test('CLI /skill performs exact explicit invocation and suppresses discovery fro
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'skill executed' } }] }) + '\n\n')
       res.write('data: ' + JSON.stringify({ choices: [{ finish_reason: 'stop', delta: {} }] }) + '\n\n')
+      res.write('data: [DONE]\n\n')
       res.end()
     })
   })
@@ -311,6 +323,60 @@ test('CLI /skill performs exact explicit invocation and suppresses discovery fro
     const system = String(requests[0].messages?.[0]?.content || '')
     assert.match(system, /Explicitly loaded skill: pr-review/)
     assert.match(system, /EXPLICIT_SKILL_MARKER/)
+    assert.match(system, /automatic skill discovery suppressed/i)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    await rm(home, { recursive: true, force: true })
+    await rm(project, { recursive: true, force: true })
+  }
+})
+
+test('CLI registers user-invocable skills as direct slash commands with arguments', async () => {
+  const { home, project } = await makeProject()
+  const requests = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      requests.push(JSON.parse(body))
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'direct skill executed' } }] }) + '\n\n')
+      res.write('data: ' + JSON.stringify({ choices: [{ finish_reason: 'stop', delta: {} }] }) + '\n\n')
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  try {
+    const skillDir = await writeSkill(path.join(project, '.opencode', 'skills'), 'unslop', [
+      '---',
+      'description: Improve UI quality',
+      'argument-hint: <prompt/user message>',
+      'arguments: [target, refinement]',
+      'allowed-tools: [read_file]',
+      'disable-model-invocation: true',
+      '---',
+      'Apply the following changes: $ARGUMENTS',
+      'Target: $target',
+      'Refinement: $refinement',
+      'First: $1',
+      'Indexed: $ARGUMENTS[1]',
+      'Skill directory: ${CLAUDE_SKILL_DIR}',
+    ].join('\n'))
+    await new Promise(resolve => server.listen(0, resolve))
+    const port = server.address().port
+    const result = await runCli(project, { HOME: home, TERMAGENT_API_KEY: 'test', TERMAGENT_BASE_URL: `http://127.0.0.1:${port}`, TERMAGENT_MODEL: 'mock', TERMAGENT_APPROVALS: 'auto' }, '/unslop \"navigation menu\" \"improve contrast\"\n/quit\n')
+    assert.equal(result.code, 0, result.err)
+    assert.match(result.out, /direct skill executed/)
+    assert.equal(requests.length, 1)
+    assert.deepEqual((requests[0].tools || []).map(tool => tool.function?.name).filter(Boolean), ['read_file'])
+    const system = String(requests[0].messages?.[0]?.content || '')
+    assert.match(system, /Explicitly loaded skill: unslop/)
+    assert.match(system, /Apply the following changes: \"navigation menu\" \"improve contrast\"/)
+    assert.match(system, /Target: navigation menu/)
+    assert.match(system, /Refinement: improve contrast/)
+    assert.match(system, /First: navigation menu/)
+    assert.match(system, /Indexed: improve contrast/)
+    assert.match(system, new RegExp(skillDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     assert.match(system, /automatic skill discovery suppressed/i)
   } finally {
     await new Promise(resolve => server.close(resolve))

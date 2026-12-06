@@ -213,12 +213,19 @@ function substitutePluginVars(value: string, root: string): string {
 }
 
 function parseMcpServer(value: any, plugin: PluginProvenance, name: string): PluginMCPServer | null {
-  if (!value || typeof value !== 'object') return null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  if (value.roots !== undefined && typeof value.roots !== 'boolean') return null
+  const type = value.type === 'http' || value.type === 'remote' || value.type === 'streamable-http' ? value.type : 'stdio'
   const command = typeof value.command === 'string' ? value.command.trim() : ''
-  if (!command) return null
+  const url = typeof value.url === 'string' ? substitutePluginVars(value.url, plugin.installPath) : undefined
+  if (type === 'stdio' && !command) return null
+  if (type !== 'stdio' && !url) return null
   const args = Array.isArray(value.args) ? value.args.map((x:any)=>substitutePluginVars(String(x),plugin.installPath)) : undefined
   const env = value.env && typeof value.env === 'object' ? Object.fromEntries(Object.entries(value.env).map(([k,v])=>[k,substitutePluginVars(String(v),plugin.installPath)])) : undefined
-  return {command, args, env, pluginId:plugin.pluginId, pluginName:plugin.pluginName, marketplace:plugin.marketplace, serverName:name}
+  const headers = value.headers && typeof value.headers === 'object' ? Object.fromEntries(Object.entries(value.headers).map(([k,v])=>[k,substitutePluginVars(String(v),plugin.installPath)])) : undefined
+  const cwd = typeof value.cwd === 'string' ? substitutePluginVars(value.cwd, plugin.installPath) : undefined
+  const timeoutFields = Object.fromEntries(['startupTimeoutMs', 'requestTimeoutMs', 'toolTimeoutMs'].flatMap(key => Number.isSafeInteger(value[key]) && value[key] > 0 ? [[key, value[key]]] : []))
+  return {type, ...(command ? {command} : {}), ...(url ? {url} : {}), args, env, headers, ...(cwd ? {cwd} : {}), ...(typeof value.roots === 'boolean' ? {roots:value.roots} : {}), ...timeoutFields, pluginId:plugin.pluginId, pluginName:plugin.pluginName, marketplace:plugin.marketplace, serverName:name}
 }
 
 async function loadMcp(root: string, manifest: PluginManifest, plugin: PluginProvenance, errors: PluginComponentLoadResult['errors']): Promise<Record<string,PluginMCPServer>> {

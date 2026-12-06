@@ -183,10 +183,12 @@ function createOpenAiServer() {
   return server
 }
 
-test('13N-F retry delay honors Retry-After and deterministic jitter', () => {
+test('13N-F retry delay treats Retry-After as a bounded minimum and keeps deterministic jitter', () => {
   assert.equal(retryDelay(1, undefined, 0), 500)
   assert.equal(retryDelay(2, undefined, 0), 1000)
-  assert.equal(retryDelay(2, 275, 1), 275)
+  assert.equal(retryDelay(2, 275, 1), 1100)
+  assert.equal(retryDelay(1, 60_000, 0), 60_000)
+  assert.equal(retryDelay(1, 20 * 60_000, 0), 15 * 60_000)
 })
 
 test('13N-F retry backoff is cancellation-aware', async () => {

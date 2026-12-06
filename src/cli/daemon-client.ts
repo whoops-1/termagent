@@ -8,8 +8,10 @@ import type { EventEnvelope, InteractionRequestState, PermissionRequestState, Qu
 import { loadThemeCatalog } from '../design-system/theme.js'
 import { loadTerminalDeviceCredential, removeTerminalDeviceCredential, saveTerminalDeviceCredential } from './daemon-credentials.js'
 import { banner } from './renderer.js'
-import { PromptEditor, defaultCompletionItems } from './input.js'
+import { PromptEditor, defaultCompletionItems, type CompletionItem } from './input.js'
+import { connectProviderProfile, listProviderConnectProfiles, providerConnectMethodLabel, resolveProviderConnectMethod, type ProviderConnectMethod } from './provider-connect.js'
 import { TerminalUI } from './ui.js'
+import { parseSkillArguments } from '../skills/arguments.js'
 import type { DiffResult } from '../diff/render.js'
 import { readDaemonOwner, type DaemonOwnerPublicInfo } from '../server/daemon-owner.js'
 import type { QuestionPrompt } from '../tools/types.js'
@@ -112,7 +114,31 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
   const cfg = await loadConfig(cwd)
   const themes = await loadThemeCatalog(cwd)
   const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY)
-  const commands = ['help', 'status', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'quit', 'exit']
+  const [{ skills: availableSkills }, initialMcpPrompts] = await Promise.all([
+    client.listSkills(),
+    client.listMCPPromptCommands().catch(() => ({ commands: [] as import('../protocol/api.js').MCPPromptCommandSummary[] })),
+  ])
+  const userSkillCommands = availableSkills.filter(skill => skill.userInvocable && skill.commandName)
+  const skillCommandByName = new Map(userSkillCommands.map(skill => [skill.commandName!, skill]))
+  const mcpPromptByName = new Map(initialMcpPrompts.commands.map(command => [command.name.toLowerCase(), command]))
+  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'mcp', 'skill', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
+  const commands = [...baseCommands, ...initialMcpPrompts.commands.map(command => command.name)]
+  let commandCompletionProvider = defaultCompletionItems([
+    ...baseCommands.filter(name => !userSkillCommands.some(skill => skill.commandName === name)),
+    ...userSkillCommands.map(skill => ({ name: skill.commandName!, description: skill.description, argumentHint: skill.argumentHint })),
+    ...initialMcpPrompts.commands.map(command => ({ name: command.name, description: command.description, argumentHint: command.argumentHint })),
+  ], [], cwd)
+  const refreshMcpPromptCommands = async () => {
+    const result = await client.listMCPPromptCommands()
+    mcpPromptByName.clear()
+    for (const command of result.commands) mcpPromptByName.set(command.name.toLowerCase(), command)
+    commands.splice(0, commands.length, ...baseCommands, ...result.commands.map(command => command.name))
+    commandCompletionProvider = defaultCompletionItems([
+      ...baseCommands.filter(name => !userSkillCommands.some(skill => skill.commandName === name)),
+      ...userSkillCommands.map(skill => ({ name: skill.commandName!, description: skill.description, argumentHint: skill.argumentHint })),
+      ...result.commands.map(command => ({ name: command.name, description: command.description, argumentHint: command.argumentHint })),
+    ], [], cwd)
+  }
   let editor!: PromptEditor
   let ui: TerminalUI | null = null
   let session: SessionMeta
@@ -384,6 +410,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       case 'session.turn.interrupted':
         endTurn()
         void syncSnapshot(false).catch(() => undefined)
+        void refreshMcpPromptCommands().catch(() => undefined)
         break
       case 'session.permission.asked':
       case 'session.question.asked':
@@ -661,7 +688,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
     rows.forEach((item, index) => write(`${index + 1}. ${String(item.id || '').slice(0, 10)} · ${item.label || 'checkpoint'} · ${item.messageCount ?? 0} messages · ${item.ts ? new Date(item.ts).toLocaleString() : 'unknown time'}`))
   }
 
-  const submitPrompt = async (text: string, autonomous = false) => {
+  const submitPrompt = async (text: string, autonomous = false, skill?: string) => {
     const prompt = text.trim()
     if (!prompt) return
     if (editingQueuedId) {
@@ -673,7 +700,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       write(`Updated queued prompt ${id}.`)
       return
     }
-    const result = await client.enqueue(session.id, prompt, { mode, autonomous, ...(selectedAgent ? { agent: selectedAgent } : {}) })
+    const result = await client.enqueue(session.id, prompt, { mode, autonomous, ...(selectedAgent ? { agent: selectedAgent } : {}), ...(skill ? { skill } : {}) })
     editor.setValue('')
     await syncQueue()
     const queued = result.result as QueuedPrompt | undefined
@@ -686,15 +713,234 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
     try {
       if (!input.startsWith('/')) { await submitPrompt(input); return false }
       const [command, ...parts] = input.slice(1).split(/\s+/)
+      const commandName = (command || '').toLowerCase()
       const arg = parts.join(' ')
-      switch ((command || '').toLowerCase()) {
+      switch (commandName) {
         case 'quit': case 'exit': return true
         case 'help':
-          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /quit. Terminal and Web View share the daemon-owned execution.')
+          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
           return false
+        case 'mcp': {
+          const action = (parts.shift() || 'list').toLowerCase()
+          const name = parts.shift()
+          if (action === 'list') {
+            await refreshMcpPromptCommands().catch(() => undefined)
+            const result = await client.listMCPServers()
+            write(result.servers.length ? result.servers.map(server => `${server.name} · ${server.transport} · ${server.state} · ${server.toolCount} tool(s) · ${server.resourceCount || 0} resource(s) · ${server.promptCount || 0} prompt(s)${server.plugin ? ' · plugin' : ''}${server.error ? ` · ${server.error}` : ''}`).join('\n') : 'No MCP servers configured')
+            return false
+          }
+          if (action === 'add') {
+            if (!name || !parts.length) throw new Error('Usage: /mcp add <name> <json-config>')
+            const result = await client.addMCPServer(name, JSON.parse(parts.join(' ')))
+            await refreshMcpPromptCommands().catch(() => undefined)
+            write(`${result.server.name}: ${result.server.state} · ${result.server.toolCount} tool(s) · ${result.server.resourceCount || 0} resource(s) · ${result.server.promptCount || 0} prompt(s)${result.server.error ? ` · ${result.server.error}` : ''}`)
+            return false
+          }
+          if (!name) throw new Error(`Usage: /mcp ${action} <name>`)
+          if (action === 'remove') {
+            await client.removeMCPServer(name)
+            await refreshMcpPromptCommands().catch(() => undefined)
+            write(`Removed MCP server ${name}.`)
+            return false
+          }
+          let result
+          if (action === 'connect') result = await client.connectMCPServer(name)
+          else if (action === 'disconnect') result = await client.disconnectMCPServer(name)
+          else if (action === 'reconnect') result = await client.reconnectMCPServer(name)
+          else throw new Error('Usage: /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove]')
+          await refreshMcpPromptCommands().catch(() => undefined)
+          write(`${result.server.name}: ${result.server.state} · ${result.server.toolCount} tool(s) · ${result.server.resourceCount || 0} resource(s) · ${result.server.promptCount || 0} prompt(s)${result.server.error ? ` · ${result.server.error}` : ''}`)
+          return false
+        }
+        case 'skill': {
+          const skillId = parts.shift() || ''
+          if (!skillId) {
+            write(`Available skills: ${availableSkills.filter(skill => skill.userInvocable).map(skill => skill.id).join(', ') || '(none)'}`)
+            write('Usage: /skill <skill-id> [task arguments]')
+            return false
+          }
+          const skill = availableSkills.find(item => item.id === skillId || item.name === skillId)
+          if (!skill || !skill.userInvocable) throw new Error(`Skill is not available for direct user invocation: ${skillId}`)
+          const task = parts.join(' ').trim() || `Apply skill ${skill.id} to the current task and project.`
+          await submitPrompt(task, false, skill.id)
+          return false
+        }
         case 'status': {
           const [runtime, current] = await Promise.all([client.status(), client.getSessionStatus(session.id)])
           write(`Daemon ${owner.pid} · ${runtime.provider}:${runtime.model} · session ${session.id} · ${current.running ? 'running' : 'idle'} · seq ${current.sequence}`)
+          return false
+        }
+        case 'models': {
+          const mode = (parts[0] || '').toLowerCase()
+          if (mode === 'catalog') {
+            const args = parts.slice(1)
+            const refresh = args.includes('--refresh')
+            const filtered = args.filter(value => value !== '--refresh')
+            const searchAll = (filtered[0] || '').toLowerCase() === 'search'
+            const providerId = searchAll ? undefined : filtered[0]
+            const query = searchAll ? filtered.slice(1).join(' ') : filtered.slice(providerId ? 1 : 0).join(' ')
+            const result = providerId
+              ? await client.getPublicProviderCatalogModels(providerId, { ...(query ? { query } : {}), limit: 50, refresh })
+              : await client.getPublicProviderCatalog({ ...(query ? { query } : {}), limit: 50, refresh })
+            write(`models.dev · ${result.total} ${providerId ? 'models' : 'providers'} · ${result.cacheStatus}${result.stale ? ' [stale]' : ''}${result.warning ? ` · ${result.warning}` : ''}`)
+            if (providerId) {
+              for (const model of result.models || []) {
+                const limits = [model.contextWindow ? `context ${model.contextWindow.toLocaleString()}` : '', model.outputTokens ? `output ${model.outputTokens.toLocaleString()}` : ''].filter(Boolean)
+                const capabilities = Object.entries(model.capabilities || {}).filter(([, enabled]) => enabled === true).map(([name]) => name)
+                write(`  ${model.id} · ${model.name}${model.family ? ` · ${model.family}` : ''}${limits.length ? ` · ${limits.join(' / ')}` : ''}${capabilities.length ? ` · ${capabilities.join(', ')}` : ''}${model.matchingAdapterId ? ` · candidate ${model.matchingAdapterId}` : ' · no mapped adapter'}`)
+              }
+            } else {
+              for (const provider of result.providers || []) write(`  ${provider.id} · ${provider.name} · ${provider.modelCount} models · ${provider.matchingModelCount} candidate adapter matches${provider.matchingAdapterId ? ` · ${provider.matchingAdapterId}` : ''}`)
+            }
+            write('Catalog metadata only. It does not register providers, connect accounts or change the configured model.')
+            return false
+          }
+          if (mode !== 'discover') {
+            const current = await client.listModels()
+            write([`active: ${current.active.provider}:${current.active.model}`,
+              ...current.profiles.map(profile => `${profile.name}: ${profile.provider}:${profile.model}`),
+              'Usage: /models discover [profile] [--refresh] · /models catalog [search <text>|<provider-id> [model-search]]'].join('\n'))
+            return false
+          }
+          const args = parts.slice(1)
+          const refresh = args.includes('--refresh')
+          const supplied = args.find(value => value !== '--refresh')
+          const catalog = await client.listProviderProfiles()
+          let profileName = supplied || catalog.activeName
+          if (profileName && !catalog.profiles.some(profile => profile.name === profileName)) {
+            throw new Error(`Unknown provider profile: ${profileName}`)
+          }
+          if (!profileName) {
+            if (!interactive || !catalog.profiles.length) {
+              throw new Error('No saved provider profile is available. Save a provider profile first, then run /models discover.')
+            }
+            write('Choose a provider profile to discover models:')
+            editor.openRowPalette(catalog.profiles.map(profile => ({
+              id: `models:${profile.name}`,
+              label: profile.name,
+              value: profile.name,
+              detail: `${profile.provider} · ${profile.model}`,
+            })), 'palette')
+            const selected = await editor.read()
+            if (selected.type !== 'submit') { editor.closeCommandPalette(); return false }
+            profileName = selected.value
+          }
+          const controller = new AbortController()
+          const onSigint = () => controller.abort(new Error('Model discovery interrupted'))
+          process.once('SIGINT', onSigint)
+          try {
+            write(`Discovering models for ${profileName}…`)
+            const result = await client.discoverProviderModels(profileName, refresh, controller.signal)
+            write(`${result.models.length} models · ${result.adapterId} · ${result.cacheStatus}${result.warning ? ` · ${result.warning}` : ''}`)
+            for (const model of result.models.slice(0, 100)) {
+              const limits = [model.contextWindow ? `context ${model.contextWindow.toLocaleString()}` : '', model.maxOutputTokens ? `output ${model.maxOutputTokens.toLocaleString()}` : ''].filter(Boolean)
+              write(`  ${model.id}${model.label !== model.id ? ` · ${model.label}` : ''}${limits.length ? ` · ${limits.join(' / ')}` : ''}`)
+            }
+            if (result.models.length > 100) write(`  … ${result.models.length - 100} more models omitted from this terminal view`)
+          } finally {
+            process.off('SIGINT', onSigint)
+          }
+          return false
+        }
+        case 'provider': case 'connect': {
+          const subcommand = commandName === 'connect' ? 'connect' : (parts[0] || 'accounts').toLowerCase()
+          if (subcommand === 'connect') {
+            if (!interactive) { warn('Provider sign-in requires an interactive terminal. Run /connect in the TermAgent TUI.'); return false }
+            const args = commandName === 'connect' ? parts : parts.slice(1)
+            const catalog = await client.listProviderProfiles()
+            const choices = listProviderConnectProfiles(catalog)
+            if (!choices.length) {
+              write('No saved provider profile has a supported interactive authentication method (OAuth, device code, trusted command, or supported cloud identity). Configure one in the Web View Provider panel first.')
+              return false
+            }
+            const choose = async (message: string, rows: CompletionItem[]): Promise<string | undefined> => {
+              write(message)
+              editor.openRowPalette(rows, 'palette')
+              const selected = await editor.read()
+              if (selected.type !== 'submit') {
+                editor.closeCommandPalette()
+                return undefined
+              }
+              return selected.value
+            }
+            let selectedProfile = args[0]
+              ? choices.find(choice => choice.profile.name === args[0])
+              : undefined
+            if (args[0] && !selectedProfile) throw new Error(`No connectable provider profile named "${args[0]}" was found.`)
+            if (!selectedProfile) {
+              const profileName = await choose('Choose a provider profile to connect:', choices.map(choice => ({
+                id: `provider:${choice.profile.name}`,
+                label: choice.profile.name,
+                value: choice.profile.name,
+                detail: `${choice.descriptorLabel} · ${choice.methods.join(', ')}`,
+                badge: choice.profile.authMethod && choice.methods.includes(choice.profile.authMethod as ProviderConnectMethod) ? 'configured' : 'auth setup',
+              })))
+              if (!profileName) return false
+              selectedProfile = choices.find(choice => choice.profile.name === profileName)
+            }
+            if (!selectedProfile) return false
+            const explicitMethod = args[1]
+            let selectedMethod = explicitMethod && selectedProfile.methods.includes(explicitMethod as ProviderConnectMethod)
+              ? explicitMethod as ProviderConnectMethod
+              : undefined
+            if (explicitMethod && !selectedMethod) throw new Error(`Authentication method "${explicitMethod}" is not available for ${selectedProfile.profile.name}. Available: ${selectedProfile.methods.join(', ')}.`)
+            if (!selectedMethod && selectedProfile.methods.length === 1) selectedMethod = selectedProfile.methods[0]
+            if (!selectedMethod) {
+              const methodValue = await choose(`Choose an authentication method for ${selectedProfile.profile.name}:`, selectedProfile.methods.map(method => ({
+                id: `auth:${method}`,
+                label: providerConnectMethodLabel(method),
+                value: method,
+                badge: selectedProfile!.profile.authMethod === method ? 'configured' : undefined,
+              })))
+              const validMethod = resolveProviderConnectMethod(methodValue, selectedProfile.methods)
+              if (!validMethod) {
+                editor.closeCommandPalette()
+                warn('No valid authentication method was selected. Choose one of the listed methods.')
+                return false
+              }
+              selectedMethod = validMethod
+            }
+            const controller = new AbortController()
+            const onSigint = () => controller.abort(new Error('Interrupted by user'))
+            process.on('SIGINT', onSigint)
+            try {
+              await connectProviderProfile({
+                client,
+                profile: selectedProfile.profile,
+                method: selectedMethod,
+                io: {
+                  ask: async message => {
+                    write(message)
+                    const answer = await editor.read()
+                    return answer.type === 'submit' ? answer.value : undefined
+                  },
+                  write,
+                  setStatus: message => ui?.setStatus(message),
+                  clearStatus: () => ui?.clearStatus(),
+                  choose: (message, items) => choose(message, items.map(item => ({ id: item.id, label: item.label, value: item.value, detail: item.detail }))),
+                  signal: controller.signal,
+                },
+              })
+            } finally {
+              process.off('SIGINT', onSigint)
+            }
+            return false
+          }
+          if (subcommand === 'audit') {
+            const { events } = await client.listProviderCredentialAudit(undefined, 50)
+            if (!events.length) write('No provider credential audit events.')
+            else for (const item of [...events].reverse()) write(`${new Date(item.at).toLocaleString()} · ${item.action} · ${item.providerId} · account ${item.accountId} · ${item.actor.type}${item.actor.type === 'device' ? ` (${item.actor.id})` : ''}`)
+            return false
+          }
+          if (subcommand === 'accounts') {
+            const providerId = commandName === 'provider' ? parts.slice(1).join(' ').trim() : ''
+            const { accounts } = await client.listProviderCredentials(providerId || undefined)
+            if (!accounts.length) write('No provider credential accounts are stored.')
+            else for (const item of accounts) write(`${item.label} · ${item.providerId} · ${item.status} · ${item.type} · ${item.id}`)
+            write('Credentials are metadata-only here. Use the Web View Provider accounts panel for owner-approved changes; the standalone /provider editor manages active profiles.')
+            return false
+          }
+          warn('Usage: /provider accounts [provider-id] | /provider audit | /provider connect [profile] [oauth|device-code|command|cloud-identity] | /connect [profile] [oauth|device-code|command|cloud-identity]')
           return false
         }
         case 'sessions': {
@@ -849,7 +1095,33 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           write(result.revoked ? 'This terminal device has been revoked. Reconnect and pair it again to use the daemon.' : 'This terminal device was already revoked.')
           return true
         }
-        default: warn(`Unknown command: /${command}. Use /help.`); return false
+        default: {
+          const mcpPrompt = mcpPromptByName.get(commandName)
+          if (mcpPrompt) {
+            const values = parseSkillArguments(arg)
+            if (values.length > mcpPrompt.arguments.length) throw new Error(`Usage: /${mcpPrompt.name}${mcpPrompt.argumentHint ? ` ${mcpPrompt.argumentHint}` : ''}`)
+            const promptArguments: Record<string, string> = Object.create(null)
+            for (let index = 0; index < mcpPrompt.arguments.length; index++) {
+              const definition = mcpPrompt.arguments[index]!
+              const value = values[index]
+              if (value === undefined) {
+                if (definition.required) throw new Error(`Missing required MCP prompt argument: ${definition.name}`)
+                continue
+              }
+              promptArguments[definition.name] = value
+            }
+            const result = await client.getMCPPrompt(mcpPrompt.server, mcpPrompt.promptName, promptArguments)
+            await submitPrompt(result.prompt)
+            return false
+          }
+          const skill = skillCommandByName.get(commandName)
+          if (skill) {
+            const task = arg.trim() || `Apply skill ${skill.id} to the current task and project.`
+            await submitPrompt(task, false, skill.id)
+            return false
+          }
+          warn(`Unknown command: /${command}. Use /help.`); return false
+        }
       }
     } catch (error) {
       showError(error)
@@ -859,10 +1131,19 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
 
   editor = new PromptEditor({
     history: snapshot.state.messages.filter(message => message.role === 'user' && typeof message.content === 'string').map(message => message.content as string),
-    completions: defaultCompletionItems(commands, [], cwd),
+    completions: (value, cursor) => commandCompletionProvider(value, cursor),
     onChange: (value, cursor) => ui?.setInput(value, cursor),
     onMouse: event => { void ui?.handleMouse(event) },
     onScroll: delta => { if (delta <= -100000) ui?.scrollToTop(); else if (delta >= 100000) ui?.scrollToBottom(); else ui?.scroll(delta) },
+    onCompletion: state => ui?.setCompletion(state),
+    onShortcut: async name => {
+      if (name === 'thinking') ui?.openReasoningView()
+      else if (name === 'details') ui?.openLatestToolDetails()
+    },
+    keybinds: cfg.keybinds as any,
+    onEscape: () => ui?.interruptActiveTurn() ?? false,
+    onOverlayKey: async key => { await ui?.handleInputOverlayKey(key) },
+    isOverlayActive: () => Boolean(ui?.isInputOverlayActive()),
     isModalActive: () => Boolean(ui?.isPermissionActive() || ui?.isQuestionActive() || ui?.isInspectorActive()),
     onReadStateChange: active => ui?.setEditorReading(active),
   })

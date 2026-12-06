@@ -221,3 +221,40 @@ test('13N-E: legacy checkpoints without the LSP ledger field remain renderable',
   assert.match(rendered, /evidenceLedger=rev:0/)
   assert.doesNotMatch(rendered, /lsp:/)
 })
+
+test('13N-E: caller wait deadline returns a live pending snapshot and accepts late diagnostics', async () => {
+  const { LspDiagnosticTracker } = await import('../../dist/context/lsp-diagnostics.js')
+  const tracker = new LspDiagnosticTracker({ quiescenceMs: 10, minSettleMs: 10, waitBudgetMs: 25, lifecycleBudgetMs: 1_000 })
+  tracker.begin({ key: 'clangd:/repo/main.cpp', serverId: 'clangd', filePath: '/repo/main.cpp' })
+
+  const pending = await tracker.waitForSettled('clangd:/repo/main.cpp')
+  assert.equal(pending.status, 'running')
+  assert.match(pending.reason, /wait window 25ms expired/i)
+  assert.equal(tracker.get('clangd:/repo/main.cpp').status, 'running', 'a caller wait timeout must not become terminal tracker state')
+
+  tracker.publish('clangd:/repo/main.cpp', { diagnostics: [diagnostic('late C++ type error', 1)] })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const settled = tracker.status('clangd:/repo/main.cpp')
+  assert.equal(settled.status, 'failed')
+  assert.equal(settled.diagnostics[0].message, 'late C++ type error')
+})
+
+test('13N-E: late publications reopen timed-out diagnostic state but never reopen cancelled documents', async () => {
+  const { LspDiagnosticTracker } = await import('../../dist/context/lsp-diagnostics.js')
+  let now = 0
+  const tracker = new LspDiagnosticTracker({ quiescenceMs: 10, minSettleMs: 10, budgetMs: 50, now: () => now })
+  tracker.begin({ key: 'clangd:/repo/late.cpp', serverId: 'clangd', filePath: '/repo/late.cpp', startedAt: 0 })
+  now = 50
+  assert.equal(tracker.status('clangd:/repo/late.cpp').status, 'timed_out')
+  now = 60
+  const reopened = tracker.publish('clangd:/repo/late.cpp', { diagnostics: [diagnostic('late compiler error')] })
+  assert.equal(reopened.status, 'provisional')
+  assert.equal(reopened.startedAt, 60)
+  assert.equal(tracker.status('clangd:/repo/late.cpp', 80).status, 'failed')
+
+  tracker.begin({ key: 'clangd:/repo/closed.cpp', serverId: 'clangd', filePath: '/repo/closed.cpp', startedAt: 0 })
+  tracker.cancel('clangd:/repo/closed.cpp', 'document closed', 10)
+  const cancelled = tracker.publish('clangd:/repo/closed.cpp', { diagnostics: [diagnostic('must be ignored')] , timestamp: 20 })
+  assert.equal(cancelled.status, 'cancelled')
+  assert.deepEqual(cancelled.diagnostics, [])
+})

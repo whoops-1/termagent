@@ -170,7 +170,7 @@ test('13I Agent consumes parent notifications into the next turn and never rerea
     assert.ok(injected)
     assert.equal(String(injected.content).includes('HUGE RAW OUTPUT'),false)
     const loaded=await sessions.load(parent.id)
-    assert.equal(loaded.events.some(e=>e.type==='task.notification.consumed'&&e.data?.taskId===task.id),true)
+    assert.equal(loaded.events.some(e=>e.type==='message'&&e.data?.taskNotification?.taskId===task.id),true)
   } finally { await fs.rm(root,{recursive:true,force:true}) }
 })
 

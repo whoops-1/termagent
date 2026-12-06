@@ -37,7 +37,7 @@ test('13M-P4 semantic intervention escalates nudge -> constrain -> stop', async 
 
 test('13M-P4 meaningful progress clears semantic constraints', async () => {
   const { ToolLoopGuard } = await import('../../dist/agent/loop-guard.js')
-  const guard = new ToolLoopGuard({ semanticRepeatThreshold: 3 })
+  const guard = new ToolLoopGuard({ semanticNudgeThreshold: 1, semanticConstrainThreshold: 2, semanticRepeatThreshold: 3 })
   assert.equal(guard.observeNoProgressRound('same', false, [action()]).intervention, 'nudge')
   assert.equal(guard.observeNoProgressRound('same', false, [action()]).intervention, 'constrain')
   guard.observeNoProgressRound('changed', true, [action()])
@@ -47,7 +47,7 @@ test('13M-P4 meaningful progress clears semantic constraints', async () => {
 
 test('13M-P4 constrained exploration action still permits a genuinely different range or search', async () => {
   const { ToolLoopGuard } = await import('../../dist/agent/loop-guard.js')
-  const guard = new ToolLoopGuard({ semanticRepeatThreshold: 3 })
+  const guard = new ToolLoopGuard({ semanticNudgeThreshold: 1, semanticConstrainThreshold: 2, semanticRepeatThreshold: 3 })
   const first = action()
   guard.observeNoProgressRound('same', false, [first])
   guard.observeNoProgressRound('same', false, [action()])
@@ -71,10 +71,41 @@ test('13M-P4 semantic stop threshold is bounded for specialized agents', async (
   const { ToolLoopGuard } = await import('../../dist/agent/loop-guard.js')
   const guard = new ToolLoopGuard({ semanticRepeatThreshold: 1000 })
   let result
-  for (let i = 0; i < 12; i++) result = guard.observeNoProgressRound('same', false, [action()])
-  assert.equal(result?.count, 12)
+  for (let i = 0; i < 32; i++) result = guard.observeNoProgressRound('same', false, [action()])
+  assert.equal(result?.count, 32)
   assert.equal(result?.intervention, 'stop')
   assert.equal(result?.stop, true)
+})
+
+test('13M-P4 default semantic guard allows a long no-progress streak before stopping', async () => {
+  const { ToolLoopGuard } = await import('../../dist/agent/loop-guard.js')
+  const guard = new ToolLoopGuard()
+  let result
+  for (let index = 1; index <= 31; index++) result = guard.observeNoProgressRound('same-state', false)
+  assert.equal(result?.blocked, false)
+  assert.equal(result?.count, 31)
+  result = guard.observeNoProgressRound('same-state', false)
+  assert.equal(result?.blocked, true)
+  assert.equal(result?.count, 32)
+})
+
+test('13M-P4 Build-mode exploration nudges continue implementation instead of broad discovery', async () => {
+  const { explorationInterventionMessage } = await import('../../dist/agent/exploration-intervention.js')
+  const message = explorationInterventionMessage('nudge', [action()], {
+    version: 1, root: '/repo', discoveredFiles: [], reads: [], searches: [], symbols: [],
+    settledVerificationFacts: [], progressRevision: 0,
+  }, 8, { mode: 'build', workflowPhase: 'building' })
+  assert.match(message, /BUILD-MODE STRATEGY NUDGE/)
+  assert.match(message, /Do not broaden discovery or map the repository/)
+  assert.match(message, /next concrete implementation or verification step/)
+  assert.doesNotMatch(message, /Use repo_map/)
+  const constrained = explorationInterventionMessage('constrain', [action()], {
+    version: 1, root: '/repo', discoveredFiles: [], reads: [], searches: [], symbols: [],
+    settledVerificationFacts: [], progressRevision: 0,
+  }, 16, { mode: 'build', workflowPhase: 'building' })
+  assert.match(constrained, /BUILD-MODE INSPECTION CONSTRAINT/)
+  assert.match(constrained, /Reuse the evidence already collected/)
+  assert.doesNotMatch(constrained, /Choose a different tool, query\/path, or uncovered range/)
 })
 
 test('13M-P4 Explore intervention notice is specific and bounded', async () => {
@@ -106,8 +137,12 @@ test('13M-P4 Explore intervention notice is specific and bounded', async () => {
   assert.ok(stop.length < 1600)
 })
 
-test('13M-P4 agent delivers nudge, constrains redundant read, then stops with evidence', async () => {
+test('13M-P4 agent delivers nudge, constrains redundant read, then stops with evidence under explicit thresholds', async () => {
   const root = await temp()
+  const previousLoopEnv = Object.fromEntries(['TERMAGENT_SEMANTIC_NUDGE_THRESHOLD','TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD','TERMAGENT_SEMANTIC_LOOP_THRESHOLD'].map(key => [key, process.env[key]]))
+  process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD = '1'
+  process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD = '2'
+  process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD = '3'
   try {
     const { SessionStore } = await import('../../dist/session/store.js')
     const { Agent } = await import('../../dist/agent/agent.js')
@@ -177,6 +212,7 @@ test('13M-P4 agent delivers nudge, constrains redundant read, then stops with ev
       cwd: root,
       instructions: 'inspect crypto',
       prompt: 'inspect crypto',
+      mode: 'explore',
       onText: value => { output += value },
     })
 
@@ -196,6 +232,10 @@ test('13M-P4 agent delivers nudge, constrains redundant read, then stops with ev
       false,
     )
   } finally {
+    for (const [key, value] of Object.entries(previousLoopEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     await fs.rm(root, { recursive: true, force: true })
   }
 })

@@ -45,6 +45,10 @@ export interface LspDiagnosticSnapshot {
 export interface LspDiagnosticTrackerOptions {
   quiescenceMs?: number
   minSettleMs?: number
+  /** Maximum time a caller waits for a settled result before receiving a live pending snapshot. */
+  waitBudgetMs?: number
+  /** Maximum lifetime of one diagnostic run without a publication. `budgetMs` is the legacy alias. */
+  lifecycleBudgetMs?: number
   budgetMs?: number
   now?: () => number
 }
@@ -55,7 +59,8 @@ interface MutableEntry {
 
 const DEFAULT_QUIESCENCE_MS = 700
 const DEFAULT_MIN_SETTLE_MS = 1500
-const DEFAULT_BUDGET_MS = 5000
+const DEFAULT_WAIT_BUDGET_MS = 1500
+const DEFAULT_LIFECYCLE_BUDGET_MS = 30_000
 const MAX_DIAGNOSTICS_PER_FILE = 40
 const MAX_FILES = 64
 
@@ -122,13 +127,15 @@ export class LspDiagnosticTracker {
   private readonly entries = new Map<string, MutableEntry>()
   private readonly quiescenceMs: number
   private readonly minSettleMs: number
-  private readonly budgetMs: number
+  private readonly waitBudgetMs: number
+  private readonly lifecycleBudgetMs: number
   private readonly now: () => number
 
   constructor(options: LspDiagnosticTrackerOptions = {}) {
     this.quiescenceMs = clampDuration(options.quiescenceMs, DEFAULT_QUIESCENCE_MS)
     this.minSettleMs = clampDuration(options.minSettleMs, DEFAULT_MIN_SETTLE_MS)
-    this.budgetMs = clampDuration(options.budgetMs, DEFAULT_BUDGET_MS)
+    this.waitBudgetMs = clampDuration(options.waitBudgetMs, DEFAULT_WAIT_BUDGET_MS)
+    this.lifecycleBudgetMs = clampDuration(options.lifecycleBudgetMs ?? options.budgetMs, DEFAULT_LIFECYCLE_BUDGET_MS)
     this.now = options.now ?? Date.now
   }
 
@@ -160,18 +167,20 @@ export class LspDiagnosticTracker {
     if (!entry) {
       return this.unknown(key)
     }
-    if (isTerminal(entry.snapshot.status)) return this.clone(entry.snapshot)
+    if (entry.snapshot.status === 'cancelled') return this.clone(entry.snapshot)
 
+    const previous = entry.snapshot
     const timestamp = publication.timestamp ?? this.now()
     const diagnostics = dedupeDiagnostics(publication.diagnostics)
     const diagnosticCounts = counts(diagnostics)
     entry.snapshot = {
       ...entry.snapshot,
       status: 'provisional',
+      ...(isTerminal(previous.status) ? { startedAt: timestamp, publicationCount: 0 } : {}),
       diagnostics,
       errorCount: diagnosticCounts.errorCount,
       warningCount: diagnosticCounts.warningCount,
-      publicationCount: entry.snapshot.publicationCount + 1,
+      publicationCount: (isTerminal(previous.status) ? 0 : previous.publicationCount) + 1,
       lastPublicationAt: timestamp,
       ...(entry.snapshot.settledAt === undefined ? {} : { settledAt: undefined }),
       ...(entry.snapshot.reason === undefined ? {} : { reason: undefined }),
@@ -193,8 +202,8 @@ export class LspDiagnosticTracker {
     if (isTerminal(entry.snapshot.status)) return this.clone(entry.snapshot)
 
     const snapshot = entry.snapshot
-    if (snapshot.startedAt !== undefined && at - snapshot.startedAt >= this.budgetMs) {
-      return this.finish(key, 'timed_out', `diagnostic budget ${this.budgetMs}ms expired`, at)
+    if (snapshot.startedAt !== undefined && at - snapshot.startedAt >= this.lifecycleBudgetMs) {
+      return this.finish(key, 'timed_out', `diagnostic lifecycle budget ${this.lifecycleBudgetMs}ms expired`, at)
     }
 
     if (snapshot.publicationCount === 0) {
@@ -228,13 +237,26 @@ export class LspDiagnosticTracker {
     return [...this.entries.values()].map(entry => this.status(entry.snapshot.key)).sort((a, b) => a.key.localeCompare(b.key))
   }
 
-  async waitForSettled(key: string, options: { signal?: AbortSignal; pollMs?: number } = {}): Promise<LspDiagnosticSnapshot> {
+  async waitForSettled(key: string, options: { signal?: AbortSignal; pollMs?: number; waitBudgetMs?: number } = {}): Promise<LspDiagnosticSnapshot> {
     const pollMs = Math.min(250, Math.max(5, Math.floor(Number(options.pollMs) || 50)))
+    const waitBudgetMs = clampDuration(options.waitBudgetMs, this.waitBudgetMs)
+    const waitStartedAt = Date.now()
     while (true) {
       if (options.signal?.aborted) return this.cancel(key, 'diagnostics cancelled by abort signal')
       const snapshot = this.status(key)
       if (isTerminal(snapshot.status)) return snapshot
-      await new Promise<void>(resolve => setTimeout(resolve, pollMs))
+      const elapsed = Math.max(0, Date.now() - waitStartedAt)
+      if (elapsed >= waitBudgetMs) {
+        // A caller's wait deadline is not the diagnostic run's lifetime. Keep
+        // the tracked state live so a later publishDiagnostics notification can
+        // still settle and be delivered at a subsequent Agent request boundary.
+        return {
+          ...snapshot,
+          diagnostics: snapshot.diagnostics.map(item => ({ ...item })),
+          reason: `diagnostic wait window ${waitBudgetMs}ms expired; publication remains pending`,
+        }
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(1, waitBudgetMs - elapsed))))
     }
   }
 

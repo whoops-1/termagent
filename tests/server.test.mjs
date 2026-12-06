@@ -49,6 +49,7 @@ test('HTTP API supports auth, sessions, prompts, SSE, tasks and discovery', asyn
         res.writeHead(200,{'content-type':'text/event-stream'})
         res.write('data: '+JSON.stringify({choices:[{delta:{content:'hello from server'}}]})+'\n\n')
         res.write('data: '+JSON.stringify({choices:[{finish_reason:'stop',delta:{}}]})+'\n\n')
+        res.write('data: [DONE]\n\n')
         res.end()
       })
     })

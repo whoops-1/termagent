@@ -7,8 +7,8 @@ import { readPluginManifest, resolvePluginComponentPath } from '../plugins/manif
 import { loadInstalledPlugins } from '../plugins/marketplace.js'
 import type { InstalledPluginRecord } from '../plugins/marketplace-types.js'
 import { within } from '../util/fs.js'
-import { scanSkillContent, formatSkillSecurityWarnings, type SkillSecurityFinding, type SkillSecurityStatus } from './security.js'
 import { isRegistrySkillPathSafe, listInstalledRegistrySkills } from './registry.js'
+import { parseFrontmatterDocument, type FrontmatterValue } from './frontmatter.js'
 
 export type SkillSource = 'project' | 'global' | 'plugin' | 'registry'
 
@@ -23,9 +23,15 @@ export type SkillDescriptor = {
   version?: string
   userInvocable?: boolean
   disableModelInvocation?: boolean
-  securityStatus?: SkillSecurityStatus
+  argumentHint?: string
+  argumentNames?: string[]
+  allowedTools?: string[]
   registryId?: string
   trust?: string
+  keywords?: string[]
+  tags?: string[]
+  category?: string
+  whenToUse?: string
 }
 
 export type SkillDetails = SkillDescriptor & {
@@ -34,15 +40,15 @@ export type SkillDetails = SkillDescriptor & {
   size: number
   mtimeMs: number
   sha256: string
-  frontmatter: Record<string, string>
+  frontmatter: Record<string, FrontmatterValue>
   warnings: string[]
-  securityFindings: SkillSecurityFinding[]
 }
 
 type IndexedSkill = IndexEntry
 
 type IndexEntry = {
   fingerprint: string
+  metadataFingerprint: string
   descriptor: SkillDescriptor
   details: SkillDetails
   realPath: string
@@ -54,15 +60,71 @@ const inFlightBuilds = new Map<string, Promise<SkillCatalog>>()
 const MAX_CACHED_PROJECTS = 8
 
 let catalogStats = { builds: 0, warmBuilds: 0, parsedFiles: 0, reusedFiles: 0, searchInvalidations: 0 }
+let nextCatalogGeneration = 0
+const catalogBuildEpochs = new Map<string, number>()
+
+async function projectSkillRoots(cwd: string, home: string): Promise<string[]> {
+  const roots: string[] = []
+  let current = path.resolve(cwd)
+  const start = current
+  const homePath = path.resolve(home)
+  const startsInsideHome = current === homePath || current.startsWith(homePath + path.sep)
+  let outsideHomeDepth = 0
+  const hasProjectMarker = async (directory: string) => {
+    for (const marker of ['.git', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'pom.xml', 'AGENTS.md']) {
+      try { await fs.access(path.join(directory, marker)); return true } catch {}
+    }
+    return false
+  }
+  while (true) {
+    roots.push(current)
+    // Walk to the worktree root or home boundary, as upstream does. For
+    // workspaces outside HOME without .git, use a nearby project marker and
+    // otherwise keep discovery local instead of scanning unrelated ancestors.
+    try {
+      await fs.lstat(path.join(current, '.git'))
+      break
+    } catch {}
+    if (current === homePath) break
+    const parent = path.dirname(current)
+    if (parent === current) break
+    if (!startsInsideHome) {
+      if (await hasProjectMarker(current)) break
+      outsideHomeDepth++
+      if (outsideHomeDepth >= 8) break
+    }
+    current = parent
+  }
+  return roots
+}
 
 async function LOCAL_ROOTS(cwd: string): Promise<Array<{ root: string; source: SkillSource }>> {
-  return [
-    { root: path.join(cwd, '.termagent', 'skills'), source: 'project' as const },
-    { root: path.join(cwd, '.claude', 'skills'), source: 'project' as const },
-    { root: path.join(process.env.HOME || cwd, '.termagent', 'skills'), source: 'global' as const },
-    { root: path.join(process.env.HOME || cwd, '.claude', 'skills'), source: 'global' as const },
+  const home = process.env.HOME || cwd
+  const projectRoots = await projectSkillRoots(cwd, home)
+  const roots = [
+    // Current project roots precede ancestors and global roots because this
+    // catalog keeps the first definition for a skill ID.
+    ...projectRoots.flatMap(project => [
+      path.join(project, '.termagent', 'skills'),
+      path.join(project, '.openclaude', 'skills'),
+      path.join(project, '.opencode', 'skills'),
+      path.join(project, '.agents', 'skills'),
+      path.join(project, '.claude', 'skills'),
+    ]).map(root => ({ root, source: 'project' as const })),
+    { root: path.join(home, '.termagent', 'skills'), source: 'global' as const },
+    { root: path.join(home, '.openclaude', 'skills'), source: 'global' as const },
+    { root: path.join(home, '.config', 'opencode', 'skills'), source: 'global' as const },
+    { root: path.join(home, '.agents', 'skills'), source: 'global' as const },
+    { root: path.join(home, '.claude', 'skills'), source: 'global' as const },
     ...(await readConfiguredSkillRoots(cwd)),
   ]
+  const seen = new Set<string>()
+  return roots.filter(item => {
+    const key = path.resolve(item.root)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 async function readConfiguredSkillRoots(cwd: string): Promise<Array<{ root: string; source: SkillSource }>> {
@@ -80,46 +142,36 @@ function cacheKey(cwd: string): string {
   return path.resolve(cwd)
 }
 
-function cleanScalar(value: string): string {
-  const trimmed = value.trim()
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1).trim()
-  }
-  return trimmed
+function scalarText(value: FrontmatterValue | undefined): string | undefined {
+  if (value === undefined || value === null || typeof value === 'object') return undefined
+  return String(value).trim()
 }
 
-function parseFrontmatter(content: string): { values: Record<string, string>; warnings: string[] } {
-  const values: Record<string, string> = Object.create(null)
-  const warnings: string[] = []
-  if (!content.startsWith('---')) return { values, warnings }
-  const lines = content.split(/\r?\n/)
-  if (lines[0]?.trim() !== '---') return { values, warnings }
-  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---')
-  if (end === -1) {
-    warnings.push('frontmatter is not closed with ---')
-    return { values, warnings }
+function stringList(value: FrontmatterValue | undefined): string[] {
+  if (Array.isArray(value)) return value.flatMap(item => {
+    if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+      const text = String(item).trim()
+      return text ? [text] : []
+    }
+    return []
+  })
+  if (typeof value === 'string') return value.split(/[;,]/).map(item => item.trim()).filter(Boolean)
+  return []
+}
+
+function frontmatterBoolean(value: FrontmatterValue | undefined, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (['true', 'yes', 'on', '1'].includes(normalized)) return true
+    if (['false', 'no', 'off', '0'].includes(normalized)) return false
   }
-  for (let i = 1; i < end; i++) {
-    const line = lines[i] ?? ''
-    if (!line.trim() || line.trim().startsWith('#')) continue
-    const separator = line.indexOf(':')
-    if (separator <= 0) {
-      warnings.push(`frontmatter line ${i + 1} is not a key: value pair`)
-      continue
-    }
-    const key = line.slice(0, separator).trim()
-    const value = line.slice(separator + 1).trim()
-    if (!key) {
-      warnings.push(`frontmatter line ${i + 1} has an empty key`)
-      continue
-    }
-    if (!value) {
-      warnings.push(`frontmatter field '${key}' has an empty value`)
-      continue
-    }
-    values[key] = cleanScalar(value)
-  }
-  return { values, warnings }
+  return fallback
+}
+
+function parseFrontmatter(content: string): { values: Record<string, FrontmatterValue>; warnings: string[] } {
+  const parsed = parseFrontmatterDocument(content)
+  return { values: parsed.meta, warnings: parsed.warnings }
 }
 
 function fallbackDescription(content: string, name: string): string {
@@ -129,19 +181,45 @@ function fallbackDescription(content: string, name: string): string {
   return heading ? heading.replace(/^#\s+/, '').trim() : name
 }
 
-function parseDescriptor(content: string, name: string): Pick<SkillDetails, 'description' | 'frontmatter' | 'warnings' | 'userInvocable' | 'disableModelInvocation' | 'securityStatus' | 'securityFindings'> {
-  const { values, warnings } = parseFrontmatter(content)
-  const security = scanSkillContent(content)
-  warnings.push(...formatSkillSecurityWarnings(security.findings))
-  const description = values.description || values.Description || fallbackDescription(content, name)
-  const userInvocable = values['user-invocable'] === undefined ? undefined : values['user-invocable'].toLowerCase() !== 'false'
-  const disableModelInvocation = values['disable-model-invocation'] === undefined ? undefined : values['disable-model-invocation'].toLowerCase() === 'true'
-  return { description, frontmatter: values, warnings, userInvocable, disableModelInvocation, securityStatus: security.status, securityFindings: security.findings }
+
+function parseArgumentNames(raw: string): string[] {
+  const value = raw.trim()
+  if (!value) return []
+  const source = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value
+  const names = source.includes(',')
+    ? source.split(',').map(item => item.trim().replace(/^(?:"([^"]*)"|'([^']*)')$/, (_match, doubleQuoted, singleQuoted) => doubleQuoted ?? singleQuoted ?? ''))
+    : source.split(/\s+/)
+  return [...new Set(names.filter(name => name && !/^\d+$/.test(name)))]
 }
 
-async function statSkill(file: string): Promise<{ size: number; mtimeMs: number }> {
-  const stat = await fs.stat(file)
-  return { size: stat.size, mtimeMs: stat.mtimeMs }
+function argumentNameList(value: FrontmatterValue | undefined): string[] {
+  if (Array.isArray(value)) return stringList(value)
+  if (typeof value !== 'string') return []
+  return parseArgumentNames(value)
+}
+
+function parseDescriptor(content: string, name: string): Pick<SkillDetails, 'description' | 'frontmatter' | 'warnings' | 'userInvocable' | 'disableModelInvocation' | 'argumentHint' | 'argumentNames' | 'allowedTools' | 'keywords' | 'tags' | 'category' | 'whenToUse'> {
+  const { values, warnings } = parseFrontmatter(content)
+  const description = scalarText(values.description) || scalarText(values.Description) || fallbackDescription(content, name)
+  const userInvocable = frontmatterBoolean(values['user-invocable'], true)
+  const disableModelInvocation = frontmatterBoolean(values['disable-model-invocation'], false)
+  const argumentHint = scalarText(values['argument-hint']) || scalarText(values.argument_hint)
+  const argumentNames = argumentNameList(values.arguments)
+  const allowedTools = stringList(values['allowed-tools'])
+  const keywords = stringList(values.keywords)
+  const tags = stringList(values.tags)
+  const category = scalarText(values.category)
+  const whenToUse = scalarText(values.when_to_use) || scalarText(values['when-to-use'])
+  return { description, frontmatter: values, warnings, userInvocable, disableModelInvocation, argumentHint, argumentNames, allowedTools, keywords, tags, category, whenToUse }
+}
+
+async function statSkill(file: string): Promise<{ size: number; mtimeMs: number; cacheFingerprint: string }> {
+  const stat = await fs.stat(file, { bigint: true })
+  return {
+    size: Number(stat.size),
+    mtimeMs: Number(stat.mtimeNs) / 1_000_000,
+    cacheFingerprint: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(':'),
+  }
 }
 
 async function realPathIfExists(file: string): Promise<string | null> {
@@ -241,14 +319,14 @@ async function readIndexedSkill(file: string, source: SkillSource, root: string,
   if (!realPath) return null
   const realRoot = await realPathIfExists(root)
   if (!realRoot || !within(realRoot, realPath)) return null
-  const { size, mtimeMs } = await statSkill(file)
+  const { size, mtimeMs, cacheFingerprint } = await statSkill(file)
   const resolvedFile = path.resolve(file)
   const key = path.resolve(realPath)
   // Warm-cache fast path: an unchanged mtime+size is enough to reuse the
   // descriptor and digest. Hashing every SKILL.md on every turn made a 1,000
   // skill catalog unnecessarily read every body from slow Termux storage.
   // The digest is recomputed only after the file metadata changes.
-  if (existing && existing.details.path === resolvedFile && existing.details.size === size && Math.abs(existing.details.mtimeMs - mtimeMs) < 0.01 && existing.realPath === realPath) {
+  if (existing && existing.details.path === resolvedFile && existing.metadataFingerprint === cacheFingerprint && existing.realPath === realPath) {
     catalogStats.reusedFiles++
     return existing
   }
@@ -273,7 +351,13 @@ async function readIndexedSkill(file: string, source: SkillSource, root: string,
     version: plugin?.version,
     userInvocable: parsed.userInvocable,
     disableModelInvocation: parsed.disableModelInvocation,
-    securityStatus: parsed.securityStatus,
+    argumentHint: parsed.argumentHint,
+    argumentNames: parsed.argumentNames,
+    allowedTools: parsed.allowedTools,
+    keywords: parsed.keywords,
+    tags: parsed.tags,
+    category: parsed.category,
+    whenToUse: parsed.whenToUse,
   }
   const details: SkillDetails = {
     ...descriptor,
@@ -284,9 +368,8 @@ async function readIndexedSkill(file: string, source: SkillSource, root: string,
     sha256: digest,
     frontmatter: parsed.frontmatter,
     warnings: parsed.warnings,
-    securityFindings: parsed.securityFindings,
   }
-  return { fingerprint: currentFingerprint, descriptor, details, realPath }
+  return { fingerprint: currentFingerprint, metadataFingerprint: cacheFingerprint, descriptor, details, realPath }
 }
 
 async function collectLocal(cwd: string, previous: Map<string, IndexEntry>): Promise<IndexedSkill[]> {
@@ -434,6 +517,7 @@ export class SkillCatalog {
     const previousByPath = new Map<string, IndexEntry>()
     for (const entry of previous.values()) previousByPath.set(entry.details.path, entry)
     const previousGener = memoryGenerations.get(key) || 0
+    const buildEpoch = catalogBuildEpochs.get(key) || 0
     catalogStats.builds++
     catalogStats.reusedFiles = 0
     catalogStats.parsedFiles = 0
@@ -454,9 +538,14 @@ export class SkillCatalog {
         if (previous.get(id) !== entry) { changed = true; break }
       }
     }
-    const generation = changed ? previousGener + 1 : previousGener
+    const generation = changed ? ++nextCatalogGeneration : previousGener
     if (!changed && previous.size > 0) catalogStats.warmBuilds++
     if (changed) catalogStats.searchInvalidations++
+    // A clear can race a filesystem scan. An invalidated build must not
+    // republish its stale snapshot over a newer catalog.
+    if ((catalogBuildEpochs.get(key) || 0) !== buildEpoch) {
+      return new SkillCatalog(cwd, next, generation)
+    }
     // Touch the active project so the bounded project cache behaves like an
     // LRU rather than permanently favoring the order in which projects first
     // appeared in a long-lived process.
@@ -477,13 +566,19 @@ export class SkillCatalog {
 
   static clear(cwd?: string): void {
     if (cwd === undefined) {
+      for (const key of new Set([...memoryIndexes.keys(), ...inFlightBuilds.keys()])) {
+        catalogBuildEpochs.set(key, (catalogBuildEpochs.get(key) || 0) + 1)
+      }
       memoryIndexes.clear()
       memoryGenerations.clear()
+      inFlightBuilds.clear()
       return
     }
     const key = cacheKey(cwd)
+    catalogBuildEpochs.set(key, (catalogBuildEpochs.get(key) || 0) + 1)
     memoryIndexes.delete(key)
     memoryGenerations.delete(key)
+    inFlightBuilds.delete(key)
   }
 
   list(): SkillDescriptor[] {
@@ -511,7 +606,14 @@ export async function loadSkillCatalog(cwd: string): Promise<SkillCatalog> {
   const key = cacheKey(cwd)
   const active = inFlightBuilds.get(key)
   if (active) return active
-  const build = SkillCatalog.build(cwd).finally(() => { inFlightBuilds.delete(key) })
+  const epoch = catalogBuildEpochs.get(key) || 0
+  let build: Promise<SkillCatalog>
+  build = SkillCatalog.build(cwd).then(catalog => {
+    if ((catalogBuildEpochs.get(key) || 0) !== epoch) return loadSkillCatalog(cwd)
+    return catalog
+  }).finally(() => {
+    if (inFlightBuilds.get(key) === build) inFlightBuilds.delete(key)
+  })
   inFlightBuilds.set(key, build)
   return build
 }
@@ -524,20 +626,54 @@ export async function listSkillDescriptors(cwd: string): Promise<SkillDescriptor
   return (await loadSkillCatalog(cwd)).list()
 }
 
-export function formatSkillDescriptors(skills: SkillDescriptor[], maxChars = 8000): string {
-  if (skills.length === 0) return '(no skills discovered)'
+export function formatSkillDescriptors(skills: SkillDescriptor[], maxChars = 8000, priorityIds: string[] = []): string {
+  const eligible = skills.filter(skill => !skill.disableModelInvocation)
+  if (eligible.length === 0) return '(no skills discovered)'
+
+  // Keep likely matches at the top, but retain the rest of the catalogue so
+  // the model can recognize a useful skill whose wording differs from the
+  // user's request. This follows the upstream descriptor-listing pattern.
+  const priority = new Map(priorityIds.map((id, index) => [id.toLowerCase(), index]))
+  const ordered = [...eligible].sort((a, b) => {
+    const ai = priority.get(a.id.toLowerCase())
+    const bi = priority.get(b.id.toLowerCase())
+    if (ai !== undefined || bi !== undefined) {
+      if (ai === undefined) return 1
+      if (bi === undefined) return -1
+      if (ai !== bi) return ai - bi
+    }
+    return a.id.localeCompare(b.id)
+  })
+
+  const limit = Math.max(1, Math.floor(maxChars))
+  const omittedNotice = '… additional skills omitted; use search_skills to find more.'
+  const canShowOmittedNotice = limit >= omittedNotice.length + 32
+  const contentLimit = canShowOmittedNotice ? Math.max(1, limit - omittedNotice.length - 1) : limit
   const lines: string[] = []
   let used = 0
-  const limit = Math.max(1, maxChars)
-  for (const skill of [...skills].sort((a, b) => a.id.localeCompare(b.id))) {
+  let omitted = false
+
+  for (const skill of ordered) {
     const namespace = skill.pluginId ? ` [plugin:${skill.pluginId}]` : ` [${skill.source}]`
-    const description = skill.description.replace(/\s+/g, ' ').slice(0, 240)
-    const line = `- ${skill.id}: ${description}${namespace}`
+    const description = skill.description.replace(/\s+/g, ' ').trim().slice(0, 190)
+    const whenToUse = skill.whenToUse?.replace(/\s+/g, ' ').trim()
+    const guidanceText = whenToUse && /^(use when|when to use)\b/i.test(whenToUse)
+      ? whenToUse
+      : whenToUse ? `Use when: ${whenToUse}` : ''
+    const guidance = guidanceText && guidanceText.toLowerCase() !== description.toLowerCase()
+      ? ` ${guidanceText.slice(0, 150)}`
+      : ''
+    const line = `- ${skill.id}: ${description}${guidance}${namespace}`
     const next = used + line.length + (lines.length ? 1 : 0)
-    if (next > limit) break
+    if (next > contentLimit) {
+      omitted = true
+      break
+    }
     lines.push(line)
     used = next
   }
+
+  if (omitted && lines.length && canShowOmittedNotice) return `${lines.join('\n')}\n${omittedNotice}`
   return lines.join('\n') || '(no skills fit the descriptor budget)'
 }
 

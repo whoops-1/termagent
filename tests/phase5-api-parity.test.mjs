@@ -56,6 +56,7 @@ test('phase 5: API exposes context, commands, abort alias, and interactive quest
           response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'answered' } }] }) + '\n\n')
           response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n')
         }
+        response.write('data: [DONE]\n\n')
         response.end()
       })
     })

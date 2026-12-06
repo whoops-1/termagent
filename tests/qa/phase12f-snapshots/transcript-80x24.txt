@@ -22,4 +22,3 @@
 ╰──────────────────────────────────────────────────────────────────────────────╯
 esc                               Ctrl+E reasoning   Ctrl+O details   Tab agents
 /workspace/project                                                              
- 

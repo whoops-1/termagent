@@ -57,7 +57,7 @@ test('14F6 emits immediate preparation and provider-thinking stages before the f
     const statuses = []
     const live = []
     const subscription = f.runtime.events.subscribe(f.session.id)
-    const provider = f.runtime.getProvider()
+    const provider = f.runtime.getProvider().select("building").provider
     provider.stream = async function* () {
       yield { type: 'text', delta: 'Live output reached the client.' }
       yield { type: 'done', finishReason: 'stop' }
@@ -90,7 +90,8 @@ test('14F6 Web View consumes prompt SSE and paints the current stage inline on m
   const styles = await readFile(new URL('../web/app/styles.css', import.meta.url), 'utf8')
   assert.match(app, /state\.client\.streamPrompt\(promptSessionId, prompt/)
   assert.match(app, /handlePromptStreamFrame\(frame, promptSessionId\)/)
-  assert.match(app, /class="live-stage" role="status" aria-live="polite"/)
+  assert.match(app, /class="live-stage" id="liveStage" role="status" aria-live="polite"/)
+  assert.match(app, /class="live-stage-label"/)
   assert.match(app, /Live updates reconnecting…/)
   assert.doesNotMatch(app, /No heartbeat received\. Reconnecting/)
   assert.match(styles, /\.live-stage\s*\{/)

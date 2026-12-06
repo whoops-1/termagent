@@ -1,60 +1,327 @@
+import crypto from 'node:crypto'
 import type { Provider, ProviderConfig, StreamEvent } from './types.js'
 import type { ChatMessage } from '../session/store.js'
 import type { ToolRegistry } from '../tools/registry.js'
 import { isRetryableError } from '../agent/retry.js'
 import { chooseSmartRoute, type SmartRoutingConfig, type RoutingDecision } from '../agent/smart-routing.js'
+import { createProviderRouteSnapshot, type ProviderRouteSnapshot } from './route.js'
+import { getProviderAdapter } from './registry.js'
 
-type RoleMap=Partial<Record<string,Provider[]>>
-export interface ProviderSelection { provider:Provider; config:ProviderConfig }
+type RoleMap = Partial<Record<string, Provider[]>>
+
+export type ProviderRouteSource = 'explicit' | 'role' | 'smart' | 'default'
+
+export interface ProviderSelection {
+  readonly provider: Provider
+  readonly config: ProviderConfig
+  readonly route?: ProviderRouteSnapshot
+  readonly identity: string
+}
+
+/** Runtime-only immutable routing plan. Provider objects/configs may contain credentials and must never be persisted. */
+export interface ProviderRoutePlan {
+  readonly version: 1
+  readonly id: string
+  readonly role: string
+  readonly source: ProviderRouteSource
+  readonly candidates: readonly ProviderSelection[]
+  readonly decision?: RoutingDecision
+}
+
+export interface ProviderRouteRequest {
+  role?: string
+  userText?: string
+  turnNumber?: number
+  hasNonTextContent?: boolean
+  hasImageContent?: boolean
+  hasDocumentContent?: boolean
+  explicitProvider?: Provider
+}
+
+export interface ProviderRouteResolution {
+  readonly planId: string
+  readonly role: string
+  readonly source: ProviderRouteSource
+  readonly candidateIndex: number
+  readonly candidateCount: number
+  readonly providerId: string
+  readonly model: string
+  readonly routeId?: string
+  readonly decision?: RoutingDecision
+}
+
+export interface ProviderExecution extends Provider {
+  getActiveRoute(): ProviderRouteSnapshot | undefined
+  getRouteResolution(): ProviderRouteResolution
+  routingDecision(): RoutingDecision | null
+}
+
+function normalizeRole(role: string): string {
+  const value = role.trim().toLowerCase()
+  if (value === 'build') return 'building'
+  if (value === 'plan') return 'planning'
+  return value || 'default'
+}
+
+function stableValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableValue).join(',')}]`
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${stableValue(record[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'undefined'
+}
+
+function freezeRuntimeValue<T>(value: T, seen = new WeakSet<object>()): T {
+  if (!value || typeof value !== 'object') return value
+  const object = value as object
+  if (seen.has(object)) return value
+  const prototype = Object.getPrototypeOf(object)
+  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) return value
+  seen.add(object)
+  for (const item of Object.values(value as Record<string, unknown>)) freezeRuntimeValue(item, seen)
+  return Object.freeze(value)
+}
+
+function runtimeConfig(provider: Provider): ProviderConfig {
+  const supplied = provider.config || { provider: provider.id, model: provider.model, baseUrl: '', apiKey: undefined }
+  // Registered adapters retain their config reference internally. Freeze that
+  // reference and all JSON-like request options before publishing a route plan,
+  // otherwise a nested extra/header mutation could change an in-flight route.
+  freezeRuntimeValue(supplied)
+  return Object.freeze({ ...supplied, provider: supplied.provider || provider.id, model: provider.model })
+}
+
+function selectionIdentity(provider: Provider, config: ProviderConfig, route?: ProviderRouteSnapshot): string {
+  if (route) return route.id
+  return crypto.createHash('sha256').update(stableValue({
+    id: provider.id,
+    model: provider.model,
+    adapterId: provider.adapterId,
+    protocol: provider.protocol,
+    provider: config.provider,
+    baseUrl: config.baseUrl,
+    accountId: config.accountId,
+    credentialRef: config.credentialRef,
+    variant: config.variant,
+  })).digest('hex')
+}
+
+function toSelection(provider: Provider): ProviderSelection {
+  const config = runtimeConfig(provider)
+  const route = config.baseUrl ? createProviderRouteSnapshot(provider, config) : undefined
+  const identity = selectionIdentity(provider, config, route)
+  return Object.freeze({ provider, config, ...(route ? { route } : {}), identity })
+}
 
 export class ProviderRouter implements Provider {
-  readonly id='router'
-  readonly model:string
-  readonly config:any
-  private role='default'
-  private turnNumber=0
-  private decision:RoutingDecision|null=null
+  private role = 'default'
+  private turnNumber = 0
+  private decision: RoutingDecision | null = null
 
-  constructor(private providers:Provider[],private onSwitch?:(from:string,to:string,reason:string)=>void,private roles:RoleMap={},private smartRouting?:SmartRoutingConfig){
-    if(!providers.length&&!Object.values(roles).some(x=>x?.length))throw new Error('No providers configured')
-    const first=providers[0]||Object.values(roles).flat().find(Boolean)!
-    this.model=first.model;this.config=first.config
+  constructor(
+    private providers: Provider[],
+    private onSwitch?: (from: string, to: string, reason: string) => void,
+    private roles: RoleMap = {},
+    private smartRouting?: SmartRoutingConfig,
+  ) {
+    if (!providers.length && !Object.values(roles).some(items => items?.length)) throw new Error('No providers configured')
   }
-  setRole(role:string){this.role=role||'default'}
-  getActiveConfig():ProviderConfig{
-    const selected=this.select(this.role)
-    return selected.config
+
+  /**
+   * Replace the future routing configuration without replacing this authority instance.
+   * Runtime components and tool closures keep this object for the daemon lifetime; replacing
+   * its configuration lets profile edits take effect while already-created executions retain
+   * their immutable route plans and credentials.
+   */
+  replaceConfiguration(next: ProviderRouter): void {
+    if (next === this) return
+    this.providers = [...next.providers]
+    this.roles = Object.fromEntries(Object.entries(next.roles).map(([role, items]) => [role, items ? [...items] : []]))
+    this.smartRouting = next.smartRouting ? { ...next.smartRouting } : undefined
+    this.decision = null
+    this.turnNumber = 0
   }
-  setTurnContext(input:{userText:string;turnNumber?:number;hasNonTextContent?:boolean}){
-    this.turnNumber=input.turnNumber??(this.turnNumber+1)
-    this.decision=this.smartRouting?chooseSmartRoute({...input,turnNumber:this.turnNumber},this.smartRouting):null
+
+  /** Preserve Provider's public identity as the active default/role route, not the internal router label. */
+  get id(): string { return this.select(this.role).provider.id }
+  get model(): string { return this.select(this.role).provider.model }
+  get config(): ProviderConfig | undefined { return this.select(this.role).config }
+
+  setRole(role: string) {
+    this.role = normalizeRole(role)
   }
-  routingDecision(){return this.decision}
-  private candidates(role=this.role):Provider[]{
-    let preferred=this.roles[role]||this.roles.default||[]
-    if(this.decision && (role==='default'||role==='build') && !this.roles[role]?.length){
-      const smart=this.roles[this.decision.complexity]
-      if(smart?.length)preferred=smart
+
+  getActiveConfig(): ProviderConfig {
+    return this.select(this.role).config
+  }
+
+  setTurnContext(input: { userText: string; turnNumber?: number; hasNonTextContent?: boolean }) {
+    this.turnNumber = input.turnNumber ?? (this.turnNumber + 1)
+    this.decision = this.smartRouting?.enabled
+      ? chooseSmartRoute({ ...input, turnNumber: this.turnNumber }, this.smartRouting)
+      : null
+  }
+
+  routingDecision() {
+    return this.decision
+  }
+
+  private roleProviders(role: string): Provider[] {
+    const normalized = normalizeRole(role)
+    const direct = this.roles[normalized]
+    if (direct?.length) return direct
+    if (normalized === 'default') return this.roles.default || []
+    return this.roles[role] || this.roles.default || []
+  }
+
+  resolveRoute(request: ProviderRouteRequest = {}): ProviderRoutePlan {
+    const role = normalizeRole(request.role || this.role)
+    const decision = this.smartRouting?.enabled
+      ? (request.userText !== undefined
+        ? chooseSmartRoute({ userText: request.userText, turnNumber: request.turnNumber, hasNonTextContent: request.hasNonTextContent }, this.smartRouting)
+        : this.decision)
+      : null
+
+    let preferred: Provider[]
+    let source: ProviderRouteSource
+    if (request.explicitProvider) {
+      preferred = [request.explicitProvider]
+      source = 'explicit'
+    } else {
+      const configuredRole = this.roleProviders(role)
+      const smartEligible = role === 'default' || role === 'building'
+      const smartRole = decision && smartEligible && !configuredRole.length
+        ? this.roles[decision.complexity]
+        : undefined
+      if (smartRole?.length) {
+        preferred = smartRole
+        source = 'smart'
+      } else if (configuredRole.length) {
+        preferred = configuredRole
+        source = 'role'
+      } else {
+        preferred = this.providers
+        source = 'default'
+      }
     }
-    const seen=new Set<string>();const out:Provider[]=[]
-    for(const p of [...preferred,...this.providers]){const key=`${p.id||''}:${p.model||''}:${p.config?.baseUrl||''}`;if(!seen.has(key)){seen.add(key);out.push(p)}}
-    return out
+
+    const candidates: ProviderSelection[] = []
+    const seen = new Set<string>()
+    for (const provider of [...preferred, ...this.providers]) {
+      const selection = toSelection(provider)
+      if (seen.has(selection.identity)) continue
+      seen.add(selection.identity)
+      const adapterId = provider.adapterId || selection.config.adapterId
+      const adapter = adapterId ? getProviderAdapter(adapterId) : undefined
+      if (request.hasImageContent) {
+        if (!adapter || adapter.capabilities.imageInput === 'unsupported' || selection.config.capabilities?.vision === false) continue
+      }
+      if (request.hasDocumentContent) {
+        if (!adapter || !adapter.capabilities.documentInput || adapter.capabilities.documentInput === 'unsupported') continue
+      }
+      candidates.push(selection)
+    }
+    if (!candidates.length) {
+      const required = [request.hasImageContent ? 'image' : '', request.hasDocumentContent ? 'document' : ''].filter(Boolean)
+      if (required.length) throw new Error(`No configured provider adapter supports ${required.join(' and ')} input for this request.`)
+      throw new Error(`No provider configured for role ${role}`)
+    }
+
+    const planIdentity = {
+      version: 1,
+      role,
+      source,
+      candidates: candidates.map(candidate => candidate.identity),
+      decision: decision ? { model: decision.model, complexity: decision.complexity, reason: decision.reason } : undefined,
+    }
+    const id = crypto.createHash('sha256').update(stableValue(planIdentity)).digest('hex')
+    return Object.freeze({
+      version: 1 as const,
+      id,
+      role,
+      source,
+      candidates: Object.freeze(candidates),
+      ...(decision ? { decision: Object.freeze({ ...decision }) } : {}),
+    })
   }
-  select(role='subagent'):ProviderSelection{
-    const selected=this.candidates(role)[0];if(!selected)throw new Error(`No provider configured for role ${role}`)
-    const cfg=selected.config||{provider:selected.id,model:selected.model,baseUrl:'',apiKey:undefined}
-    return {provider:selected,config:{...cfg,provider:cfg.provider||selected.id,model:selected.model}}
+
+  /** Create a per-run provider facade. Its selected route cannot be changed by another session's routing state. */
+  createExecution(request: ProviderRouteRequest = {}): ProviderExecution {
+    const plan = this.resolveRoute(request)
+    let active = plan.candidates[0]!
+    const router = this
+    const resolution = (): ProviderRouteResolution => Object.freeze({
+      planId: plan.id,
+      role: plan.role,
+      source: plan.source,
+      candidateIndex: plan.candidates.indexOf(active),
+      candidateCount: plan.candidates.length,
+      providerId: active.route?.providerId || active.config.provider || active.provider.id,
+      model: active.provider.model,
+      ...(active.route ? { routeId: active.route.id } : {}),
+      ...(plan.decision ? { decision: plan.decision } : {}),
+    })
+    return {
+      get id() { return active.provider.id },
+      get model() { return active.provider.model },
+      get config() { return active.config },
+      get adapterId() { return active.provider.adapterId },
+      get protocol() { return active.provider.protocol },
+      getActiveConfig: () => active.config,
+      getActiveRoute: () => active.route,
+      getRouteResolution: resolution,
+      routingDecision: () => plan.decision || null,
+      // These are intentionally no-ops: a route is resolved exactly once for this run.
+      setRole: () => undefined,
+      setTurnContext: () => undefined,
+      countTokens: async (messages, tools, signal) => {
+        const count = active.provider.countTokens
+        return count ? count.call(active.provider, messages, tools, signal) : undefined
+      },
+      async *stream(messages, tools, signal) {
+        yield* router.streamPlan(plan, messages, tools, signal, selection => { active = selection })
+      },
+    }
   }
-  async *stream(messages:ChatMessage[],tools:ReturnType<ToolRegistry['schemas']>,signal:AbortSignal):AsyncGenerator<StreamEvent>{
-    let last:any;const candidates=this.candidates()
-    for(const [i,current] of candidates.entries()){
-      let emitted=false
-      try{for await(const event of current.stream(messages,tools,signal)){emitted=true;yield event}return}
-      catch(e){
-        last=e;const message=String((e as Error).message||e)
-        const permanent=/\b(?:400|401|402|403|404|422)\b/.test(message)&&!/429/.test(message)
-        if(signal.aborted||emitted||permanent||(!isRetryableError(e)&&!/^(?:down|temporary|unavailable|network)/i.test(message))||i+1>=candidates.length)throw e
-        const next=candidates[i+1]!;this.onSwitch?.(current.id,next.id,message.slice(0,300))
+
+  select(role = 'subagent'): ProviderSelection {
+    return this.resolveRoute({ role }).candidates[0]!
+  }
+
+  async *stream(messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>, signal: AbortSignal): AsyncGenerator<StreamEvent> {
+    const plan = this.resolveRoute({ role: this.role })
+    yield* this.streamPlan(plan, messages, tools, signal)
+  }
+
+  private async *streamPlan(
+    plan: ProviderRoutePlan,
+    messages: ChatMessage[],
+    tools: ReturnType<ToolRegistry['schemas']>,
+    signal: AbortSignal,
+    onSelection?: (selection: ProviderSelection) => void,
+  ): AsyncGenerator<StreamEvent> {
+    let last: unknown
+    for (const [index, current] of plan.candidates.entries()) {
+      onSelection?.(current)
+      let emitted = false
+      try {
+        for await (const event of current.provider.stream(messages, tools, signal)) {
+          emitted = true
+          yield event
+        }
+        return
+      } catch (error) {
+        last = error
+        const message = String((error as Error).message || error)
+        const permanent = /\b(?:400|401|402|403|404|422)\b/.test(message) && !/429/.test(message)
+        if (
+          signal.aborted || emitted || permanent
+          || (!isRetryableError(error) && !/^(?:down|temporary|unavailable|network)/i.test(message))
+          || index + 1 >= plan.candidates.length
+        ) throw error
+        const next = plan.candidates[index + 1]!
+        this.onSwitch?.(current.provider.id, next.provider.id, message.slice(0, 300))
       }
     }
     throw last

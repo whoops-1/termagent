@@ -1,10 +1,34 @@
 import type { ChatMessage } from '../session/store.js'
 import type { ToolRegistry } from '../tools/registry.js'
-import type { Provider, ProviderConfig, ProviderTokenCount, StreamEvent } from './types.js'
-import { ProviderHttpError, responseHeaders } from './errors.js'
+import { PROVIDER_ADAPTER_CONTRACT_VERSION, type ProviderAdapter, type ProviderConfig, ProviderTokenCount, StreamEvent } from './types.js'
+import { ProviderHttpError, ProviderStreamError, responseHeaders } from './errors.js'
+import { discoverGeminiModels } from './model-discovery.js'
+import { googleVertexProjectLocation, googleVertexGeminiModelPath } from './google-vertex.js'
+import { discoverGoogleVertexPublisherModels } from './google-vertex-platform.js'
 
-export class GeminiProvider implements Provider {
+const GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR = 'skip_thought_signature_validator'
+
+function geminiSupportsFunctionCallIds(model: string): boolean {
+  const normalized = model.replace(/^models\//, '')
+  const match = /^gemini(?:-live)?-(\d+)/i.exec(normalized)
+  return match !== null && Number(match[1]) >= 3
+}
+
+function vertexThoughtSignature(call: ChatMessage['tool_calls'] extends Array<infer T> | undefined ? T : never): string | undefined {
+  const providerMetadata = call.providerMetadata
+  const vertex = providerMetadata && typeof providerMetadata === 'object'
+    ? (providerMetadata as Record<string, unknown>).vertex
+    : undefined
+  if (!vertex || typeof vertex !== 'object') return undefined
+  const signature = (vertex as Record<string, unknown>).thoughtSignature
+  return typeof signature === 'string' && signature.trim() ? signature : undefined
+}
+
+export class GeminiProvider implements ProviderAdapter {
   readonly id = 'gemini'
+  readonly contractVersion = PROVIDER_ADAPTER_CONTRACT_VERSION
+  readonly adapterId = 'gemini'
+  readonly protocol = 'gemini-native' as const
   readonly model: string
   readonly config: ProviderConfig
   private tokenCountingUnavailable = false
@@ -14,20 +38,32 @@ export class GeminiProvider implements Provider {
     this.config = cfg
   }
 
+  listModels(signal: AbortSignal) {
+    if (this.cfg.descriptorId === 'google-vertex-gemini') return discoverGoogleVertexPublisherModels(this.cfg, 'google', signal)
+    return discoverGeminiModels(this.cfg, signal)
+  }
+
   async countTokens(messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>, signal: AbortSignal): Promise<ProviderTokenCount | undefined> {
-    if (!this.cfg.apiKey || this.tokenCountingUnavailable || signal.aborted) return undefined
+    const isVertex = this.cfg.descriptorId === 'google-vertex-gemini'
+    if ((!this.cfg.apiKey && !isVertex) || (isVertex && !this.cfg.resolveAuthToken) || this.tokenCountingUnavailable || signal.aborted) return undefined
     const generated = buildGeminiRequest(this.cfg, messages, tools)
     const countBody: Record<string, unknown> = {}
     for (const key of ['contents', 'systemInstruction', 'tools', 'cachedContent']) {
       if (generated[key] !== undefined) countBody[key] = generated[key]
     }
-
-    const url = `${this.cfg.baseUrl.replace(/\/$/, '')}/v1beta/models/${encodeURIComponent(this.cfg.model)}:countTokens`
+    let url = `${this.cfg.baseUrl.replace(/\/$/, '')}/v1beta/models/${encodeURIComponent(this.cfg.model)}:countTokens`
+    let headers: Record<string, string> = { 'content-type': 'application/json', 'x-goog-api-key': this.cfg.apiKey || '' }
+    if (isVertex) {
+      const { project, location, root } = googleVertexProjectLocation(this.cfg)
+      const token = await this.cfg.resolveAuthToken!(signal)
+      url = `${root}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}${googleVertexGeminiModelPath(this.cfg.model, 'countTokens')}`
+      headers = { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-goog-user-project': project }
+    }
     let response: Response
     try {
       response = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-goog-api-key': this.cfg.apiKey },
+        headers,
         body: JSON.stringify(countBody),
         signal,
       })
@@ -53,36 +89,131 @@ export class GeminiProvider implements Provider {
   }
 
   async *stream(messages:ChatMessage[],tools:ReturnType<ToolRegistry['schemas']>,signal:AbortSignal):AsyncGenerator<StreamEvent>{
-    if(!this.cfg.apiKey)throw new Error('No Gemini API key configured.')
+    const isVertex = this.cfg.descriptorId === 'google-vertex-gemini'
+    if(!this.cfg.apiKey && (!isVertex || !this.cfg.resolveAuthToken))throw new Error('No Gemini API key or Google Vertex ADC identity configured.')
     const body = buildGeminiRequest(this.cfg, messages, tools)
-    const url=`${this.cfg.baseUrl.replace(/\/$/,'')}/v1beta/models/${encodeURIComponent(this.cfg.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.cfg.apiKey)}`
-    const res=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});if(!res.ok){const body=await res.text();throw new ProviderHttpError(res.status,body,responseHeaders(res))};if(!res.body)throw new Error('Gemini returned no stream')
-    const {sseLines}=await import('./sse.js');for await(const payload of sseLines(res.body,signal,{idleTimeoutMs:this.cfg.streamIdleTimeoutMs??90000})){if(!payload)continue;let j:any;try{j=JSON.parse(payload)}catch{continue};const u=j.usageMetadata;if(u){
-      const promptTokens=usageNumber(u.promptTokenCount)||0
-      const reportedToolUsePromptTokens=usageNumber(u.toolUsePromptTokenCount)
-      const toolUsePromptTokens=reportedToolUsePromptTokens??0
-      const candidatesTokens=usageNumber(u.candidatesTokenCount)||0
-      const reasoningTokens=usageNumber(u.thoughtsTokenCount)||0
-      const modalityTokens=normalizeGeminiModalityUsage(u)
-      yield {type:'usage',usage:{inputTokens:promptTokens+toolUsePromptTokens,contextTokens:promptTokens+toolUsePromptTokens,outputTokens:candidatesTokens+reasoningTokens,totalTokens:usageNumber(u.totalTokenCount)??promptTokens+toolUsePromptTokens+candidatesTokens+reasoningTokens,cacheReadTokens:usageNumber(u.cachedContentTokenCount),reasoningTokens,...(reportedToolUsePromptTokens===undefined?{}:{toolUsePromptTokens:reportedToolUsePromptTokens}),...(modalityTokens?{modalityTokens}:{})}}
-    };for(const p of j.candidates?.[0]?.content?.parts||[]){if(p.text&&p.thought)yield {type:'reasoning',delta:p.text};else if(p.text)yield {type:'text',delta:p.text};if(p.functionCall){yield {type:'tool_call',call:{id:`gemini_${Date.now()}`,type:'function',function:{name:p.functionCall.name,arguments:JSON.stringify(p.functionCall.args||{})}}}}}if(j.candidates?.[0]?.finishReason)yield {type:'done',finishReason:j.candidates[0].finishReason}}
+    let url=`${this.cfg.baseUrl.replace(/\/$/,'')}/v1beta/models/${encodeURIComponent(this.cfg.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.cfg.apiKey || '')}`
+    let headers: Record<string, string> = {'content-type':'application/json'}
+    if (isVertex) {
+      const { project, location, root } = googleVertexProjectLocation(this.cfg)
+      const token = await this.cfg.resolveAuthToken!(signal)
+      url = `${root}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}${googleVertexGeminiModelPath(this.cfg.model, 'streamGenerateContent')}?alt=sse`
+      headers = {'content-type':'application/json', authorization:`Bearer ${token}`, 'x-goog-user-project':project}
+    }
+    const res=await fetch(url,{method:'POST',headers,body:JSON.stringify(body),signal});if(!res.ok){const body=await res.text();throw new ProviderHttpError(res.status,body,responseHeaders(res))};if(!res.body)throw new Error('Gemini returned no stream')
+    let toolCallSequence=0
+    const {sseLines}=await import('./sse.js')
+    for await(const payload of sseLines(res.body,signal,{idleTimeoutMs:this.cfg.streamIdleTimeoutMs??90000})){
+      if(!payload)continue
+      let j:any
+      try{j=JSON.parse(payload)}catch{continue}
+      if (j.error && typeof j.error === 'object') {
+        const failure = j.error as Record<string, unknown>
+        const rawCode = failure.status ?? failure.code ?? failure.type ?? 'unknown'
+        const numericCode = Number(failure.code)
+        const rpcCodes: Record<string, string> = { '4': 'DEADLINE_EXCEEDED', '8': 'RESOURCE_EXHAUSTED', '13': 'INTERNAL', '14': 'UNAVAILABLE' }
+        const providerCode = typeof rawCode === 'number' && rpcCodes[String(rawCode)] ? rpcCodes[String(rawCode)] : String(rawCode)
+        const status = typeof failure.httpStatus === 'number' ? failure.httpStatus : Number.isInteger(numericCode) && numericCode >= 400 && numericCode <= 599 ? numericCode : undefined
+        throw new ProviderStreamError(isVertex ? 'Google Vertex' : 'Gemini', providerCode, String(failure.message || 'provider stream failed'), status)
+      }
+      const u=j.usageMetadata
+      if(u){
+        const promptTokens=usageNumber(u.promptTokenCount)||0
+        const reportedToolUsePromptTokens=usageNumber(u.toolUsePromptTokenCount)
+        const toolUsePromptTokens=reportedToolUsePromptTokens??0
+        const candidatesTokens=usageNumber(u.candidatesTokenCount)||0
+        const reasoningTokens=usageNumber(u.thoughtsTokenCount)||0
+        const modalityTokens=normalizeGeminiModalityUsage(u)
+        yield {type:'usage',usage:{inputTokens:promptTokens+toolUsePromptTokens,contextTokens:promptTokens+toolUsePromptTokens,outputTokens:candidatesTokens+reasoningTokens,totalTokens:usageNumber(u.totalTokenCount)??promptTokens+toolUsePromptTokens+candidatesTokens+reasoningTokens,cacheReadTokens:usageNumber(u.cachedContentTokenCount),reasoningTokens,...(reportedToolUsePromptTokens===undefined?{}:{toolUsePromptTokens:reportedToolUsePromptTokens}),...(modalityTokens?{modalityTokens}:{})}}
+      }
+      for(let partIndex=0;partIndex<(j.candidates?.[0]?.content?.parts||[]).length;partIndex++){
+        const part=j.candidates[0].content.parts[partIndex]
+        if(part.text&&part.thought)yield {type:'reasoning',delta:part.text,...(isVertex?{blockIndex:partIndex}:{}),...(isVertex&&typeof part.thoughtSignature==='string'?{signature:part.thoughtSignature}:{})}
+        else if(part.text)yield {type:'text',delta:part.text}
+        if(part.functionCall){
+          toolCallSequence++
+          const id=typeof part.functionCall.id==='string'&&part.functionCall.id.trim()?part.functionCall.id:`gemini_${toolCallSequence}`
+          const providerMetadata=isVertex&&typeof part.thoughtSignature==='string'&&part.thoughtSignature.trim()?{vertex:{thoughtSignature:part.thoughtSignature}}:undefined
+          yield {type:'tool_call',call:{id,type:'function',function:{name:part.functionCall.name,arguments:JSON.stringify(part.functionCall.args||{})}},...(providerMetadata?{providerMetadata}:{})}
+        }
+      }
+      if(j.candidates?.[0]?.finishReason){yield {type:'done',finishReason:j.candidates[0].finishReason};return}
+    }
   }
 }
 
 function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
+  const isVertex = cfg.descriptorId === 'google-vertex-gemini'
+  const systemMessage = messages.find(item => item.role === 'system')
+  if (systemMessage?.images?.length || systemMessage?.documents?.length) throw new Error('Gemini system instructions support text only; move attachments to a user message.')
   const contents: any[] = []
+  const legacyToolMedia = /gemini-2[.-]5(?:[.-]|$)/i.test(cfg.model)
+  let pendingToolMedia: any[] | undefined
+  const flushToolMedia = () => {
+    if (!pendingToolMedia?.length) return
+    contents.push({ role: 'user', parts: [{ text: 'Attached media from tool result:' }, ...pendingToolMedia] })
+    pendingToolMedia = undefined
+  }
+  const lowerAttachments = (message: ChatMessage): any[] => {
+    const parts: any[] = []
+    for (const image of message.images || []) parts.push({ inlineData: { mimeType: image.mediaType, data: image.data } })
+    for (const document of message.documents || []) {
+      if (document.mediaType === 'application/pdf') {
+        parts.push({ inlineData: { mimeType: document.mediaType, data: document.data } })
+      } else if (['text/plain', 'text/markdown', 'text/csv', 'text/html'].includes(document.mediaType)) {
+        parts.push({ text: `\n[Attached document: ${document.filename}]\n${Buffer.from(document.data, 'base64').toString('utf8')}` })
+      } else {
+        throw new Error(`Gemini generateContent does not support ${document.mediaType} attachments directly. Convert the document to PDF or text before sending.`)
+      }
+    }
+    return parts
+  }
   for (const message of messages.filter(item => item.role !== 'system')) {
+    if (message.role !== 'tool') flushToolMedia()
     if (message.role === 'assistant') {
       const parts: any[] = []
+      const reasoningParts = message.reasoningParts?.length
+        ? message.reasoningParts
+        : message.reasoning
+          ? [{ text: message.reasoning, signature: message.reasoningSignature, redactedData: message.reasoningRedactedData }]
+          : []
+      for (const part of reasoningParts) {
+        if (!part.text) continue
+        parts.push({ text: part.text, thought: true, ...(part.signature ? { thoughtSignature: part.signature } : {}) })
+      }
       if (message.content) parts.push({ text: message.content })
-      for (const call of message.tool_calls || []) parts.push({ functionCall: { name: call.function.name, args: safeJson(call.function.arguments) } })
+      parts.push(...lowerAttachments(message))
+      const calls = message.tool_calls || []
+      const hasSignedCall = calls.some(call => Boolean(vertexThoughtSignature(call)))
+      for (let index = 0; index < calls.length; index++) {
+        const call = calls[index]
+        const functionCall: Record<string, unknown> = { name: call.function.name, args: safeJson(call.function.arguments) }
+        if (isVertex && geminiSupportsFunctionCallIds(cfg.model)) functionCall.id = call.id
+        const signature = isVertex ? vertexThoughtSignature(call) : undefined
+        const replaySignature = signature || (isVertex && !hasSignedCall && index === 0 ? GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR : undefined)
+        parts.push({ functionCall, ...(replaySignature ? { thoughtSignature: replaySignature } : {}) })
+      }
       contents.push({ role: 'model', parts })
     } else if (message.role === 'tool') {
       const call = messages.find(item => item.role === 'assistant' && item.tool_calls?.some(toolCall => toolCall.id === message.tool_call_id))?.tool_calls?.find(toolCall => toolCall.id === message.tool_call_id)
       const name = call?.function.name || message.name || 'tool'
-      contents.push({ role: 'user', parts: [{ functionResponse: { name, response: { output: message.content || '' } } }] })
+      const attachments = lowerAttachments(message)
+      const textAttachments = attachments.filter(part => typeof part.text === 'string').map(part => part.text)
+      const mediaAttachments = attachments.filter(part => part.inlineData || part.fileData)
+      const functionResponse: Record<string, unknown> = { name, response: { output: [message.content || '', ...textAttachments].filter(Boolean).join('\n') } }
+      if (isVertex && geminiSupportsFunctionCallIds(cfg.model) && message.tool_call_id) functionResponse.id = message.tool_call_id
+      if (legacyToolMedia) {
+        contents.push({ role: 'user', parts: [{ functionResponse }] })
+        if (mediaAttachments.length) (pendingToolMedia ??= []).push(...mediaAttachments)
+      } else {
+        if (mediaAttachments.length) functionResponse.parts = mediaAttachments
+        contents.push({ role: 'user', parts: [{ functionResponse }] })
+      }
     } else {
-      contents.push({ role: 'user', parts: [{ text: message.content || '' }] })
+      const parts: any[] = []
+      if (message.content) parts.push({ text: message.content })
+      parts.push(...lowerAttachments(message))
+      contents.push({ role: 'user', parts: parts.length ? parts : [{ text: ' ' }] })
     }
   }
 
@@ -97,6 +228,7 @@ function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[], tools:
   if (cfg.extra && typeof cfg.extra === 'object') Object.assign(body, cfg.extra)
   const declarations = tools.map((tool: any) => ({ name: tool.function.name, description: tool.function.description, parameters: tool.function.parameters }))
   if (declarations.length) body.tools = [{ functionDeclarations: declarations }]
+  flushToolMedia()
   return body
 }
 

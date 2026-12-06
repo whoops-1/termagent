@@ -9,31 +9,64 @@ import { SessionEventBus } from './event-bus.js'
 import type { CommandReceipt, DurableEventEnvelope, EventCategory, EventKind, InteractionRequestState, PermissionRequestState, QuestionRequestState, PermissionResolution, QuestionResolution } from '../protocol/types.js'
 import { firstWriterWins } from '../protocol/types.js'
 import { canonicalJson } from '../util/canonical.js'
+import { acquireProcessLock, releaseProcessLock, type ProcessLockLease } from '../util/process-lock.js'
 
 export type ChatMessage = import('../protocol/api.js').ChatMessage
-export type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } }
-export type SessionEvent = { type:'message'|'meta'|'compaction'|'context.checkpoint'|'context.instructions'|'branch'|'summary'|'todo'|'workflow'|'checkpoint'|'checkpoint.restore'|'turn'|'undo'|'redo'|'skill.search'|'skill.load'|'skill.skip'|'question.asked'|'question.replied'|'question.rejected'|'question.cancelled'|'permission.asked'|'permission.resolved'|'permission.cancelled'|'command.receipt'|'tool.call'|'provider.turn'|'provider.usage'|'task.notification'|'task.notification.consumed'|'prompt.queue'|'mutation'|'diff'|'verification'; ts:number; data:any; eventId?:string; version?:1; sequence?:number; durable?:true; category?:EventCategory; kind?:EventKind }
+export type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string }; providerMetadata?: Record<string, unknown> }
+export type SessionEvent = { type:'message'|'meta'|'compaction'|'context.checkpoint'|'context.instructions'|'branch'|'summary'|'todo'|'workflow'|'checkpoint'|'checkpoint.restore'|'turn'|'undo'|'redo'|'skill.search'|'skill.load'|'skill.skip'|'question.asked'|'question.replied'|'question.rejected'|'question.cancelled'|'permission.asked'|'permission.resolved'|'permission.cancelled'|'command.receipt'|'tool.call'|'provider.turn'|'provider.usage'|'task.notification'|'task.notification.consumed'|'task.reconciliation'|'prompt.queue'|'mutation'|'diff'|'verification'; ts:number; data:any; eventId?:string; version?:1; sequence?:number; durable?:true; category?:EventCategory; kind?:EventKind }
 export type SessionMeta = import('../protocol/api.js').SessionMeta
 export type TurnRecord = { id:string; prompt?:string; beforeSnapshot:string; afterSnapshot?:string; afterProtectedSnapshot?:string; started:number; committed?:number; interruptedAt?:number; beforeMessageCount:number; afterMessageCount?:number; status:'started'|'committed'|'failed'|'interrupted'; recovery?:{reason:'daemon-restart';ownerId:string} }
 
 const SESSION_LOCKS = new Map<string, Promise<void>>()
 const SESSION_BUSY = new Set<string>()
-type TurnLease = { lockPath:string; token:string }
+type TurnLease = ProcessLockLease
+type StateLockLease = ProcessLockLease & { operation:string; sessionRef:string }
+export type SessionStateLockDiagnostics = {
+  acquisitions:number; contentions:number; staleReclaims:number; timeouts:number; retries:number;
+  waitMsTotal:number; waitMsMax:number; holdMsTotal:number; holdMsMax:number;
+  lastOperation?:string; lastSessionRef?:string; lastWaitMs?:number; lastHoldMs?:number;
+  lastRetryCount?:number; lastOwnerPid?:number; lastProcessIdentityRef?:string; lastLogBytes?:number; lastSequence?:number; sequenceIndexWriteFailures:number; sequenceIndexRebuilds:number
+}
+
+const STATE_LOCK_DEFAULT_WAIT_MS = 30_000
+const STATE_LOCK_MAX_WAIT_MS = 120_000
+const SEQUENCE_CHECKPOINT_EVENT_INTERVAL = 32
+const SEQUENCE_CHECKPOINT_BYTE_INTERVAL = 1024 * 1024
+const SEQUENCE_SUFFIX_MAX_BYTES = 16 * 1024 * 1024
+
+function configuredLockWaitMs(value?:number):number {
+  const env=Number(process.env.TERMAGENT_SESSION_LOCK_WAIT_MS)
+  const candidate=value ?? (Number.isFinite(env)&&env>0?env:STATE_LOCK_DEFAULT_WAIT_MS)
+  return Math.max(100,Math.min(STATE_LOCK_MAX_WAIT_MS,Math.floor(candidate)))
+}
+
 
 export class SessionStore {
   readonly root:string
+  private readonly stateLockWaitMs:number
+  private readonly stateLockDiagnosticsValue:SessionStateLockDiagnostics={acquisitions:0,contentions:0,staleReclaims:0,timeouts:0,retries:0,waitMsTotal:0,waitMsMax:0,holdMsTotal:0,holdMsMax:0,sequenceIndexWriteFailures:0,sequenceIndexRebuilds:0}
+  private readonly validatedSequenceIndexes=new Set<string>()
   private snapshots = new Map<string, SnapshotStore>()
   private readonly mutationContext = new AsyncLocalStorage<ReadonlySet<string>>()
   readonly events?: SessionEventBus
-  constructor(root=path.join(process.env.HOME||process.cwd(),'.termagent','sessions'), eventBus?: SessionEventBus) { this.root=root; this.events=eventBus }
+  constructor(root=path.join(process.env.HOME||process.cwd(),'.termagent','sessions'), eventBus?: SessionEventBus, options:{stateLockWaitMs?:number}={}) { this.root=root; this.events=eventBus; this.stateLockWaitMs=configuredLockWaitMs(options.stateLockWaitMs) }
+  /** Aggregate, redacted state-lock timings. Session IDs are represented only by short SHA-256 references. */
+  stateLockDiagnostics():SessionStateLockDiagnostics{return {...this.stateLockDiagnosticsValue}}
   private snapshotStore(cwd:string, id:string) {
     let store=this.snapshots.get(id)
-    if(!store){ store=new SnapshotStore({root:cwd,storeRoot:path.join(path.dirname(this.root),'snapshots',id)}); this.snapshots.set(id,store) }
+    if(!store){
+      const workspace=path.resolve(cwd)
+      const sessionArtifacts=[this.file(id),this.sequenceIndexFile(id),this.turnLockFile(id),this.stateLockFile(id)]
+        .map(file=>path.relative(workspace,path.resolve(file)))
+        .filter(relative=>relative!==''&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&!path.isAbsolute(relative))
+      store=new SnapshotStore({root:cwd,storeRoot:path.join(path.dirname(this.root),'snapshots',id),excludePaths:sessionArtifacts})
+      this.snapshots.set(id,store)
+    }
     return store
   }
-  async create(cwd:string,model:string,parent?:{id:string;at:number;checkpointId?:string;snapshotId?:string}) {
+  async create(cwd:string,model:string,parent?:{id:string;at:number;checkpointId?:string;snapshotId?:string;kind?:'subagent'}) {
     await ensureDir(this.root); const id=`${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`
-    const meta:SessionMeta={id,cwd,model,created:Date.now(),updated:Date.now(),...(parent?{parentId:parent.id,branchPoint:parent.at,parentCheckpointId:parent.checkpointId,parentSnapshotId:parent.snapshotId}: {})}
+    const meta:SessionMeta={id,cwd,model,created:Date.now(),updated:Date.now(),...(parent?{parentId:parent.id,branchPoint:parent.at,parentCheckpointId:parent.checkpointId,parentSnapshotId:parent.snapshotId,...(parent.kind?{kind:parent.kind}:{})}: {})}
     await this.append(id,{type:'meta',ts:Date.now(),data:meta}); if(parent) await this.append(id,{type:'branch',ts:Date.now(),data:parent})
     return meta
   }
@@ -55,89 +88,76 @@ export class SessionStore {
   private stateLockFile(id:string){return path.join(this.root,`.${id}.state.lock`)}
 
   private async acquireTurnLease(id:string):Promise<TurnLease>{
-    await ensureDir(this.root)
-    const lockPath=this.turnLockFile(id)
-    const token=crypto.randomBytes(12).toString('hex')
-    const payload=JSON.stringify({pid:process.pid,token,started:Date.now()})+'\n'
-    for(let attempt=0;attempt<20;attempt++){
-      try{
-        const handle=await fs.open(lockPath,'wx')
-        try{await handle.writeFile(payload,'utf8')}finally{await handle.close()}
-        const lease={lockPath,token}
-        this.leases.set(id,lease)
-        return lease
-      }catch(error){
-        if((error as {code?:string}).code!=='EEXIST') throw error
-        let owner:any
-        try{owner=JSON.parse(await fs.readFile(lockPath,'utf8'))}catch(error){
-          if((error as {code?:string}).code==='ENOENT'){continue}
-          const info=await fs.stat(lockPath).catch(()=>undefined)
-          if(info && Date.now()-info.mtimeMs<5000) throw new Error('Session is busy: another process is acquiring the turn lock')
-          await fs.rm(lockPath,{force:true})
-          continue
-        }
-        const pid=Number(owner?.pid)
-        if(Number.isInteger(pid) && pid>0){
-          try{process.kill(pid,0); throw new Error('Session is busy: another process is running a turn')}
-          catch(error){
-            if((error as {code?:string}).code!=='ESRCH') throw error
-          }
-        }
-        await fs.rm(lockPath,{force:true})
-      }
-    }
-    throw new Error('Session is busy: unable to acquire turn lock')
+    let lease:TurnLease
+    try{lease=await acquireProcessLock(this.turnLockFile(id),{waitMs:100,operation:'session turn admission'})}
+    catch(error){if((error as {code?:string}).code==='ELOCKED')throw Object.assign(new Error('Session is busy: another process is running a turn'),{code:'ELOCKED'});throw error}
+    this.leases.set(id,lease)
+    return lease
   }
 
   private async releaseTurnLease(id:string){
     const lease=this.leases.get(id)
-    if(!lease) return
+    if(!lease)return
     this.leases.delete(id)
-    try{
-      const owner=JSON.parse(await fs.readFile(lease.lockPath,'utf8'))
-      if(owner?.pid===process.pid && owner?.token===lease.token) await fs.rm(lease.lockPath,{force:true})
-    }catch(error){
-      if((error as {code?:string}).code!=='ENOENT') throw error
-    }
+    await releaseProcessLock(lease)
   }
 
   private async acquireMutationLease(id:string){
     return await this.acquireTurnLease(id)
   }
 
-  private async acquireStateLease(id:string):Promise<TurnLease>{
-    await ensureDir(this.root)
+  private async acquireStateLease(id:string,operation='append'):Promise<StateLockLease>{
     const lockPath=this.stateLockFile(id)
-    const token=crypto.randomBytes(12).toString('hex')
-    const payload=JSON.stringify({pid:process.pid,token,started:Date.now()})+'\n'
-    for(let attempt=0;attempt<60;attempt++){
-      try{
-        const handle=await fs.open(lockPath,'wx')
-        try{await handle.writeFile(payload,'utf8')}finally{await handle.close()}
-        return {lockPath,token}
-      }catch(error){
-        if((error as {code?:string}).code!=='EEXIST')throw error
-        let owner:any
-        try{owner=JSON.parse(await fs.readFile(lockPath,'utf8'))}catch(error){
-          if((error as {code?:string}).code==='ENOENT')continue
-          const info=await fs.stat(lockPath).catch(()=>undefined)
-          if(info&&Date.now()-info.mtimeMs<5000){await new Promise(r=>setTimeout(r,10));continue}
-          await fs.rm(lockPath,{force:true});continue
-        }
-        const pid=Number(owner?.pid)
-        if(Number.isInteger(pid)&&pid>0){
-          try{process.kill(pid,0);await new Promise(r=>setTimeout(r,10));continue}catch(error){if((error as {code?:string}).code!=='ESRCH')throw error}
-        }
-        await fs.rm(lockPath,{force:true})
-      }
-    }
-    throw new Error('Session state is busy: unable to acquire state lock')
-  }
-  private async releaseStateLease(lease:TurnLease){
+    const sessionRef=crypto.createHash('sha256').update(id).digest('hex').slice(0,12)
     try{
-      const owner=JSON.parse(await fs.readFile(lease.lockPath,'utf8'))
-      if(owner?.pid===process.pid&&owner?.token===lease.token)await fs.rm(lease.lockPath,{force:true})
-    }catch(error){if((error as {code?:string}).code!=='ENOENT')throw error}
+      const lease=await acquireProcessLock(lockPath,{waitMs:this.stateLockWaitMs,operation:`session state ${operation}`})
+      const diagnostics=this.stateLockDiagnosticsValue
+      diagnostics.acquisitions++
+      if(lease.retries>0)diagnostics.contentions++
+      diagnostics.staleReclaims+=lease.staleReclaims
+      diagnostics.retries+=lease.retries
+      diagnostics.waitMsTotal+=lease.waitedMs
+      diagnostics.waitMsMax=Math.max(diagnostics.waitMsMax,lease.waitedMs)
+      diagnostics.lastOperation=operation
+      diagnostics.lastSessionRef=sessionRef
+      diagnostics.lastWaitMs=Math.round(lease.waitedMs)
+      diagnostics.lastRetryCount=lease.retries
+      diagnostics.lastOwnerPid=lease.lastOwnerPid
+      diagnostics.lastProcessIdentityRef=lease.lastOwnerProcessIdentityRef
+      return {...lease,operation,sessionRef}
+    }catch(error){
+      const failure=error as {code?:string;waitedMs?:number;retries?:number;staleReclaims?:number;lastOwnerPid?:number;lastOwnerProcessIdentityRef?:string}
+      if(failure.code==='ELOCKED'){
+        const diagnostics=this.stateLockDiagnosticsValue
+        const waitedMs=failure.waitedMs??this.stateLockWaitMs
+        diagnostics.timeouts++
+        diagnostics.contentions++
+        diagnostics.retries+=failure.retries??0
+        diagnostics.staleReclaims+=failure.staleReclaims??0
+        diagnostics.waitMsTotal+=waitedMs
+        diagnostics.waitMsMax=Math.max(diagnostics.waitMsMax,waitedMs)
+        diagnostics.lastOperation=operation
+        diagnostics.lastSessionRef=sessionRef
+        diagnostics.lastWaitMs=Math.round(waitedMs)
+        diagnostics.lastRetryCount=failure.retries??0
+        diagnostics.lastOwnerPid=failure.lastOwnerPid
+        diagnostics.lastProcessIdentityRef=failure.lastOwnerProcessIdentityRef
+        throw Object.assign(new Error(`Session state is busy: lock wait exceeded ${Math.round(waitedMs)}ms after ${failure.retries??0} retries${failure.lastOwnerPid?` (owner PID ${failure.lastOwnerPid})`:''}`),{code:'ELOCKED'})
+      }
+      throw error
+    }
+  }
+
+  private async releaseStateLease(lease:StateLockLease){
+    await releaseProcessLock(lease)
+    const holdMs=Math.max(0,performance.now()-lease.acquiredAt),diagnostics=this.stateLockDiagnosticsValue
+    diagnostics.holdMsTotal+=holdMs
+    diagnostics.holdMsMax=Math.max(diagnostics.holdMsMax,holdMs)
+    diagnostics.lastHoldMs=Math.round(holdMs)
+    diagnostics.lastOperation=lease.operation
+    diagnostics.lastSessionRef=lease.sessionRef
+    diagnostics.lastWaitMs=Math.round(lease.waitedMs)
+    diagnostics.lastRetryCount=lease.retries
   }
   async withSessionMutation<T>(id:string,fn:()=>Promise<T>):Promise<T>{
     // Re-entrancy must be scoped to the current async call chain. A process-wide
@@ -147,7 +167,7 @@ export class SessionStore {
     const inherited=this.mutationContext.getStore()
     if(inherited?.has(id))return await fn()
     return await this.withSessionLock(id,async()=>{
-      const lease=await this.acquireStateLease(id)
+      const lease=await this.acquireStateLease(id,'mutation')
       const active=new Set(inherited??[])
       active.add(id)
       try{return await this.mutationContext.run(active,fn)}finally{await this.releaseStateLease(lease)}
@@ -172,36 +192,168 @@ export class SessionStore {
     return events
   }
 
-  private async nextDurableSequence(id:string):Promise<number>{
+  private sequenceIndexFile(id:string){return path.join(this.root,`.${id}.sequence.json`)}
+
+  private async readFileRange(file:string,start:number,length:number):Promise<string | undefined>{
+    const handle=await fs.open(file,'r')
+    try{
+      const output=Buffer.allocUnsafe(length)
+      let position=start,remaining=length,offset=0
+      while(remaining>0){
+        const size=Math.min(64*1024,remaining),buffer=output.subarray(offset,offset+size)
+        const {bytesRead}=await handle.read(buffer,0,size,position)
+        if(bytesRead<=0)return undefined
+        position+=bytesRead;remaining-=bytesRead;offset+=bytesRead
+      }
+      return output.toString('utf8')
+    }finally{await handle.close()}
+  }
+
+  private async readSequenceIndex(id:string):Promise<{sequence:number;bytes:number;lastLineStart:number;lastLineBytes:number;lastLineSha256:string}|undefined>{
+    const file=this.file(id),indexFile=this.sequenceIndexFile(id)
+    let index:any,info:Awaited<ReturnType<typeof fs.stat>>
+    try{[index,info]=await Promise.all([fs.readFile(indexFile,'utf8').then(JSON.parse),fs.stat(file)])}
+    catch(error){if((error as {code?:string}).code==='ENOENT')return undefined;return undefined}
+    if(index?.version!==1||!Number.isSafeInteger(index.sequence)||index.sequence<1||!Number.isSafeInteger(index.bytes)||index.bytes>info.size
+      ||!Number.isSafeInteger(index.lastLineStart)||!Number.isSafeInteger(index.lastLineBytes)||index.lastLineBytes<2
+      ||index.lastLineStart<0||index.lastLineStart+index.lastLineBytes+1!==index.bytes
+      ||typeof index.lastLineSha256!=='string')return undefined
+    const lastLine=await this.readFileRange(file,index.lastLineStart,index.lastLineBytes)
+    if(!lastLine||crypto.createHash('sha256').update(lastLine).digest('hex')!==index.lastLineSha256)return undefined
+    try{const event=JSON.parse(lastLine) as SessionEvent;if(Number(event.sequence)!==index.sequence)return undefined}catch{return undefined}
+    // The append-only JSONL remains authoritative. The full history is scanned
+    // once per SessionStore process; this checkpoint validates its terminal
+    // record and byte boundary on subsequent appends.
+    return {sequence:index.sequence,bytes:index.bytes,lastLineStart:index.lastLineStart,lastLineBytes:index.lastLineBytes,lastLineSha256:index.lastLineSha256}
+  }
+
+  private async writeSequenceIndex(id:string,sequence:number,line:string){
+    const file=this.file(id),target=this.sequenceIndexFile(id),lineBytes=Buffer.byteLength(line)
+    let temporary:string|undefined
+    try{
+      const info=await fs.stat(file)
+      const existing=await this.readSequenceIndex(id)
+      const shouldCheckpoint=!existing || sequence-existing.sequence>=SEQUENCE_CHECKPOINT_EVENT_INTERVAL || info.size-existing.bytes>=SEQUENCE_CHECKPOINT_BYTE_INTERVAL
+      const diagnostics=this.stateLockDiagnosticsValue
+      diagnostics.lastLogBytes=info.size
+      diagnostics.lastSequence=sequence
+      if(!shouldCheckpoint)return
+      const index={version:1,sequence,bytes:info.size,lastLineStart:info.size-lineBytes-1,lastLineBytes:lineBytes,lastLineSha256:crypto.createHash('sha256').update(line).digest('hex')}
+      temporary=`${target}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+      await fs.writeFile(temporary,JSON.stringify(index)+'\n',{encoding:'utf8',mode:0o600,flag:'wx'})
+      await fs.rename(temporary,target)
+    }catch{
+      // The JSONL append has already succeeded. A checkpoint failure must not
+      // turn a committed event into an apparent failed operation; a later
+      // append can recover by scanning the authoritative log.
+      this.validatedSequenceIndexes.delete(id)
+      this.stateLockDiagnosticsValue.sequenceIndexWriteFailures++
+      if(temporary)await fs.rm(temporary,{force:true}).catch(()=>{})
+    }
+  }
+
+  private async sequenceAfterCheckpoint(id:string,index:{sequence:number;bytes:number}):Promise<number>{
+    const file=this.file(id),info=await fs.stat(file),suffixBytes=info.size-index.bytes
+    if(suffixBytes===0)return index.sequence
+    if(suffixBytes<0)throw new Error('Session sequence checkpoint points beyond the durable JSONL log')
+    if(suffixBytes>SEQUENCE_SUFFIX_MAX_BYTES)return await this.scanDurableSequence(id)
+    const handle=await fs.open(file,'r')
+    try{
+      const buffer=Buffer.allocUnsafe(suffixBytes)
+      const {bytesRead}=await handle.read(buffer,0,suffixBytes,index.bytes)
+      if(bytesRead!==suffixBytes)throw new Error('Unable to read complete session JSONL suffix after sequence checkpoint')
+      const text=buffer.toString('utf8')
+      if(!text.endsWith('\n'))throw new Error('Session JSONL suffix contains an incomplete trailing event')
+      let expected=index.sequence+1
+      const lines=text.split('\n')
+      for(let i=0;i<lines.length-1;i++){
+        const line=lines[i]!
+        if(!line.trim())continue
+        let event:SessionEvent
+        try{event=JSON.parse(line) as SessionEvent}catch(error){throw new Error(`Corrupt session log after sequence checkpoint at suffix line ${i+1}: ${(error as Error).message}`)}
+        const candidate=Number.isSafeInteger(event.sequence)&&Number(event.sequence)>0?Number(event.sequence):expected
+        if(candidate!==expected)throw new Error(`Session durable event sequence is not contiguous after checkpoint: expected ${expected}, found ${candidate}`)
+        expected++
+      }
+      return expected-1
+    }finally{await handle.close()}
+  }
+
+  private async scanDurableSequence(id:string):Promise<number>{
     let events:SessionEvent[]=[]
-    try{events=await this.readEventsRaw(id)}catch(error){
-      if((error as {code?:string}).code==='ENOENT')return 1
-      throw error
-    }
-    let maximum=0
+    try{events=await this.readEventsRaw(id)}catch(error){if((error as {code?:string}).code==='ENOENT')return 0;throw error}
+    let expected=1
     for(let i=0;i<events.length;i++){
-      const candidate=Number.isSafeInteger(events[i]?.sequence)&&Number(events[i]?.sequence)>0 ? Number(events[i]!.sequence) : i+1
-      if(candidate>maximum)maximum=candidate
+      const candidate=Number.isSafeInteger(events[i]?.sequence)&&Number(events[i]?.sequence)>0?Number(events[i]!.sequence):expected
+      if(candidate!==expected)throw new Error(`Session durable event sequence is not contiguous: expected ${expected}, found ${candidate} at event ${i+1}`)
+      expected++
     }
-    if(maximum>=Number.MAX_SAFE_INTEGER)throw new Error('Session durable event sequence exhausted safe integer range')
-    return maximum+1
+    return expected-1
+  }
+
+  private async nextDurableSequence(id:string):Promise<number>{
+    if(!this.validatedSequenceIndexes.has(id)){
+      const maximum=await this.scanDurableSequence(id)
+      const index=await this.readSequenceIndex(id)
+      this.validatedSequenceIndexes.add(id)
+      if(index&&index.sequence>maximum)this.stateLockDiagnosticsValue.sequenceIndexRebuilds++
+      return maximum+1
+    }
+    const index=await this.readSequenceIndex(id)
+    if(index)return (await this.sequenceAfterCheckpoint(id,index))+1
+    this.stateLockDiagnosticsValue.sequenceIndexRebuilds++
+    return (await this.scanDurableSequence(id))+1
+  }
+
+  private async readTrailingEventLine(id:string):Promise<{lineStart:number;line:string;terminated:boolean}|undefined>{
+    const file=this.file(id),handle=await fs.open(file,'r')
+    try{
+      const info=await handle.stat()
+      if(info.size===0)return undefined
+      const last=Buffer.allocUnsafe(1)
+      await handle.read(last,0,1,info.size-1)
+      const terminated=last[0]===10
+      let endExclusive=terminated?info.size-1:info.size
+      // Ignore trailing empty JSONL records, as the historical parser did.
+      while(endExclusive>0){
+        const byte=Buffer.allocUnsafe(1)
+        await handle.read(byte,0,1,endExclusive-1)
+        if(byte[0]!==10)break
+        endExclusive--
+      }
+      if(endExclusive===0)return undefined
+      let cursor=endExclusive,lineStart=0
+      while(cursor>0){
+        const length=Math.min(64*1024,cursor),start=cursor-length,chunk=Buffer.allocUnsafe(length)
+        const {bytesRead}=await handle.read(chunk,0,length,start)
+        if(bytesRead<=0)break
+        const newline=chunk.subarray(0,bytesRead).lastIndexOf(10)
+        if(newline>=0){lineStart=start+newline+1;break}
+        cursor=start
+      }
+      const length=endExclusive-lineStart
+      const bytes=Buffer.allocUnsafe(length)
+      const {bytesRead}=await handle.read(bytes,0,length,lineStart)
+      if(bytesRead!==length)throw new Error('Unable to read complete trailing session event')
+      if(bytes.toString('utf8').trim().length===0)return undefined
+      return {lineStart,line:bytes.toString('utf8'),terminated}
+    }finally{await handle.close()}
   }
 
   private async repairTrailingPartialEvent(id:string){
-    let text:string
-    try{text=await fs.readFile(this.file(id),'utf8')}catch(error){
-      if((error as {code?:string}).code==='ENOENT') return
+    let trailing:{lineStart:number;line:string;terminated:boolean}|undefined
+    try{trailing=await this.readTrailingEventLine(id)}catch(error){if((error as {code?:string}).code==='ENOENT')return;throw error}
+    if(!trailing)return
+    try{
+      JSON.parse(trailing.line)
+      if(!trailing.terminated)await fs.appendFile(this.file(id),'\n')
+    }catch(error){
+      if(error instanceof SyntaxError){
+        if(trailing.terminated)throw new Error(`Corrupt trailing session event: ${(error as Error).message}`)
+        await fs.truncate(this.file(id),trailing.lineStart)
+        return
+      }
       throw error
-    }
-    const lines=text.split('\n')
-    let lastNonEmpty=-1
-    for(let i=lines.length-1;i>=0;i--){if(lines[i].trim().length>0){lastNonEmpty=i;break}}
-    if(lastNonEmpty<0) return
-    const candidate=lines[lastNonEmpty]
-    try{JSON.parse(candidate)}catch{
-      if(text.endsWith('\n')) throw new Error(`Corrupt trailing session event at line ${lastNonEmpty+1}`)
-      const offset=lines.slice(0,lastNonEmpty).reduce((total,line)=>total+line.length+1,0)
-      await fs.truncate(this.file(id),offset)
     }
   }
 
@@ -210,14 +362,16 @@ export class SessionStore {
     await this.repairTrailingPartialEvent(id)
     const sequence=await this.nextDurableSequence(id)
     const enriched=enrichStoredEvent(id,event,sequence)
-    await fs.appendFile(this.file(id),JSON.stringify(enriched)+'\n')
+    const line=JSON.stringify(enriched)
+    await fs.appendFile(this.file(id),line+'\n')
+    await this.writeSequenceIndex(id,sequence,line)
     this.events?.publishDurable(toDurableEventEnvelope(id,enriched,sequence))
     return enriched
   }
 
   private async appendUnlocked(id:string,event:SessionEvent){
     if(this.mutationContext.getStore()?.has(id))return await this.appendCore(id,event)
-    const lease=await this.acquireStateLease(id)
+    const lease=await this.acquireStateLease(id,'append')
     try{return await this.appendCore(id,event)}finally{await this.releaseStateLease(lease)}
   }
 
@@ -226,16 +380,13 @@ export class SessionStore {
     return await this.withSessionLock(id,()=>this.appendUnlocked(id,event))
   }
   async currentSequence(id:string):Promise<import('../protocol/types.js').DurableSequence>{
-    let events:SessionEvent[]=[]
-    try{events=await this.readEventsRaw(id)}catch(error){
-      if((error as {code?:string}).code==='ENOENT')return 0 as import('../protocol/types.js').DurableSequence
-      throw error
+    if(this.validatedSequenceIndexes.has(id)){
+      const index=await this.readSequenceIndex(id)
+      if(index)return await this.sequenceAfterCheckpoint(id,index) as import('../protocol/types.js').DurableSequence
+      this.stateLockDiagnosticsValue.sequenceIndexRebuilds++
     }
-    let maximum=0
-    for(let i=0;i<events.length;i++){
-      const candidate=Number.isSafeInteger(events[i]?.sequence)&&Number(events[i]?.sequence)>0 ? Number(events[i]!.sequence) : i+1
-      if(candidate>maximum)maximum=candidate
-    }
+    const maximum=await this.scanDurableSequence(id)
+    this.validatedSequenceIndexes.add(id)
     return maximum as import('../protocol/types.js').DurableSequence
   }
 
@@ -297,7 +448,7 @@ export class SessionStore {
       if(event.type==='permission.asked'){
         const prior=states.get(requestId)
         if(prior && prior.kind==='permission' && prior.status!=='pending') continue
-        states.set(requestId,{kind:'permission',requestId,sessionId:id,revision:Math.max(Number(data.revision||1),prior?.revision||0),status:'pending',tool:String(data.tool||''),...(typeof data.toolCallId==='string'?{toolCallId:data.toolCallId}:{}),action:String(data.action||''),resources:Array.isArray(data.resources)?data.resources.map(String):[],createdAt:Number(data.createdAt||event.ts)})
+        states.set(requestId,{kind:'permission',requestId,sessionId:id,revision:Math.max(Number(data.revision||1),prior?.revision||0),status:'pending',tool:String(data.tool||''),...(typeof data.toolCallId==='string'?{toolCallId:data.toolCallId}:{}),action:String(data.action||''),resources:Array.isArray(data.resources)?data.resources.map(String):[],...(typeof data.originSessionId==='string'?{originSessionId:data.originSessionId}:{}),...(typeof data.taskId==='string'?{taskId:data.taskId}:{}),...(typeof data.specialistRole==='string'?{specialistRole:data.specialistRole}:{}),createdAt:Number(data.createdAt||event.ts)})
         continue
       }
       if(event.type==='permission.resolved' || event.type==='permission.cancelled'){
@@ -351,7 +502,7 @@ export class SessionStore {
         if(!state) throw new Error(`Interaction request not found: ${requestId}`)
         if(state.status!=='pending') return state
         if(signal?.aborted) throw new Error(`Interaction ${requestId} cancelled`)
-        const changed=subscription?.waitForChange() ?? new Promise<boolean>(resolve=>setTimeout(()=>resolve(true),250))
+        const changed=subscription?.waitForChange() ?? new Promise<boolean>(resolve=>setTimeout(()=>resolve(true),100))
         try {
           await Promise.race([changed,timeoutPromise,...(abortPromise?[abortPromise]:[])])
         } catch(error) {
@@ -501,14 +652,59 @@ export class SessionStore {
     if(expected!==actual) throw new Error(`Session belongs to ${loaded.meta.cwd}; refusing to operate on ${cwd}`)
   }
 
-  async consumeTaskNotifications(id:string){
-    return await this.withSessionLock(id,async()=>{
+  /**
+   * Admit a task completion exactly once. The task ID is the idempotency key,
+   * so a worker/recovery retry after a crash cannot create duplicate parent
+   * messages when the notification append succeeded but task state did not.
+   */
+  async appendTaskNotificationOnce(id:string,notification:Record<string,unknown>):Promise<boolean>{
+    const taskId=String(notification.taskId||'').trim()
+    if(!taskId) throw new Error('Task notification requires a taskId')
+    return await this.withSessionMutation(id,async()=>{
+      const loaded=await this.load(id)
+      const exists=loaded.events.some((event:SessionEvent)=>event.type==='task.notification'&&String(event.data?.taskId||'')===taskId)
+      if(exists) return false
+      await this.appendUnlocked(id,{type:'task.notification',ts:Date.now(),data:{...notification,taskId}})
+      return true
+    })
+  }
+
+  /**
+   * Consume pending task results into the current turn atomically. Persisting
+   * the model-visible message and its consumed marker under one session
+   * mutation prevents a crash between acknowledgement and message append
+   * from losing a child result.
+   */
+  async consumeTaskNotifications(id:string,turnId:string):Promise<Array<{notification:any;message:ChatMessage}>>{
+    if(!turnId) throw new Error('Task notification consumption requires an active turnId')
+    return await this.withSessionMutation(id,async()=>{
       const loaded=await this.load(id)
       const notifications=loaded.events.filter((event:SessionEvent)=>event.type==='task.notification').map(event=>event.data).filter(Boolean)
-      const consumed=new Set(loaded.events.filter((event:SessionEvent)=>event.type==='task.notification.consumed').map((event:SessionEvent)=>String(event.data?.taskId||'')))
-      const pending=notifications.filter((item:any)=>item.taskId&&!consumed.has(String(item.taskId)))
-      for(const item of pending) await this.appendUnlocked(id,{type:'task.notification.consumed',ts:Date.now(),data:{taskId:item.taskId,completedAt:item.completedAt}})
-      return pending
+      const consumed=new Set(loaded.events.flatMap((event:SessionEvent)=>{
+        if(event.type==='task.notification.consumed') return [String(event.data?.taskId||'')]
+        if(event.type==='message'&&event.data?.taskNotification?.taskId) return [String(event.data.taskNotification.taskId)]
+        return []
+      }))
+      const seen=new Set<string>()
+      const pending=notifications.filter((item:any)=>{
+        const taskId=String(item?.taskId||'')
+        if(!taskId||consumed.has(taskId)||seen.has(taskId)) return false
+        seen.add(taskId)
+        return true
+      })
+      const admitted:Array<{notification:any;message:ChatMessage}> = []
+      for(const item of pending){
+        const status=String(item.status||'completed')
+        const summary=String(item.summary||'No completion summary was recorded.').trim()
+        const taskId=String(item.taskId)
+        const childSessionId=item.childSessionId?String(item.childSessionId):''
+        const outputPath=item.outputPath?String(item.outputPath):''
+        const noteParts=[`<task-notification id="${taskId}" state="${status}">`,summary,childSessionId?`child_session=${childSessionId}`:'',outputPath?`output_path=${outputPath}`:'','</task-notification>'].filter(Boolean)
+        const message:ChatMessage={role:'user',content:noteParts.join('\n')}
+        await this.appendUnlocked(id,{type:'message',ts:Date.now(),data:{message,turnId,taskNotification:{taskId,completedAt:item.completedAt}}})
+        admitted.push({notification:item,message})
+      }
+      return admitted
     })
   }
 
@@ -762,6 +958,25 @@ export class SessionStore {
     for(const turn of ordered) messages.push(...(byTurn.get(turn.id)||[]))
     return {meta,messages,events}
   }
+  /**
+   * Return transcript-safe messages while retaining task notifications in the
+   * canonical history used by Agent.run(). Internal child results are model
+   * context, not user-authored chat messages.
+   */
+  visibleMessages(loaded:{messages:ChatMessage[];events:SessionEvent[]}):ChatMessage[]{
+    const internal=new Set(loaded.events
+      .filter((event:SessionEvent)=>event.type==='message'&&event.data?.taskNotification?.taskId&&event.data?.message)
+      .map((event:SessionEvent)=>event.data.message as ChatMessage))
+    return loaded.messages.filter((message:ChatMessage)=>{
+      if(internal.has(message)) return false
+      return !(message.role==='user'&&typeof message.content==='string'&&/^<task-notification\b/i.test(message.content.trim()))
+    })
+  }
+  async loadVisible(id:string){
+    const loaded=await this.load(id)
+    return {...loaded,messages:this.visibleMessages(loaded)}
+  }
+
   async appendMessage(id:string,message:ChatMessage,turnId?:string){ await this.append(id,{type:'message',ts:Date.now(),data:turnId?{message,turnId}:message}) }
   async fork(id:string,at?:number){
     const loaded=await this.load(id); if(!loaded.meta) throw new Error(`Invalid session: ${id}`)

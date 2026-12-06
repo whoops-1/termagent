@@ -5,6 +5,7 @@ import { layoutTextInput, promptTextWidth, widthOf } from './tui/text-input.js'
 import { buildEditorKeybinds, type EditorKeybindConfig } from './keybinds.js'
 
 export type PromptResult = { type: 'submit'; value: string } | { type: 'cancel' } | { type: 'exit' }
+export type PromptReadOptions = { cancelOnEscape?: boolean }
 
 type CompletionAnchor = { start: number; end: number }
 const COMPLETION_VIEWPORT = 8
@@ -49,6 +50,7 @@ type EditorOptions = {
   isModalActive?: () => boolean
   isOverlayActive?: () => boolean
   onOverlayKey?: (key: string) => void | Promise<void>
+  onEscape?: () => boolean | void | Promise<boolean | void>
   onInterrupt?: () => boolean | void | Promise<boolean | void>
   onReadStateChange?: (active: boolean) => void
 }
@@ -850,6 +852,13 @@ export class PromptEditor {
         : (!seq.startsWith('\x1b') ? seq : '')
       if (key) { await this.options.onOverlayKey?.(key); return null }
     }
+    // Give an active turn first refusal on a bare Escape, including while
+    // Vim insert mode is enabled. When no turn is active the callback returns
+    // false and the normal Vim Escape transition remains unchanged.
+    if (seq === '\x1b' && this.options.onEscape && this.completionKind === 'command' && !this.completionItems.length) {
+      const handled = await this.options.onEscape()
+      if (handled !== false) return null
+    }
     if (this.vimMode && this.vimNormal) { const vimResult = await this.handleVimSequence(seq); if (vimResult) return vimResult; if (seq !== '\x1b') return null }
     if (this.vimMode && !this.vimNormal && seq === '\x1b') { return await this.handleVimSequence(seq) }
     if (seq === '\x03') {
@@ -859,7 +868,18 @@ export class PromptEditor {
       }
       return this.onCtrlC()
     }
-    if (seq === '\x1b') { this.clearCompletion('cancel'); this.paint(); return null }
+    if (seq === '\x1b') {
+      // Dismiss an editor completion first. When no completion is active, a
+      // bare Escape is the running-turn interrupt binding (if one is active).
+      if (this.completionKind !== 'command' || this.completionItems.length) {
+        this.clearCompletion('cancel')
+        this.paint()
+        return null
+      }
+      this.clearCompletion('cancel')
+      this.paint()
+      return null
+    }
     if (this.completionKind === 'palette' || this.completionKind === 'history' || this.completionKind === 'theme' || this.completionKind === 'effect' || this.completionKind === 'banner') {
       if (seq === '\x7f' || seq === '\b') {
         this.paletteQuery = this.completionQuery.slice(0, -1)
@@ -971,7 +991,7 @@ export class PromptEditor {
     return null
   }
 
-  async read(): Promise<PromptResult> {
+  async read(options: PromptReadOptions = {}): Promise<PromptResult> {
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
       const chunks: Uint8Array[] = []
       for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
@@ -995,11 +1015,22 @@ export class PromptEditor {
         if (this.escapeTimer) clearTimeout(this.escapeTimer)
       }
       const finish = (result: PromptResult) => { cleanup(); resolve(result) }
+      const handleReadSequence = async (seq: string): Promise<boolean> => {
+        if (seq === '\x1b' && options.cancelOnEscape && ['palette', 'history', 'theme', 'effect', 'banner'].includes(this.completionKind)) {
+          this.clearCompletion('cancel')
+          this.paint()
+          finish({ type: 'cancel' })
+          return true
+        }
+        const result = await this.handleSequence(seq)
+        if (result) finish(result)
+        return Boolean(result)
+      }
       const onResize = () => this.paint()
       const onData = async (chunk: string) => {
-        if (this.options.isModalActive?.()) return
+        if (this.options.isModalActive?.() && !this.options.isOverlayActive?.()) return
         for (const ch of chunk) {
-          if (this.options.isModalActive?.()) return
+          if (this.options.isModalActive?.() && !this.options.isOverlayActive?.()) return
           if (this.pasteMode) {
             if (ch === '\x1b') {
             this.escapeBuffer = ch
@@ -1024,6 +1055,20 @@ export class PromptEditor {
             continue
           }
           if (this.escapeBuffer) {
+            if (this.escapeBuffer === '\x1b' && ch === '\x1b') {
+              if (this.escapeTimer) { clearTimeout(this.escapeTimer); this.escapeTimer = undefined }
+              this.escapeBuffer = ''
+              const firstHandled = await handleReadSequence('\x1b')
+              if (firstHandled) return
+              this.escapeBuffer = '\x1b'
+              this.escapeTimer = setTimeout(async () => {
+                if (this.escapeBuffer !== '\x1b') return
+                this.escapeBuffer = ''
+                this.escapeTimer = undefined
+                await handleReadSequence('\x1b')
+              }, 70)
+              continue
+            }
             if (this.escapeTimer) { clearTimeout(this.escapeTimer); this.escapeTimer = undefined }
             this.escapeBuffer += ch
             if (this.escapeBuffer.startsWith('\x1b[M') && this.escapeBuffer.length < 6) continue
@@ -1053,8 +1098,7 @@ export class PromptEditor {
                 else void this.options.onMouse?.(mouse)
                 continue
               }
-              const result = await this.handleSequence(seq)
-              if (result) finish(result)
+              await handleReadSequence(seq)
             } else if (this.escapeBuffer.length > 24) {
               this.escapeBuffer = ''
             }
@@ -1067,8 +1111,7 @@ export class PromptEditor {
               if (this.escapeBuffer !== '\x1b') return
               this.escapeBuffer = ''
               this.escapeTimer = undefined
-              const result = await this.handleSequence('\x1b')
-              if (result) finish(result)
+              await handleReadSequence('\x1b')
             }, 70)
             continue
           }
@@ -1128,12 +1171,18 @@ function isSubsequence(query: string, candidate: string) {
   return i === query.length
 }
 
-export function defaultCompletionItems(commands: string[], agents: string[], cwd: string): (value: string, cursor: number) => Promise<CompletionItem[]> {
+export type CommandCompletionEntry = string | { name: string; description?: string; argumentHint?: string }
+
+export function defaultCompletionItems(commands: CommandCompletionEntry[], agents: string[], cwd: string): (value: string, cursor: number) => Promise<CompletionItem[]> {
   return async (value: string, cursor: number) => {
     const prefix = value.slice(0, cursor)
     if (prefix.startsWith('/') && !prefix.includes('\n')) {
       const commandMatch = /^\/(\S*)$/.exec(prefix)
-      if (commandMatch) return commands.map(x => ({ id: `command:${x}`, label: `/${x}`, value: `/${x}` }))
+      if (commandMatch) return commands.map(entry => {
+        const command = typeof entry === 'string' ? { name: entry } : entry
+        const detail = [command.description, command.argumentHint].filter(Boolean).join(' · ')
+        return { id: `command:${command.name}`, label: `/${command.name}`, value: `/${command.name}`, ...(detail ? { detail } : {}) }
+      })
       const agentMatch = /^\/agent\s+(\S*)$/.exec(prefix)
       if (agentMatch) return agents.map(x => ({ id: `agent:${x}`, label: `/agent ${x}`, value: `/agent ${x}` }))
       return []

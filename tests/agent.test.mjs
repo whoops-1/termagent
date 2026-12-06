@@ -45,27 +45,77 @@ test('autonomous mode instructs plan, implementation and verification', async()=
   const agent=new Agent(new P(),registry,store,2); await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'fix it',autonomous:true});
   assert.match(seen,/AUTONOMOUS MODE/); assert.match(seen,/verify_project/); await rm(root,{recursive:true,force:true})
 })
-test('agent tool loop is protected by the repeat guard before a provider can burn an unlimited turn', async()=>{
-  const root=await mkdtemp(path.join(tmpdir(),'termagent-uncapped-'))
+test('autonomous runs have no implicit forty-step ceiling', async()=>{
+  const root=await mkdtemp(path.join(tmpdir(),'termagent-autonomous-long-'))
   const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
   const registry=new ToolRegistry(new PermissionGate('auto'))
-  registry.add({name:'read_file',description:'read',risk:'read',schema:{type:'object'},execute:async()=>({output:'ok'})})
+  let executed=0
+  const item={id:'1',task:'Complete all scripted work steps',status:'pending'}
+  registry.add({name:'todo',description:'set the plan',risk:'read',schema:{type:'object'},execute:async()=>({output:JSON.stringify([item])})})
+  registry.add({name:'work_step',description:'perform one work step',risk:'shell',schema:{type:'object',properties:{step:{type:'integer'}},required:['step']},execute:async(args)=>{executed++;return {output:`completed step ${args.step}`}}})
+  registry.add({name:'verify_project',description:'verify completed work',risk:'read',schema:{type:'object'},execute:async()=>({output:'verification passed',metadata:{status:'passed',ok:true}})})
+  const previous=process.env.TERMAGENT_AUTONOMOUS_MAX_STEPS
+  delete process.env.TERMAGENT_AUTONOMOUS_MAX_STEPS
   class P {
     calls=0
     async *stream(messages,schemas){
       this.calls++
-      if(this.calls<=35){
-        yield {type:'tool_call',call:{id:`c${this.calls}`,type:'function',function:{name:'read_file',arguments:'{}'}}}
+      if(this.calls===1){
+        yield {type:'tool_call',call:{id:'todo-plan',type:'function',function:{name:'todo',arguments:'{}'}}}
+      } else if(this.calls<=46){
+        yield {type:'tool_call',call:{id:`auto-step-${this.calls}`,type:'function',function:{name:'work_step',arguments:JSON.stringify({step:this.calls-1})}}}
+      } else if(this.calls===47){
+        yield {type:'tool_call',call:{id:'verify-final',type:'function',function:{name:'verify_project',arguments:'{}'}}}
+      } else {
+        yield {type:'text',delta:'autonomous work completed'}
+        yield {type:'done',finishReason:'stop'}
+        return
+      }
+      yield {type:'done',finishReason:'tool_calls'}
+    }
+  }
+  try {
+    const provider=new P(); const agent=new Agent(provider,registry,store,0)
+    let output=''
+    await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'complete the autonomous task',autonomous:true,onText:value=>output+=value})
+    assert.ok(executed>40,`expected more than 40 work steps, got ${executed}`)
+    assert.equal(executed,45)
+    assert.equal(provider.calls,48)
+    assert.equal(output,'autonomous work completed')
+  } finally {
+    if(previous===undefined) delete process.env.TERMAGENT_AUTONOMOUS_MAX_STEPS
+    else process.env.TERMAGENT_AUTONOMOUS_MAX_STEPS=previous
+    await rm(root,{recursive:true,force:true})
+  }
+})
+
+test('agent can execute more than fifty tool rounds by default', async()=>{
+  const root=await mkdtemp(path.join(tmpdir(),'termagent-long-turn-'))
+  const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
+  const registry=new ToolRegistry(new PermissionGate('auto'))
+  let executed=0
+  registry.add({name:'work_step',description:'perform one work step',risk:'shell',schema:{type:'object',properties:{step:{type:'integer'}},required:['step']},execute:async(args)=>{executed++;return {output:`completed step ${args.step}`}}})
+  class P {
+    calls=0
+    async *stream(messages,schemas){
+      this.calls++
+      if(this.calls<=60){
+        assert.equal(schemas.length,1)
+        yield {type:'tool_call',call:{id:`step-${this.calls}`,type:'function',function:{name:'work_step',arguments:JSON.stringify({step:this.calls})}}}
         yield {type:'done',finishReason:'tool_calls'}
       } else {
-        yield {type:'text',delta:'stopped by provider'}
+        assert.equal(schemas.length,1)
+        yield {type:'text',delta:'completed sixty steps'}
         yield {type:'done',finishReason:'stop'}
       }
     }
   }
   const provider=new P(); const agent=new Agent(provider,registry,store,0)
-  await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'explore'})
-  assert.equal(provider.calls,4)
+  let output=''
+  await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'complete the long task',onText:value=>output+=value})
+  assert.equal(provider.calls,61)
+  assert.equal(executed,60)
+  assert.equal(output,'completed sixty steps')
   await rm(root,{recursive:true,force:true})
 })
 
@@ -124,17 +174,17 @@ test('agent forwards explicit reasoning and persists it with the assistant messa
   assert.equal(assistant.content,'Done')
   await rm(root,{recursive:true,force:true})
 })
-test('normal turns stop after repeated identical tool calls', async()=>{
+test('normal turns stop only after an extended streak of identical tool calls', async()=>{
   const root=await mkdtemp(path.join(tmpdir(),'termagent-loop-identical-'))
   const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
   const registry=new ToolRegistry(new PermissionGate('auto'))
-  registry.add({name:'read_file',description:'read',risk:'read',schema:{type:'object'},execute:async()=>({output:'ok'})})
+  registry.add({name:'repeat_action',description:'repeat',risk:'shell',schema:{type:'object'},execute:async()=>({output:'ok'})})
   class P {
     calls=0
     async *stream(messages,schemas){
       this.calls++
-      if(this.calls<=3){
-        yield {type:'tool_call',call:{id:`c${this.calls}`,type:'function',function:{name:'read_file',arguments:'{"path":"README.md"}'}}}
+      if(this.calls<=32){
+        yield {type:'tool_call',call:{id:`c${this.calls}`,type:'function',function:{name:'repeat_action',arguments:'{"path":"same"}'}}}
         yield {type:'done',finishReason:'tool_calls'}
       } else {
         assert.equal(schemas.length,0)
@@ -147,13 +197,13 @@ test('normal turns stop after repeated identical tool calls', async()=>{
   const agent=new Agent(provider,registry,store,0,12000,2,s=>{status=s})
   let out=''
   await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'read the file',onText:s=>out+=s})
-  assert.equal(provider.calls,4)
+  assert.equal(provider.calls,33)
   assert.match(status,/loop guard/)
   assert.equal(out,'loop stopped')
   await rm(root,{recursive:true,force:true})
 })
 
-test('normal turns stop after three consecutive write-only rounds', async()=>{
+test('normal turns may perform long sequences of write-only edits by default', async()=>{
   const root=await mkdtemp(path.join(tmpdir(),'termagent-loop-writes-'))
   const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
   const registry=new ToolRegistry(new PermissionGate('auto'))
@@ -162,32 +212,39 @@ test('normal turns stop after three consecutive write-only rounds', async()=>{
     calls=0
     async *stream(messages,schemas){
       this.calls++
-      if(this.calls<=3){
+      if(this.calls<=12){
         const content=`version-${this.calls}\n`
-        yield {type:'tool_call',call:{id:`w${this.calls}`,type:'function',function:{name:'write_file',arguments:JSON.stringify({path:'loop.txt',content})}}}
+        yield {type:'tool_call',call:{id:`w${this.calls}`,type:'function',function:{name:'write_file',arguments:JSON.stringify({path:`loop-${this.calls}.txt`,content})}}}
         yield {type:'done',finishReason:'tool_calls'}
       } else {
-        assert.equal(schemas.length,0)
-        yield {type:'text',delta:'completed after safety stop'}
+        assert.ok(schemas.length>0)
+        yield {type:'text',delta:'completed after twelve edits'}
         yield {type:'done',finishReason:'stop'}
       }
     }
   }
   const provider=new P(); let status=''; const agent=new Agent(provider,registry,store,0,12000,2,s=>{status=s})
   let out=''; await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'create the file',onText:s=>out+=s})
-  assert.equal(provider.calls,4)
-  assert.match(status,/loop guard/)
-  assert.match(out,/completed after safety stop/)
-  assert.equal(await readFile(path.join(root,'loop.txt'),'utf8'),'version-3\n')
+  assert.equal(provider.calls,13)
+  assert.doesNotMatch(status,/loop guard/)
+  assert.match(out,/completed after twelve edits/)
+  for(let index=1;index<=12;index++) assert.equal(await readFile(path.join(root,`loop-${index}.txt`),'utf8'),`version-${index}\n`)
   await rm(root,{recursive:true,force:true})
 })
-test('configured interactive tool rounds default to 50 and explicit zero remains opt-out', async()=>{
+test('specialist role definitions do not impose hidden round ceilings', async()=>{
+  const { SPECIALIST_ROLES } = await import('../dist/agent/specialists.js')
+  for(const role of Object.values(SPECIALIST_ROLES)) assert.equal(role.maxRounds,0,`${role.name} should be unlimited by default`)
+})
+
+test('interactive tool rounds are unlimited by default and explicit caps remain supported', async()=>{
   const { loadConfig } = await import('../dist/config/config.js')
   const root=await mkdtemp(path.join(tmpdir(),'termagent-loop-config-'))
   const original=process.env.TERMAGENT_MAX_TOOL_ROUNDS
   delete process.env.TERMAGENT_MAX_TOOL_ROUNDS
   try {
-    assert.equal((await loadConfig(root)).maxToolRounds,50)
+    assert.equal((await loadConfig(root)).maxToolRounds,0)
+    process.env.TERMAGENT_MAX_TOOL_ROUNDS='12'
+    assert.equal((await loadConfig(root)).maxToolRounds,12)
     process.env.TERMAGENT_MAX_TOOL_ROUNDS='0'
     assert.equal((await loadConfig(root)).maxToolRounds,0)
   } finally {
@@ -219,15 +276,30 @@ test('semantic loop guard stops a repeating no-progress execution cycle', async(
       }
     }
   }
+  const previous={
+    repeat:process.env.TERMAGENT_REPEAT_TOOL_THRESHOLD,
+    semantic:process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD,
+    nudge:process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD,
+    constrain:process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD,
+  }
+  process.env.TERMAGENT_REPEAT_TOOL_THRESHOLD='32'
+  process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD='3'
+  process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD='1'
+  process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD='2'
   const provider=new P(); let status=''; let out=''
   const agent=new Agent(provider,registry,store,0,12000,1,s=>{status=s})
-  await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'finish the task',onText:s=>out+=s})
+  try { await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'finish the task',onText:s=>out+=s}) }
+  finally {
+    for(const [key,name] of [['repeat','TERMAGENT_REPEAT_TOOL_THRESHOLD'],['semantic','TERMAGENT_SEMANTIC_LOOP_THRESHOLD'],['nudge','TERMAGENT_SEMANTIC_NUDGE_THRESHOLD'],['constrain','TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD']]) {
+      if(previous[key]===undefined) delete process.env[name]; else process.env[name]=previous[key]
+    }
+  }
   assert.equal(provider.calls,5)
   assert.match(status,/loop guard: the agent repeated the same no-progress execution state/i)
   assert.equal(out,'loop stopped safely')
   await rm(root,{recursive:true,force:true})
 })
-test('agent stops prolonged read-only churn', async()=>{
+test('agent does not stop prolonged read-only work by default', async()=>{
   const root=await mkdtemp(path.join(tmpdir(),'termagent-read-churn-'))
   const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
   const registry=new ToolRegistry(new PermissionGate('auto'))
@@ -236,12 +308,12 @@ test('agent stops prolonged read-only churn', async()=>{
     calls=0
     async *stream(messages,schemas){
       this.calls++
-      if(this.calls<=32){
+      if(this.calls<=40){
         assert.equal(schemas.length,1)
         yield {type:'tool_call',call:{id:`r${this.calls}`,type:'function',function:{name:'task_status',arguments:JSON.stringify({task:`probe-${this.calls}`})}}}
         yield {type:'done',finishReason:'tool_calls'}
       } else {
-        assert.equal(schemas.length,0)
+        assert.equal(schemas.length,1)
         yield {type:'text',delta:'read loop stopped'}
         yield {type:'done',finishReason:'stop'}
       }
@@ -251,10 +323,46 @@ test('agent stops prolonged read-only churn', async()=>{
   const agent=new Agent(provider,registry,store,0,12000,1,s=>{status=s})
   let output=''
   await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'inspect the repository',onText:s=>output+=s})
-  assert.equal(provider.calls,33)
-  assert.match(status,/read-only rounds without changing files/i)
+  assert.equal(provider.calls,41)
+  assert.doesNotMatch(status,/loop guard/)
   assert.equal(output,'read loop stopped')
   await rm(root,{recursive:true,force:true})
+})
+
+test('read-only round guard remains available as an explicit setting', async()=>{
+  const root=await mkdtemp(path.join(tmpdir(),'termagent-read-cap-'))
+  const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
+  const registry=new ToolRegistry(new PermissionGate('auto'))
+  registry.add({name:'inspect',description:'inspect',risk:'read',schema:{type:'object',properties:{index:{type:'integer'}}},execute:async()=>({output:'inspected'})})
+  const previous=process.env.TERMAGENT_READ_LOOP_ROUNDS
+  process.env.TERMAGENT_READ_LOOP_ROUNDS='3'
+  class P {
+    calls=0
+    async *stream(messages,schemas){
+      this.calls++
+      if(this.calls<=3){
+        assert.equal(schemas.length,1)
+        yield {type:'tool_call',call:{id:`inspect-${this.calls}`,type:'function',function:{name:'inspect',arguments:JSON.stringify({index:this.calls})}}}
+        yield {type:'done',finishReason:'tool_calls'}
+      } else {
+        assert.equal(schemas.length,0)
+        yield {type:'text',delta:'bounded by explicit setting'}
+        yield {type:'done',finishReason:'stop'}
+      }
+    }
+  }
+  try {
+    const provider=new P(); let status=''; const agent=new Agent(provider,registry,store,0,12000,1,value=>{status=value})
+    let output=''
+    await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'inspect repeatedly',onText:value=>output+=value})
+    assert.equal(provider.calls,4)
+    assert.match(status,/read-only rounds without changing files/i)
+    assert.equal(output,'bounded by explicit setting')
+  } finally {
+    if(previous===undefined) delete process.env.TERMAGENT_READ_LOOP_ROUNDS
+    else process.env.TERMAGENT_READ_LOOP_ROUNDS=previous
+    await rm(root,{recursive:true,force:true})
+  }
 })
 
 test('completed persisted todos are not restored as active state on a new turn', async()=>{
@@ -391,6 +499,34 @@ test('todo completion gate forces a final text-only turn immediately after all t
   await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'finish it',onText:s=>out+=s})
   assert.equal(provider.calls,2)
   assert.equal(out,'all done')
+  await rm(root,{recursive:true,force:true})
+})
+
+test('build mode does not keep injecting exploration guidance after relevant files are found', async()=>{
+  const root=await mkdtemp(path.join(tmpdir(),'termagent-build-guidance-'))
+  const store=new SessionStore(path.join(root,'sessions')); const meta=await store.create(root,'mock')
+  await writeFile(path.join(root,'target.ts'),'export const target = 1\n','utf8')
+  const registry=new ToolRegistry(new PermissionGate('auto'))
+  builtinTools({timeout:5000,maxOutput:5000}).forEach(tool=>registry.add(tool))
+  class P {
+    calls=0
+    secondRoundMessages=''
+    async *stream(messages,schemas){
+      this.calls++
+      if(this.calls===1){
+        yield {type:'tool_call',call:{id:'read-target',type:'function',function:{name:'read_file',arguments:JSON.stringify({path:'target.ts',startLine:1,endLine:1})}}}
+        yield {type:'done',finishReason:'tool_calls'}
+      } else {
+        this.secondRoundMessages=messages.map(message=>String(message.content||'')).join('\n')
+        yield {type:'text',delta:'ready to implement'}
+        yield {type:'done',finishReason:'stop'}
+      }
+    }
+  }
+  const provider=new P(); const agent=new Agent(provider,registry,store,0)
+  await agent.run({sessionId:meta.id,messages:[],cwd:root,instructions:'test',prompt:'make a targeted change to target.ts'})
+  assert.equal(provider.calls,2)
+  assert.doesNotMatch(provider.secondRoundMessages,/EXPLORATION GUIDANCE:/i)
   await rm(root,{recursive:true,force:true})
 })
 

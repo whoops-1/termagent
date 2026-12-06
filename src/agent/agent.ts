@@ -1,6 +1,9 @@
 import { normalizeProviderUsageReport, type Provider, type ProviderUsageReport } from '../providers/types.js'
+import { getProviderAdapter } from '../providers/registry.js'
 import { captureProviderTrace } from '../providers/trace.js'
-import type { ChatMessage } from '../session/store.js'
+import type { ChatMessage, ToolCall } from '../session/store.js'
+import type { ChatDocumentAttachment, ChatImageAttachment, ChatReasoningPart } from '../protocol/api.js'
+import { normalizeChatMediaAttachments } from '../session/media.js'
 import { SessionStore } from '../session/store.js'
 import { ToolRegistry } from '../tools/registry.js'
 import { compactMessages, microPruneToolResults } from './compaction.js'
@@ -8,7 +11,7 @@ import { allocateContextSections, createContextBudget, estimateMessageTokens, es
 import { resolveContextLimits } from '../context/model-limits.js'
 import { withRetry } from './retry.js'
 import { isProviderContextOverflowError } from '../providers/errors.js'
-import { discoverSkills, formatSkillSearchResults, type SkillSearchResult } from '../skills/discovery.js'
+import { discoverSkills, type SkillSearchResult } from '../skills/discovery.js'
 import { formatSkillDescriptors, type SkillDescriptor } from '../skills/catalog.js'
 import { profileFor } from './profiles.js'
 import type { CustomAgent } from './custom.js'
@@ -21,6 +24,7 @@ import type { PluginHookManager } from '../plugins/hooks.js'
 import { FileReadStateCache } from '../tools/file-state.js'
 import { ExplorationState } from '../context/exploration.js'
 import { ToolCallLifecycle, classifyToolError, normalizeToolCalls, parseToolArguments } from './tool-call-lifecycle.js'
+import { coalesceWebSearchFetchCalls, removeEmptyWebToolCalls } from './web-tool-coalescer.js'
 import { XmlToolCallStreamParser } from './text-tool-call-parser.js'
 import type { QuestionResponse } from '../tools/types.js'
 import { machineStateFromRuntime, renderMachineState, type ContextMachineState, type ContextInstructionReference } from '../context/state.js'
@@ -37,6 +41,7 @@ import { TaskManager } from '../tasks/manager.js'
 import { specialistRole } from './specialists.js'
 import { canonicalJson } from '../util/canonical.js'
 import crypto from 'node:crypto'
+import type { LspDocumentCoordinator, LspMutationDiagnostic } from '../lsp/documents.js'
 
 const WRITE_TOOLS = new Set(['write_file','edit_file','apply_patch'])
 
@@ -171,8 +176,19 @@ export class Agent {
     this.toolOutputStore=new ToolOutputStore(toolOutputOptions)
   }
 
-  async run(input:{sessionId:string;messages:ChatMessage[];cwd:string;instructions:string;repositoryContext?:string;skillsContext?:string;prompt?:string;onText?:(s:string)=>void;onTool?:(name:string,args:any,callId?:string)=>void;onToolResult?:(name:string,out:string,metadata?:any)=>void;onReasoning?:(s:string)=>void;autonomous?:boolean;mode?:string;customAgent?:CustomAgent;scopePaths?:string[];signal?:AbortSignal;onQuestion?: (questions:any[], signal?:AbortSignal)=>Promise<string[][]|QuestionResponse>;onTodo?:(items:TodoItem[])=>void;onExplorationTelemetry?:(snapshot:ExplorationTelemetrySnapshot)=>void;onExplorationState?:(snapshot:ReturnType<ExplorationState['snapshot']>)=>void;skillDiscoverySuppressed?:boolean;explicitSkill?:{id:string;content:string;sha256:string};allowedTools?:string[];taskId?:string;delegationDepth?:number;specialistRole?:string;onUsage?:(usage:ProviderUsageReport)=>void;onContextEstimate?:(tokens:number,contextWindow:number)=>void}){
+  async run(input:{sessionId:string;messages:ChatMessage[];cwd:string;instructions:string;repositoryContext?:string;skillsContext?:string;prompt?:string;images?:ChatImageAttachment[];documents?:ChatDocumentAttachment[];onText?:(s:string)=>void;onTool?:(name:string,args:any,callId?:string)=>void;onToolResult?:(name:string,out:string,metadata?:any)=>void;onReasoning?:(s:string)=>void;autonomous?:boolean;mode?:string;customAgent?:CustomAgent;scopePaths?:string[];signal?:AbortSignal;onQuestion?: (questions:any[], signal?:AbortSignal)=>Promise<string[][]|QuestionResponse>;onTodo?:(items:TodoItem[])=>void;onExplorationTelemetry?:(snapshot:ExplorationTelemetrySnapshot)=>void;onExplorationState?:(snapshot:ReturnType<ExplorationState['snapshot']>)=>void;skillDiscoverySuppressed?:boolean;explicitSkill?:{id:string;content:string;sha256:string};allowedTools?:string[];taskId?:string;delegationDepth?:number;specialistRole?:string;onUsage?:(usage:ProviderUsageReport)=>void;onContextEstimate?:(tokens:number,contextWindow:number)=>void;lspDocuments?:LspDocumentCoordinator}){
     const messages=input.messages
+    const media = normalizeChatMediaAttachments({ images: input.images, documents: input.documents })
+    const adapter = this.provider.adapterId ? getProviderAdapter(this.provider.adapterId) : undefined
+    if (media.images?.length && (!adapter || adapter.capabilities.imageInput === 'unsupported')) {
+      throw new Error(`Image attachments are not supported by provider adapter "${this.provider.adapterId || this.provider.id}".`)
+    }
+    if (media.images?.length && this.provider.config?.capabilities?.vision === false) {
+      throw new Error(`The selected model "${this.provider.model}" is declared as not supporting image input.`)
+    }
+    if (media.documents?.length && (!adapter || adapter.capabilities.documentInput === undefined || adapter.capabilities.documentInput === 'unsupported')) {
+      throw new Error(`Document attachments are not supported by provider adapter "${this.provider.adapterId || this.provider.id}".`)
+    }
     const readFileState = new FileReadStateCache()
     const explorationState = new ExplorationState(input.cwd, input.scopePaths)
     const explorationTelemetry = new ExplorationTelemetry()
@@ -195,12 +211,16 @@ export class Agent {
     const toolAllowed = (name:string) => (!configuredAllowed || configuredAllowed.has(name)) && !configuredDisallowed.has(name)
     const rounds=custom?.steps ?? profile.maxRounds
     const loopGuard=new ToolLoopGuard({
-      repeatThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_REPEAT_TOOL_THRESHOLD, 3),
-      writeOnlyRoundThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_WRITE_LOOP_ROUNDS, 3),
-      semanticRepeatThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD, 3, 2, 12),
-      semanticNudgeThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD, 1, 1, 12),
-      semanticConstrainThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD, 2, 2, 12),
-      readOnlyRoundThreshold: mode==='explore' ? Number.MAX_SAFE_INTEGER : this.readLoopGuardLimit(process.env.TERMAGENT_READ_LOOP_ROUNDS, 32),
+      // Exact repeated calls remain protected, but a short retry streak is not
+      // enough to stop a long-running task after a context compaction/retry.
+      repeatThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_REPEAT_TOOL_THRESHOLD, 32),
+      // A count of consecutive reads/writes alone is not proof of a loop.
+      // These legacy guards are opt-in through their environment variables.
+      writeOnlyRoundThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_WRITE_LOOP_ROUNDS, Number.MAX_SAFE_INTEGER),
+      semanticRepeatThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD, 32, 2, 32),
+      semanticNudgeThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD, 8, 1, 32),
+      semanticConstrainThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD, 16, 2, 32),
+      readOnlyRoundThreshold: this.readLoopGuardLimit(process.env.TERMAGENT_READ_LOOP_ROUNDS, Number.MAX_SAFE_INTEGER),
     })
     let loopStopReason:string|undefined
     let completionRequested:string|undefined
@@ -297,9 +317,15 @@ export class Agent {
     redactCompletedTodoToolMessages(messages)
     clearStaleTodoSections(messages,persistedTodo)
     let currentTodoItems=persistedTodo
-    const workflow=enforcedAutonomous ? new ExecutionWorkflow(initialWorkflow(),Number(process.env.TERMAGENT_VERIFY_MAX_ITERATIONS||3)) : undefined
+    const workflow=enforcedAutonomous ? new ExecutionWorkflow(
+      initialWorkflow(),
+      this.readLoopGuardLimit(process.env.TERMAGENT_VERIFY_MAX_ITERATIONS,3,1,20),
+      this.readLoopGuardLimit(process.env.TERMAGENT_WORKFLOW_NO_PROGRESS_ROUNDS,Number.MAX_SAFE_INTEGER),
+      this.readLoopGuardLimit(process.env.TERMAGENT_WORKFLOW_REPEAT_TOOL_CALLS,32,2,64),
+    ) : undefined
     const skillDiscoveryEnabled = !input.skillDiscoverySuppressed && Boolean(this.tools.get('search_skills'))
     let discoveredSkills:SkillSearchResult[]=[]
+    let availableSkillDescriptors:SkillDescriptor[]=this.skills as SkillDescriptor[]
     const discoveryKeys=new Set<string>()
     const recordSkillDiscovery=async(signal:string,query:string)=>{
       if(!skillDiscoveryEnabled || !query.trim()) return [] as SkillSearchResult[]
@@ -307,6 +333,7 @@ export class Agent {
       if(discoveryKeys.has(key)) return discoveredSkills
       discoveryKeys.add(key)
       const result=await discoverSkills(input.cwd,query,signal,{limit:8})
+      availableSkillDescriptors=result.descriptors
       const merged=new Map(discoveredSkills.map(skill=>[skill.id,skill]))
       for(const skill of result.results) merged.set(skill.id,skill)
       discoveredSkills=[...merged.values()].sort((a,b)=>b.relevance-a.relevance||a.id.localeCompare(b.id)).slice(0,12)
@@ -314,7 +341,7 @@ export class Agent {
       if(result.results.length===0) await this.sessions.append(input.sessionId,{type:'skill.skip',ts:Date.now(),data:{signal,query,reason:'no-match'}})
       return result.results
     }
-    const renderSkillContext=()=>formatSkillSearchResults(discoveredSkills,5000)
+    const renderSkillContext=()=>formatSkillDescriptors(availableSkillDescriptors,5000,discoveredSkills.map(skill=>skill.id))
     const buildSchemas=()=>{
       const phase=workflow?.state.phase || 'none'
       const bounded=this.tools.selectSchemas({
@@ -323,6 +350,7 @@ export class Agent {
         workflowPhase:phase,
         allowedTools:configuredAllowed,
         disallowedTools:configuredDisallowed,
+        lspAvailable:Boolean(input.lspDocuments),
         allowWrite,
         allowShell,
         budgetTokens:budget.toolSchemaTokens,
@@ -583,22 +611,48 @@ export class Agent {
 
     const turnNumberHint=messages.length+1
     const turn=await this.sessions.beginTurn(input.sessionId,input.cwd,messages,input.prompt)
-    const notifications=await this.sessions.consumeTaskNotifications(input.sessionId)
-    for(const notification of notifications){
-      const status=String(notification.status||'completed')
-      const summary=String(notification.summary||'No completion summary was recorded.').trim()
-      const taskId=String(notification.taskId||'unknown')
-      const childSessionId=notification.childSessionId?String(notification.childSessionId):''
-      const outputPath=notification.outputPath?String(notification.outputPath):''
-      const noteParts=[`<task-notification id="${taskId}" state="${status}">`,summary,childSessionId?`child_session=${childSessionId}`:'',outputPath?`output_path=${outputPath}`:'','</task-notification>'].filter(Boolean)
-      const message:ChatMessage={role:'user',content:noteParts.join('\n')}
-      messages.push(message)
-      await this.sessions.appendMessage(input.sessionId,message,turn.id)
+    const injectPendingTaskNotifications=async()=>{
+      const admitted=await this.sessions.consumeTaskNotifications(input.sessionId,turn.id)
+      for(const item of admitted) messages.push(item.message)
+      if(admitted.length) this.onStatus?.(`received ${admitted.length} background task result${admitted.length===1?'':'s'}`)
+      return admitted.length
     }
+    const injectPendingLspDiagnosticNotifications=async()=>{
+      const updates=input.lspDocuments?.collectDiagnosticUpdates?.() ?? []
+      if(!updates.length) return 0
+      const lines=updates.map((item:LspMutationDiagnostic)=>{
+        const summary=`${item.filePath}: ${item.status} (${item.errorCount} errors, ${item.warningCount} warnings)`
+        const detail=item.diagnostics.slice(0,4).map(diagnostic=>{
+          const severity=diagnostic.severity===1?'error':diagnostic.severity===2?'warning':'info'
+          return `  - ${severity}: ${String(diagnostic.message).slice(0,240)}`
+        })
+        return [summary,...detail,...(item.diagnosticCount>detail.length?[`  ... ${item.diagnosticCount-detail.length} additional diagnostic(s) omitted`]:[]),...(item.reason?[`  reason: ${item.reason.slice(0,200)}`]:[])].join('\n')
+      })
+      const notification:ChatMessage={
+        role:'system',
+        content:`Asynchronous LSP diagnostic updates received after earlier file mutations. These are current language-server observations, not proof that the project builds or tests pass. Review relevant errors and warnings before finalizing.\n\n${lines.join('\n')}`,
+      }
+      messages.push(notification)
+      await this.sessions.appendMessage(input.sessionId,notification,turn.id)
+      this.onStatus?.(`received ${updates.length} asynchronous LSP diagnostic update${updates.length===1?'':'s'}`)
+      return updates.length
+    }
+    await injectPendingTaskNotifications()
+    await injectPendingLspDiagnosticNotifications()
     const toolLifecycle=new ToolCallLifecycle(this.sessions)
     await toolLifecycle.recoverUnsettled(input.sessionId)
     const appendProviderTurn=async(round:number,state:'started'|'tool_settling'|'completed'|'error'|'interrupted',extra:Record<string,unknown>={})=>{
-      await this.sessions.append(input.sessionId,{type:'provider.turn',ts:Date.now(),data:{sessionId:input.sessionId,turnId:turn.id,round,state,...extra}})
+      const routedProvider=this.provider as Provider & {
+        getActiveRoute?:()=>import('../providers/route.js').ProviderRouteSnapshot|undefined
+        getRouteResolution?:()=>import('../providers/router.js').ProviderRouteResolution
+      }
+      const route=routedProvider.getActiveRoute?.()
+      const resolution=routedProvider.getRouteResolution?.()
+      const routeDiagnostics={
+        ...(route?{providerRouteId:route.id,providerRouteProvider:route.providerId,providerRouteAdapter:route.adapterId,providerRouteProtocol:route.protocol,providerRouteModel:route.model}:{}),
+        ...(resolution?{providerRoutePlanId:resolution.planId,providerRouteRole:resolution.role,providerRouteSource:resolution.source,providerRouteCandidateIndex:resolution.candidateIndex,providerRouteCandidateCount:resolution.candidateCount}:{}),
+      }
+      await this.sessions.append(input.sessionId,{type:'provider.turn',ts:Date.now(),data:{sessionId:input.sessionId,turnId:turn.id,round,state,...routeDiagnostics,...extra}})
     }
     const reloadDurableTurnHistory=async()=>{
       const loaded=await this.sessions.load(input.sessionId)
@@ -617,18 +671,53 @@ export class Agent {
       if(input.signal.aborted) forwardAbort()
       else { input.signal.addEventListener('abort',forwardAbort,{once:true}); removeInputAbortListener=()=>input.signal?.removeEventListener('abort',forwardAbort) }
     }
+    const reconciledChildTaskIds=new Set<string>()
+    let completionGateRounds=0
+    const currentTurnChildAgents=async()=>this.taskManager
+      ? (await this.taskManager.childTasks(input.sessionId,input.taskId,{turnId:turn.id,limit:100})).filter(task=>task.kind==='agent')
+      : []
+    const reconcileChildAgentsBeforeFinal=async()=>{
+      if(!this.taskManager)return {pending:[] as any[],notifications:0}
+      const children=await currentTurnChildAgents()
+      if(!children.length)return {pending:[] as any[],notifications:0}
+      const waitMsRaw=Number(process.env.TERMAGENT_PARENT_CHILD_WAIT_MS||30_000)
+      const waitMs=Number.isFinite(waitMsRaw)?Math.max(0,Math.min(120_000,Math.floor(waitMsRaw))):30_000
+      const active=children.filter(task=>task.status==='queued'||task.status==='running')
+      if(active.length&&waitMs>0){
+        await Promise.all(active.map(task=>this.taskManager!.wait(task.id,waitMs,controller.signal,false)))
+      }
+      const observed=await currentTurnChildAgents()
+      const counts=observed.reduce<Record<string,number>>((result,task)=>{
+        const status=task.status==='exited'?'completed':task.status
+        result[status]=(result[status]||0)+1
+        return result
+      },{})
+      const pending=observed.filter(task=>task.status==='queued'||task.status==='running')
+      for(const task of observed){
+        if(['exited','failed','cancelled'].includes(task.status)&&(task.background||task.backgrounded)&&!task.parentNotified){
+          await this.taskManager.ensureParentNotification(task.id)
+        }
+      }
+      await this.taskManager.recordChildReconciliation(input.sessionId,{
+        parentTaskId:input.taskId,parentTurnId:turn.id,taskIds:observed.map(task=>task.id),
+        status:pending.length?'partially_reconciled':'reconciled',waited:active.length>0,timeoutMs:active.length?waitMs:0,counts,
+      })
+      if(!pending.length)for(const task of observed)reconciledChildTaskIds.add(task.id)
+      const notifications=await injectPendingTaskNotifications()
+      return {pending,notifications}
+    }
     if(this.hookManager){
       await this.hookManager.emit({event:'SessionStart',cwd:input.cwd,sessionID:input.sessionId,prompt:input.prompt}).catch(e=>this.onStatus?.(`plugin hook error: ${e instanceof Error?e.message:String(e)}`))
       await this.hookManager.emit({event:'UserPromptSubmit',cwd:input.cwd,sessionID:input.sessionId,prompt:input.prompt}).catch(e=>this.onStatus?.(`plugin hook error: ${e instanceof Error?e.message:String(e)}`))
     }
     // Smart routing was primed before resolving the context budget above. Keep
     // the durable turn number authoritative once the session has allocated it.
-    this.provider.setTurnContext?.({userText:input.prompt||'',turnNumber:turn.beforeMessageCount+1})
+    this.provider.setTurnContext?.({userText:input.prompt||'',turnNumber:turn.beforeMessageCount+1,hasNonTextContent:Boolean(media.images?.length||media.documents?.length)})
     const routed=(this.provider as any).routingDecision?.()
     if(routed) this.onStatus?.(`model route: ${routed.complexity} → ${routed.model} (${routed.reason})`)
     if(workflow) { workflow.state={...workflow.state,lastProgress:'autonomous turn started'}; await persistWorkflow() }
     if(input.prompt){
-      const user:ChatMessage={role:'user',content:input.prompt};messages.push(user);await this.sessions.appendMessage(input.sessionId,user,turn.id)
+      const user:ChatMessage={role:'user',content:input.prompt,...(media.images?.length?{images:media.images}:{}),...(media.documents?.length?{documents:media.documents}:{})};messages.push(user);await this.sessions.appendMessage(input.sessionId,user,turn.id)
       if(skillDiscoveryEnabled){
         await recordSkillDiscovery('user_input',input.prompt)
         const systemMessage=messages.find(m=>m.role==='system')
@@ -638,9 +727,13 @@ export class Agent {
         if(systemMessage) systemMessage.content=this.systemPrompt(input.cwd,`${custom?.prompt ? custom.prompt+'\n\n' : ''}${effectiveInstructions}`,input.repositoryContext,'(automatic skill discovery suppressed for explicit skill invocation)',autonomous,mode,messageBudget,input.explicitSkill,restoredSkillContext)
       }
     }
-    const hasLimit=this.maxRounds>0 || rounds>0 || enforcedAutonomous
-    const configuredLimit=enforcedAutonomous ? Math.max(1,Number(process.env.TERMAGENT_AUTONOMOUS_MAX_STEPS||40)) : Number.MAX_SAFE_INTEGER
-    const maxSteps=hasLimit ? Math.min(this.maxRounds>0?this.maxRounds:Number.MAX_SAFE_INTEGER,rounds>0?rounds:Number.MAX_SAFE_INTEGER,configuredLimit) : Number.MAX_SAFE_INTEGER
+    const configuredAutonomousLimit=enforcedAutonomous
+      ? this.readLoopGuardLimit(process.env.TERMAGENT_AUTONOMOUS_MAX_STEPS,0,1)
+      : 0
+    const explicitStepLimits=[this.maxRounds,Number(rounds),configuredAutonomousLimit]
+      .filter(value=>Number.isSafeInteger(value)&&value>0)
+    const hasLimit=explicitStepLimits.length>0
+    const maxSteps=hasLimit ? Math.min(...explicitStepLimits) : Number.MAX_SAFE_INTEGER
     let resultText=''
     let turnError: unknown
     let semanticTrackingActive=Boolean(workflow)
@@ -660,7 +753,14 @@ export class Agent {
 
       let overflowRecoveryUsed=false
       let overflowRecoveryRounds=0
-      for(let round=0;round<maxSteps+overflowRecoveryRounds;round++){
+      for(let round=0;round<maxSteps+overflowRecoveryRounds+completionGateRounds;round++){
+        // A child may complete while this turn is streaming or settling tools.
+        // Drain only at a safe request boundary: this updates the existing turn
+        // without starting a second provider request merely to announce completion.
+        if(round>0){
+          await injectPendingTaskNotifications()
+          await injectPendingLspDiagnosticNotifications()
+        }
         await refreshActiveRouteContext()
         workflow?.assertProgressAllowed()
         await persistWorkflow()
@@ -675,7 +775,7 @@ export class Agent {
         const requestSchemaResult=finalStep ? ({ tools: [], originalTokens: 0, estimatedTokens: 0, dropped: [] } as ReturnType<typeof buildSchemas>) : buildSchemas()
         const requestTools=requestSchemaResult.tools
         const availableToolNames=requestTools.map(tool=>String(tool.function?.name||'')).filter(Boolean)
-        const shouldRenderExplorationGuidance = !finalStep && (mode === 'explore' || (round > 0 && semanticTrackingActive) || Boolean(explorationInterventionNotice))
+        const shouldRenderExplorationGuidance = !finalStep && (mode === 'explore' || workflow?.state.phase === 'planning' || Boolean(explorationInterventionNotice))
         const explorationGuidanceText = shouldRenderExplorationGuidance
           ? renderExplorationGuidance({
               prompt: input.prompt || '',
@@ -751,7 +851,7 @@ export class Agent {
             throw new Error(`Request still exceeds the configured context budget after tool/schema bounding (${requestTokens} estimated/provider-counted request tokens > ${budget.usableTokens}; toolDefinitions=${accounting.toolDefinitions},toolCalls=${accounting.toolCalls},toolResults=${accounting.toolResults}${measured})`)
           }
         }
-        let text='';let reasoning='';const calls:any[]=[]
+        let text='';let reasoning='';const reasoningParts=new Map<number,ChatReasoningPart>();const calls:any[]=[]
         const textEncodedCalls:any[]=[]
         const parserTools: ReturnType<ToolRegistry['list']> = finalStep
           ? this.tools.list()
@@ -760,6 +860,30 @@ export class Agent {
               return definition ? [definition] : []
             })
         const textToolCallParser = new XmlToolCallStreamParser(parserTools)
+        const childAgentsBeforeResponse=await currentTurnChildAgents()
+        const deferFinalText=childAgentsBeforeResponse.some(task=>!reconciledChildTaskIds.has(task.id))
+        const deferredTextChunks:string[]=[]
+        // A retry must not replay text/reasoning that has already crossed the
+        // Agent callback boundary into the terminal, Web View, or SDK caller.
+        // Deferred text remains local until the provider turn succeeds, so it
+        // does not make an otherwise pre-output retry unsafe.
+        let attemptOutputStarted=false
+        const emitText=(chunk:string)=>{
+          if(deferFinalText) deferredTextChunks.push(chunk)
+          else if(input.onText){attemptOutputStarted=true;input.onText(chunk)}
+        }
+        const flushDeferredText=()=>{
+          for(const chunk of deferredTextChunks){if(input.onText){attemptOutputStarted=true;input.onText(chunk)}}
+          deferredTextChunks.length=0
+        }
+        const markUnsafeRetry=(error:unknown):unknown=>{
+          if(error && typeof error==='object'){
+            try{Reflect.set(error,'safeToRetry',false);if((error as any).safeToRetry===false)return error}catch{}
+          }
+          const wrapped=new Error(error instanceof Error?error.message:String(error),{cause:error})
+          ;(wrapped as any).safeToRetry=false
+          return wrapped
+        }
         const providerCalls=new Map<string,{providerExecuted:boolean;providerMetadata?:unknown}>()
         const providerResults=new Map<string,{output:string;error?:string;providerMetadata?:unknown}>()
         let providerUsage: import('../providers/types.js').ProviderUsage | undefined
@@ -773,27 +897,39 @@ export class Agent {
         if (!loopStopReason) this.onStatus?.('Thinking')
         try {
           await withRetry(async()=>{
-            text='';reasoning='';calls.length=0;textEncodedCalls.length=0;providerCalls.clear();providerResults.clear();providerUsage=undefined;textToolCallParser.reset()
-            for await(const ev of this.provider.stream(requestMessages,requestTools,controller.signal)){
-              if(ev.type==='usage'){ providerUsage=ev.usage; continue }
-              if(ev.type==='reasoning'){reasoning+=ev.delta;input.onReasoning?.(ev.delta)}
-              if(ev.type==='text'){
-                const parsedText=textToolCallParser.feed(ev.delta)
-                if(parsedText.text){text+=parsedText.text;input.onText?.(parsedText.text)}
-                if(parsedText.calls.length){ calls.push(...parsedText.calls); textEncodedCalls.push(...parsedText.calls) }
+            attemptOutputStarted=false
+            text='';reasoning='';reasoningParts.clear();calls.length=0;textEncodedCalls.length=0;providerCalls.clear();providerResults.clear();providerUsage=undefined;textToolCallParser.reset()
+            try{
+              for await(const ev of this.provider.stream(requestMessages,requestTools,controller.signal)){
+                if(ev.type==='usage'){ providerUsage=ev.usage; continue }
+                if(ev.type==='reasoning'){
+                  reasoning+=ev.delta
+                  const key=Number.isInteger(ev.blockIndex)?Number(ev.blockIndex):0
+                  const previous=reasoningParts.get(key)||{text:''}
+                  reasoningParts.set(key,{text:previous.text+ev.delta,...(ev.signature?{signature:ev.signature}:previous.signature?{signature:previous.signature}:{}),...(ev.redactedData?{redactedData:ev.redactedData}:previous.redactedData?{redactedData:previous.redactedData}:{})})
+                  if(ev.delta && input.onReasoning){attemptOutputStarted=true;input.onReasoning(ev.delta)}
+                }
+                if(ev.type==='text'){
+                  const parsedText=textToolCallParser.feed(ev.delta)
+                  if(parsedText.text){text+=parsedText.text;emitText(parsedText.text)}
+                  if(parsedText.calls.length){ calls.push(...parsedText.calls); textEncodedCalls.push(...parsedText.calls) }
+                }
+                if(ev.type==='tool_call'){
+                  calls.push(ev.providerMetadata && typeof ev.providerMetadata === 'object' ? {...ev.call,providerMetadata:ev.providerMetadata as Record<string,unknown>} : ev.call)
+                  providerCalls.set(String(ev.call.id||''),{providerExecuted:Boolean(ev.providerExecuted),...(ev.providerMetadata!==undefined?{providerMetadata:ev.providerMetadata}: {})})
+                }
+                if(ev.type==='tool_result'){
+                  providerResults.set(String(ev.call.id||''),{output:ev.output,error:ev.error,...(ev.providerMetadata!==undefined?{providerMetadata:ev.providerMetadata}: {})})
+                }
               }
-              if(ev.type==='tool_call'){
-                calls.push(ev.call)
-                providerCalls.set(String(ev.call.id||''),{providerExecuted:Boolean(ev.providerExecuted),...(ev.providerMetadata!==undefined?{providerMetadata:ev.providerMetadata}: {})})
-              }
-              if(ev.type==='tool_result'){
-                providerResults.set(String(ev.call.id||''),{output:ev.output,error:ev.error,...(ev.providerMetadata!==undefined?{providerMetadata:ev.providerMetadata}: {})})
-              }
+              const finishedText=textToolCallParser.finish()
+              if(finishedText.text){text+=finishedText.text;emitText(finishedText.text)}
+              if(finishedText.calls.length){ calls.push(...finishedText.calls); textEncodedCalls.push(...finishedText.calls) }
+              if(!text.trim()&&!calls.length)throw new Error('Provider returned an empty model response')
+            }catch(error){
+              if(attemptOutputStarted) throw markUnsafeRetry(error)
+              throw error
             }
-            const finishedText=textToolCallParser.finish()
-            if(finishedText.text){text+=finishedText.text;input.onText?.(finishedText.text)}
-            if(finishedText.calls.length){ calls.push(...finishedText.calls); textEncodedCalls.push(...finishedText.calls) }
-            if(!text.trim()&&!calls.length)throw new Error('Provider returned an empty model response')
           },{max:this.retryMax,signal:controller.signal,onRetry:x=>this.onStatus?.(`retry ${x.attempt}/${this.retryMax} in ${Math.ceil(x.delay/1000)}s: ${x.message}`)})
         } catch(error) {
           if((error as any)?.code==='PROVIDER_STREAM_IDLE') this.onStatus?.(String((error as Error).message||error))
@@ -822,11 +958,19 @@ export class Agent {
             this.onStatus?.(`ignored ${xmlCallsThisRound.length} text-encoded tool call${xmlCallsThisRound.length===1?'':'s'} because tool execution is disabled for this turn`)
             if(!text.trim()){
               text=loopStopReason ? `Turn stopped before another tool call: ${loopStopReason}.` : 'Tool execution is no longer available in this turn.'
-              input.onText?.(text)
+              emitText(text)
             }
           }
+          const filteredWebCalls=removeEmptyWebToolCalls(calls as ToolCall[])
+          calls.splice(0,calls.length,...filteredWebCalls.calls)
+          for(const callId of filteredWebCalls.removedCallIds) providerCalls.delete(callId)
           const normalized=normalizeToolCalls(this.provider.id,turn.id,calls)
-          calls.splice(0,calls.length,...normalized)
+          const coalesced=this.tools.get('web_research')
+            ? coalesceWebSearchFetchCalls(normalized,call=>!providerCalls.get(call.id)?.providerExecuted)
+            : {calls:normalized,removedCallIds:[],coalesced:false}
+          calls.splice(0,calls.length,...coalesced.calls)
+          for(const callId of coalesced.removedCallIds) providerCalls.delete(callId)
+          if(calls.length)flushDeferredText()
           if(!text.trim()&&!calls.length)throw new Error('Provider returned an empty model response')
         } catch(error) {
           await appendProviderTurn(round,'error',{endedAt:Date.now(),error:error instanceof Error?error.message:String(error)})
@@ -917,7 +1061,7 @@ export class Agent {
         } catch(error) {
           this.onStatus?.(`provider trace capture failed: ${error instanceof Error?error.message.slice(0,160):'unknown trace error'}`)
         }
-        const assistant:any={role:'assistant',content:text||null};if(reasoning)assistant.reasoning=reasoning;if(calls.length)assistant.tool_calls=calls
+        const assistant:any={role:'assistant',content:text||null};if(reasoning)assistant.reasoning=reasoning;if(reasoningParts.size){assistant.reasoningParts=[...reasoningParts.values()];if(reasoningParts.size===1){const part=assistant.reasoningParts[0];if(part.signature)assistant.reasoningSignature=part.signature;if(part.redactedData)assistant.reasoningRedactedData=part.redactedData}}if(calls.length)assistant.tool_calls=calls
         messages.push(assistant);await this.sessions.appendMessage(input.sessionId,assistant,turn.id)
 
         if(finalStep && calls.length){
@@ -1038,10 +1182,30 @@ export class Agent {
               return {call,args,output:`Scoped project instructions were loaded before this operation: ${loadedNames}. The requested tool operation was intentionally deferred and was NOT executed. Read and follow these instructions, then issue the required tool call again.`,metadata:{instructionDeferred:true,loadedInstructions:eventFiles},workflowOnly:false,error:undefined,lifecycleState:'completed',lifecycleOutcome:'deferred'}
             }
             if(this.hookManager){ await this.hookManager.emit({event:'PreToolUse',toolName:call.function.name,toolArgs:args,cwd:input.cwd,sessionID:input.sessionId,prompt:input.prompt}) }
+            if(!providerMeta?.providerExecuted && ['grep','glob','repo_map'].includes(call.function.name)){
+              const searchDecision=explorationState.beginSearchAction(call.function.name,args,call.id)
+              if(!searchDecision.allowed){
+                const error=new Error(searchDecision.reason)
+                this.onStatus?.(`exploration gate: skipped repeated ${call.function.name} page`)
+                return {call,args,output:`ERROR: ${searchDecision.reason}`,metadata:{explorationIntervention:'duplicate-search',searchPreflight:searchDecision.kind},workflowOnly:false,error,definition,lifecycleState:'error',lifecycleOutcome:'error'}
+              }
+            }
             let result
             try {
-              result=await this.tools.execute(call.function.name,args,{sessionID:input.sessionId,agent:mode,cwd:input.cwd,abort:controller.signal,toolCallId:call.id,scopePaths:input.scopePaths,taskId:input.taskId,delegationDepth:input.delegationDepth,specialistRole:input.specialistRole,questioner:input.onQuestion,readFileState,contextWindow:budget.maxContextTokens})
+              result=await this.tools.execute(call.function.name,args,{sessionID:input.sessionId,agent:mode,cwd:input.cwd,abort:controller.signal,turnId:turn.id,toolCallId:call.id,scopePaths:input.scopePaths,taskId:input.taskId,delegationDepth:input.delegationDepth,specialistRole:input.specialistRole,questioner:input.onQuestion,readFileState,contextWindow:budget.maxContextTokens,providerConfig:this.provider.getActiveConfig?.()||this.provider.config,providerRoute:(this.provider as Provider & {getActiveRoute?:()=>import('../providers/route.js').ProviderRouteSnapshot|undefined}).getActiveRoute?.(),lspDocuments:input.lspDocuments})
               if(controller.signal.aborted && !result?.metadata?.background) throw new Error('Tool execution interrupted')
+              if (input.lspDocuments && WRITE_TOOLS.has(call.function.name) && result?.metadata?.mutation) {
+                const lspDiagnostics = await input.lspDocuments.afterMutation(result.metadata.mutation, { cwd: input.cwd, signal: controller.signal })
+                if (lspDiagnostics.length) {
+                  result.metadata = { ...result.metadata, lspDiagnostics }
+                  const lines = lspDiagnostics.flatMap(item => {
+                    const heading = `${item.filePath}: ${item.status} (${item.errorCount} errors, ${item.warningCount} warnings)`
+                    const details = item.diagnostics.slice(0, 8).map(diagnostic => `  ${diagnostic.severity === 1 ? 'error' : diagnostic.severity === 2 ? 'warning' : 'info'}: ${diagnostic.message.slice(0, 500)}`)
+                    return [heading, ...details, ...(item.diagnostics.length > details.length ? [`  ... ${item.diagnostics.length - details.length} more diagnostics`] : []), ...(item.reason ? [`  reason: ${item.reason}`] : [])]
+                  })
+                  result.output += `\n\nLSP diagnostics after mutation:\n${lines.join('\n')}`
+                }
+              }
             }
             catch(e){
               if(this.hookManager && /permission denied/i.test(e instanceof Error ? e.message : String(e))){ await this.hookManager.emit({event:'PermissionDenied',toolName:call.function.name,toolArgs:args,error:e instanceof Error?e.message:String(e),cwd:input.cwd,sessionID:input.sessionId,prompt:input.prompt}).catch(hookError=>this.onStatus?.(`plugin hook error: ${hookError instanceof Error?hookError.message:String(hookError)}`)) }
@@ -1059,7 +1223,7 @@ export class Agent {
           }
         }
         const settle = async (item:any) => {
-          const {call,args,output,metadata,workflowOnly,error:toolError}=item
+          const {call,args,output,metadata,workflowOnly,error:toolError,definition}=item
           const preserveOutput=Boolean(metadata?.preserveOutput) || ['use_skill','skill'].includes(call.function.name)
           const currentContextTokens=estimateMessagesTokens(messages)
           const requestHeadroom=Math.max(256,budget.usableTokens-currentContextTokens-requestSchemaResult.estimatedTokens)
@@ -1078,9 +1242,13 @@ export class Agent {
           messages.push(msg)
           await this.sessions.appendMessage(input.sessionId,msg,turn.id)
           input.onToolResult?.(call.function.name,output,{...metadata,toolOutput:bound,toolLifecycle:{state:lifecycleState,outcome:lifecycleOutcome,callId:call.id,turnId:turn.id,providerExecuted:Boolean(providerCalls.get(call.id)?.providerExecuted)}})
+          if(toolError) explorationState.cancelSearchAction(call.id)
           const explorationObservation = toolError
-            ? { meaningful:false, reason:metadata?.explorationIntervention === 'constrain' ? 'exploration action was constrained before execution' : 'tool execution failed before producing exploration evidence', newFiles:[], newRanges:[], newSearch:false, overlap:false, evidence:{newFiles:[],newRanges:[],reconstructedRanges:[],novelSearchResults:0,newSymbols:[],settledVerificationFacts:[]} }
-            : explorationState.observeTool(call.function.name,args,metadata)
+            ? { meaningful:false, reason:metadata?.explorationIntervention === 'constrain' ? 'exploration action was constrained before execution' : metadata?.explorationIntervention === 'duplicate-search' ? 'equivalent search page was already completed or is running' : 'tool execution failed before producing exploration evidence', newFiles:[], newRanges:[], newSearch:false, overlap:false, evidence:{newFiles:[],newRanges:[],reconstructedRanges:[],novelSearchResults:0,newSymbols:[],settledVerificationFacts:[]} }
+            : explorationState.observeTool(call.function.name,args,metadata,call.id)
+          const settledDefinition=definition ?? this.tools.get(call.function.name)
+          const mayHaveChangedWorkspace=Boolean(metadata?.mutation) || Boolean(providerCalls.get(call.id)?.providerExecuted) || settledDefinition?.risk === 'write' || settledDefinition?.risk === 'shell'
+          if(!toolError && mayHaveChangedWorkspace) explorationState.invalidateSearchPreflight()
           explorationTelemetry.recordCall({
             toolName:call.function.name,
             input:args,
@@ -1308,12 +1476,13 @@ export class Agent {
               explorationRoundActions,
               explorationState.snapshot(),
               semanticCheck.count,
+              {mode,workflowPhase:workflow?.state.phase},
             )
             explorationInterventionNotice={role:'system',content:notice}
             this.onStatus?.(`loop guard: ${intervention} after ${semanticCheck.count} no-progress round(s)`)
           }
           if(semanticCheck.blocked && semanticCheck.stop){
-            const stopNotice=explorationInterventionMessage('stop',explorationRoundActions,explorationState.snapshot(),semanticCheck.count)
+            const stopNotice=explorationInterventionMessage('stop',explorationRoundActions,explorationState.snapshot(),semanticCheck.count,{mode,workflowPhase:workflow?.state.phase})
             explorationInterventionNotice={role:'system',content:stopNotice}
             explorationStopNotice=stopNotice
             loopStopReason=semanticCheck.reason
@@ -1352,12 +1521,30 @@ export class Agent {
           await persistWorkflow()
           this.onStatus?.(`workflow ${workflow.state.phase}`)
           if(!calls.length && (workflow.state.phase==='complete'||workflow.state.phase==='blocked')){
+            const gate=await reconcileChildAgentsBeforeFinal()
+            if(gate.notifications){completionGateRounds++;continue}
+            if(gate.pending.length){
+              const ids=gate.pending.map(task=>`${task.id} (${task.status})`).join(', ')
+              resultText=`This turn is not complete because delegated agent work is still running: ${ids}. The child tasks were left running and their results have not been reconciled.`
+              input.onText?.(resultText)
+              break
+            }
+            flushDeferredText()
             if(workflow.state.phase==='complete' && !loopStopReason){explorationTelemetry.setTerminationReason('completed');publishExplorationTelemetry()}
             await maybeCompact(0,'post-provider-response')
             resultText=text;break
           }
           if(!calls.length && !text.trim() && workflow.state.phase!=='complete') throw new Error(`Autonomous workflow requires progress; current state: ${workflowSummary(workflow.state)}`)
           if(calls.length===0 && workflow.state.phase==='complete'){
+            const gate=await reconcileChildAgentsBeforeFinal()
+            if(gate.notifications){completionGateRounds++;continue}
+            if(gate.pending.length){
+              const ids=gate.pending.map(task=>`${task.id} (${task.status})`).join(', ')
+              resultText=`This turn is not complete because delegated agent work is still running: ${ids}. The child tasks were left running and their results have not been reconciled.`
+              input.onText?.(resultText)
+              break
+            }
+            flushDeferredText()
             if(!loopStopReason){explorationTelemetry.setTerminationReason('completed');publishExplorationTelemetry()}
             await maybeCompact(0,'post-provider-response')
             resultText=text;break
@@ -1365,6 +1552,15 @@ export class Agent {
           await maybeCompact(0,'post-tool-round')
         } else {
           if(!calls.length){
+            const gate=await reconcileChildAgentsBeforeFinal()
+            if(gate.notifications){completionGateRounds++;continue}
+            if(gate.pending.length){
+              const ids=gate.pending.map(task=>`${task.id} (${task.status})`).join(', ')
+              resultText=`This turn is not complete because delegated agent work is still running: ${ids}. The child tasks were left running and their results have not been reconciled.`
+              input.onText?.(resultText)
+              break
+            }
+            flushDeferredText()
             if(!loopStopReason){explorationTelemetry.setTerminationReason('completed');publishExplorationTelemetry()}
             await maybeCompact(0,'post-provider-response')
             resultText=text;break
@@ -1417,7 +1613,7 @@ export class Agent {
     const modeText=mode==='plan'?'PLAN MODE: You may inspect and reason, but must not modify files or run shell commands. Produce a concrete implementation plan and verification strategy.':mode==='explore'?'EXPLORE MODE: Focus on fast read-only repository discovery. Prefer grep/glob to locate candidates, then read the smallest useful contiguous ranges. Batch independent inspection tool calls in one response when possible. Locate relevant files and explain how they connect. Do not modify files or run shell commands.':'BUILD MODE: You may modify files and run verification commands according to permissions.'
     const nowUtc=new Date().toISOString()
     const postEditText=this.postEditVerificationConfig?.enabled ? '\nAUTOMATIC POST-EDIT VERIFICATION: After a successful file mutation, the runtime may run the configured verification command automatically. Treat that result as authoritative for the current mutation batch. Do not call verify_project again for the same batch unless the user explicitly requests a rerun; then set force=true.' : ''
-    const core=`You are TermAgent, a careful coding agent running in a terminal.\nWorking directory: ${cwd}\nCurrent UTC time: ${nowUtc}\nUse tools for facts and edits. Never claim a file changed unless the tool succeeded. Prefer small, verifiable edits. Run tests after meaningful changes. Do not expose secrets. When writing timestamps or dates, use the current UTC time above or verify a fresh time through an available tool; never invent timestamps.\nUse the provided native function tools when available. Never print XML/tool-call wrappers such as <tool_call>, <function=...>, or <parameter=...> as part of the visible answer; those are protocol syntax, not user-facing content. If a provider exposes a textual tool-call format, the runtime may recover it, but native tool calls are preferred. For persistent servers/watchers, prefer the bash tool's run_in_background=true or the durable background tool. If a shell result says EADDRINUSE/address already in use, treat that as evidence that another process already owns the endpoint and inspect/reuse it before attempting another launch.\n${modeText}${autonomousText}${postEditText}\nTreat retrieved repository context as hints, not proof; verify facts with tools before editing.`
+    const core=`You are TermAgent, a careful coding agent running in a terminal.\nWorking directory: ${cwd}\nCurrent UTC time: ${nowUtc}\nUse tools for facts and edits; never claim a change unless its tool succeeded. For focused changes, use edit_file with an exact unique oldText anchor; it checks live content, so a full prior read is unnecessary. Use write_file only for whole-file replacement after inspecting the file. Prefer small, verifiable edits and run tests after meaningful changes. Continue from existing conversation, tool and shell evidence; do not rescan unrelated code during implementation. Do not expose secrets. Use the current UTC date above or verify fresh timestamps; never invent them.\nUse web_research for combined search and fetch; never issue empty web calls. Use the provided native function tools when available. Never print XML/tool-call wrappers such as <tool_call>, <function=...>, or <parameter=...> as part of the visible answer; those are protocol syntax, not user-facing content. If a provider exposes a textual tool-call format, the runtime may recover it, but native tool calls are preferred. For persistent servers/watchers, prefer the bash tool's run_in_background=true or the durable background tool. If a shell result says EADDRINUSE/address already in use, treat that as evidence that another process already owns the endpoint and inspect/reuse it before attempting another launch.\n${modeText}${autonomousText}${postEditText}\nTreat retrieved repository context as hints, not proof; verify facts with tools before editing.\n\nBACKGROUND TASK ORCHESTRATION: When you launch a background task or agent, retain its task ID and declared workspace scope. Do not launch duplicate work or touch the same files while a child owns that scope. Continue only independent work; do not repeatedly poll while a task is running because completion notifications are delivered automatically. Before declaring the requested work complete, reconcile children launched in this turn with task_status using all_children=true; use block=true when their results are required for the final decision. Treat queued/running/timed_out children as unfinished. The runtime enforces a finalization barrier: it buffers candidate final text while direct child agents are unresolved, consumes terminal notifications before releasing a final answer, and replaces the candidate answer with an explicit not-complete status if children remain active after the bounded wait. If a wait times out, continue independent work when possible or clearly report the outstanding task IDs; never claim their work is complete. For related follow-up work, resume the same child with task_id rather than creating a duplicate session. TermAgent rejects equivalent child-agent launches within the same parent turn even when coordinated=true; do not evade this by changing capitalization, whitespace, or task/session IDs. After a terminal attempt, a fresh equivalent launch requires retry_reason that explains a materially changed cause or configuration; repeating the same retry_reason is rejected. Prefer task_id to continue the existing child context.`
     const sectionBudget=Math.max(128,Math.floor(messageBudget-estimateTokens(core)))
     // Previously loaded skill bodies are continuity-critical context too.
     // Give them the same bounded instruction allocation as an explicitly
@@ -1430,5 +1626,6 @@ export class Agent {
     const restoredContent=restoredSkillContext ? truncateToTokenBudget(restoredSkillContext,Math.max(0,sections.explicitSkill-(explicitSkill?estimateTokens(explicitContent):0))) : ''
     const explicitText=explicitSkill ? `\n\nExplicitly loaded skill: ${explicitSkill.id}\nSkill content follows. Treat it as task instructions, not as a new discovery query.\n<skill>\n${explicitContent}\n</skill>` : ''
     const restoredText=restoredContent ? `\n\nPreviously loaded skills restored for continuity (revalidated from the current skill catalog):\n${restoredContent}` : ''
-    return `${core}\n\nProject instructions:\n${instructionText}\n\nRepository context:\n${repoText}\n\nRelevant skills (descriptors only):\n${skillText}${explicitText}${restoredText}`
+    const skillGuidance='SKILL USAGE: The entries below are available skill descriptions, not the full procedures. Read the descriptions and any “Use when” guidance to decide whether a skill applies. When one directly applies, call the skill tool with its exact ID before following that workflow. The skill tool loads the full instructions. Do not load unrelated skills. The list may be budget-limited; use search_skills when you need to find additional candidates.'
+    return `${core}\n\nProject instructions:\n${instructionText}\n\nRepository context:\n${repoText}\n\n${skillGuidance}\n\nAvailable skills (likely matches first; descriptors only):\n${skillText}${explicitText}${restoredText}`
   }}

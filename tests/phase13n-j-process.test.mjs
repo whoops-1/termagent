@@ -45,7 +45,7 @@ test('13N-J-A kills descendants left behind by a completed foreground shell', as
     const events = await manager.history(handle.task.id)
     assert.ok(events.some(event => event.type === 'descendant_cleanup'))
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -72,7 +72,7 @@ test('13N-J-A preserves an explicitly backgrounded managed process until cancell
     await manager.cancel(task.id)
     assert.equal(await waitDead(task.pid), true)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -96,7 +96,7 @@ test('13N-J-A timeout escalates through the entire process group', async () => {
     assert.ok(pid > 0)
     assert.equal(await waitDead(pid), true)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -117,7 +117,7 @@ test('13N-J-A bounded shell previews respect the requested UTF-8 byte budget', a
     assert.equal(result.outputTruncated, true)
     assert.ok(Buffer.byteLength(result.outputPreview, 'utf8') <= 100, `preview bytes=${Buffer.byteLength(result.outputPreview, 'utf8')}`)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -140,7 +140,7 @@ test('13N-J-A stdin completion is bounded and normal managed stdin still works',
     assert.equal(result.termination, 'completed')
     assert.match(result.outputPreview, /got:mobile-input/)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -183,7 +183,7 @@ test('13N-J-A cancellation refuses to signal a mismatched stored process identit
     assert.match(result.output, /did not signal the stored PID/i)
     assert.equal(alive(process.pid), true)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -216,7 +216,7 @@ test('13N-J-A intentional shell background syntax preserves the descendant after
     assert.ok(events.some(event => event.type === 'background_children_preserved'))
     try { process.kill(pid, 'SIGKILL') } catch {}
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -244,7 +244,7 @@ test('13N-J-A shell results surface an actionable EADDRINUSE diagnostic', async 
     assert.match(result.output, /Do not launch another instance/i)
   } finally {
     server?.close()
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })
 
@@ -292,6 +292,6 @@ test('13N-J-C real bash lifecycle keeps an intentionally backgrounded server ali
     if (pid > 0) {
       try { process.kill(pid, 'SIGTERM') } catch {}
     }
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 })
   }
 })

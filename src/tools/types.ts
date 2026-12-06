@@ -1,3 +1,5 @@
+import type { ProviderConfig } from '../providers/types.js'
+import type { ProviderRouteSnapshot } from '../providers/route.js'
 export type JSONSchema = Record<string, any>
 export interface QuestionPrompt { id?:string; question:string; header?:string; options?:Array<{label:string;description?:string}>; multi?:boolean; multiple?:boolean; custom?:boolean }
 export type QuestionStatus = 'replied'|'rejected'|'cancelled'
@@ -6,7 +8,7 @@ export type Questioner = (questions:QuestionPrompt[], signal?:AbortSignal)=>Prom
 
 export type ToolKind = 'local'|'provider-hosted'|'plugin'|'mcp'|'declarative'
 export type ToolConcurrency = 'safe'|'unsafe'
-export type PermissionAction = 'read'|'edit'|'shell'|'external_directory'|'task'|'skill'
+export type PermissionAction = 'read'|'edit'|'shell'|'external_directory'|'task'|'skill'|'network'
 
 export type ToolProvenance = {
   kind:'mcp'|'plugin'|'builtin'|'provider-hosted'|'declarative'
@@ -40,9 +42,10 @@ export type ToolAvailabilityContext = {
   workflowPhase?:string
   allowedTools?:ReadonlySet<string>
   disallowedTools?:ReadonlySet<string>
+  lspAvailable?:boolean
 }
 
-export interface ToolContext { sessionID: string; agent: string; cwd: string; abort: AbortSignal; toolCallId?: string; scopePaths?: string[]; taskId?: string; delegationDepth?: number; specialistRole?: string; questioner?: Questioner; permissionRules?: import('../config/config.js').PermissionRule[]; readFileState?: import('./file-state.js').FileReadStateCache; contextWindow?: number }
+export interface ToolContext { lspDocuments?:import('../lsp/documents.js').LspDocumentCoordinator; sessionID: string; agent: string; cwd: string; abort: AbortSignal; turnId?: string; toolCallId?: string; scopePaths?: string[]; taskId?: string; delegationDepth?: number; specialistRole?: string; questioner?: Questioner; permissionRules?: import('../config/config.js').PermissionRule[]; readFileState?: import('./file-state.js').FileReadStateCache; contextWindow?: number; providerConfig?: ProviderConfig; providerRoute?: ProviderRouteSnapshot }
 
 export interface ToolResult { output:string; title?:string; metadata?:any }
 

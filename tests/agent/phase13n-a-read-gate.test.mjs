@@ -189,7 +189,7 @@ test('13N-A Agent integration keeps redundant range requests on the cache path',
     assert.match(toolMessages[1].content, /already covered/i)
     assert.match(toolMessages[2].content, /already covered/i)
     assert.match(toolMessages[3].content, /already covered/i)
-    assert.equal(statuses.some(value => /loop guard/i.test(value)), true)
+    assert.equal(statuses.some(value => /loop guard/i.test(value)), false, 'a few cache-backed range reads must not trigger the relaxed default guard')
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }

@@ -27,10 +27,17 @@ function positiveInteger(value: unknown): number | undefined {
   return Number.isSafeInteger(number) && number >= 256 ? number : undefined
 }
 
+function positiveTokenCount(value: unknown): number | undefined {
+  const number = Number(value)
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined
+}
+
 function metadataNumber(config: ProviderConfig | undefined, key: string): number | undefined {
   const extra = config?.extra
   if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return undefined
-  return positiveInteger((extra as Record<string, unknown>)[key])
+  return key === 'maxOutputTokens'
+    ? positiveTokenCount((extra as Record<string, unknown>)[key])
+    : positiveInteger((extra as Record<string, unknown>)[key])
 }
 
 /**
@@ -56,10 +63,13 @@ export function resolveContextLimits(input: ResolveContextLimitsInput = {}): Res
         ? 'provider-metadata'
         : 'conservative-fallback'
 
-  const configuredOutput = positiveInteger(input.configuredOutputTokens)
-  const profileOutput = positiveInteger(config?.maxOutputTokens)
-  const metadataOutput = metadataNumber(config, 'maxOutputTokens')
-  const adapterOutput = positiveInteger(config?.maxTokens)
+  // Output caps are not context-window sizes: small but valid adapter limits
+  // (for example maxTokens=100 in a constrained model profile) must still be
+  // honored instead of silently falling back to the derived 512-token reserve.
+  const configuredOutput = positiveTokenCount(input.configuredOutputTokens)
+  const profileOutput = positiveTokenCount(config?.maxOutputTokens)
+  const metadataOutput = positiveTokenCount(metadataNumber(config, 'maxOutputTokens'))
+  const adapterOutput = positiveTokenCount(config?.maxTokens)
   const outputHardLimit = Math.max(128, Math.floor(contextWindow * 0.40))
   const requestedOutput = configuredOutput ?? profileOutput ?? metadataOutput ?? adapterOutput ?? Math.min(
     MAX_OUTPUT_RESERVE,

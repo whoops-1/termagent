@@ -4,9 +4,9 @@ import path from 'node:path'
 import { loadSkillCatalog, type SkillDescriptor } from './catalog.js'
 import { within } from '../util/fs.js'
 import { getSkillRegistryInstallRoot } from './registry.js'
-import { scanSkillContent } from './security.js'
 import { getSkillRegistryRevocationState } from './registry.js'
 import { truncateAroundTokenBudget } from '../context/budget.js'
+import { substituteSkillArguments } from './arguments.js'
 
 export type SkillInvocation = {
   descriptor: SkillDescriptor
@@ -38,7 +38,9 @@ export async function loadSkill(cwd: string, id: string, options: { requireUserI
   if (options.requireUserInvocable && details.userInvocable === false) {
     throw new Error(`Skill ${normalized} cannot be invoked directly by the user`)
   }
-  if (details.disableModelInvocation) {
+  // disable-model-invocation controls autonomous/model selection only. It must
+  // not prevent an explicitly requested human slash-command invocation.
+  if (details.disableModelInvocation && !options.requireUserInvocable) {
     throw new Error(`Skill ${normalized} is disabled for model invocation`)
   }
   if (details.source === 'registry') {
@@ -62,14 +64,35 @@ export async function loadSkill(cwd: string, id: string, options: { requireUserI
   if (path.basename(realPath) !== 'SKILL.md') throw new Error(`Skill ${normalized} does not resolve to SKILL.md`)
 
   const content = await fs.readFile(realPath, 'utf8')
-  const security = scanSkillContent(content)
-  if (security.status === 'blocked') {
-    throw new Error(`Skill ${normalized} is blocked by content security policy (${security.findings.map(f => `${f.code} line ${f.line}`).join(', ')})`)
-  }
   const actualDigest = digest(content)
   if (actualDigest !== details.sha256) {
     throw new Error(`Skill ${normalized} changed after discovery (digest mismatch: expected ${details.sha256}, got ${actualDigest})`)
   }
 
   return { descriptor: details, path: realPath, sha256: actualDigest, content }
+}
+
+
+/**
+ * Render arguments and resource context for a human-invoked skill command.
+ * The skill body remains instructions; its directory is supplied separately so
+ * relative references and bundled resources remain usable from a slash command.
+ */
+export async function renderSkillInvocationContent(loaded: SkillInvocation, rawArguments: string): Promise<string> {
+  const baseDir = path.dirname(loaded.path)
+  const args = rawArguments.trim()
+  const body = substituteSkillArguments(loaded.content, args, loaded.descriptor.argumentNames, baseDir)
+
+  let resources: string[] = []
+  try {
+    resources = (await fs.readdir(baseDir, { withFileTypes: true }))
+      .filter((entry: { name: string; isDirectory(): boolean }) => entry.name !== 'SKILL.md')
+      .map((entry: { name: string; isDirectory(): boolean }) => `${entry.isDirectory() ? 'dir' : 'file'}: ${entry.name}`)
+      .sort()
+      .slice(0, 24)
+  } catch {}
+  const resourceContext = resources.length
+    ? `\nSkill resources (top-level, use the listed paths relative to the base directory):\n${resources.map(item => `- ${item}`).join('\n')}`
+    : ''
+  return `Base directory for this skill: ${baseDir}${resourceContext}\n\n${body}`
 }

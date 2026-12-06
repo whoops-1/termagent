@@ -5,13 +5,17 @@ import { loadConfig, resolveProviderConfig, type Config, type ProviderProfile } 
 import { loadInstructions } from '../context/instructions.js'
 import { compactMessages } from '../agent/compaction.js'
 import { buildRepositoryMap, formatRepositoryMap } from '../context/repository.js'
-import { retrieveContext } from '../context/retrieval.js'
+import { retrieveContext, retrievalSessionEvidenceFromMachineState } from '../context/retrieval.js'
 import { repositoryBudgetFor, contextLimitsFor } from '../context/runtime-budget.js'
 import { createContextBudget, estimateMessagesTokens } from '../context/budget.js'
 import { aggregateProviderUsageEvents } from '../providers/types.js'
 import { createProvider } from '../providers/registry.js'
-import { ProviderRouter } from '../providers/router.js'
-import { resolveProviderTarget } from '../providers/selection.js'
+import { createProviderRouteAuthority } from '../providers/authority.js'
+import { createProviderCredentialService } from '../providers/credentials.js'
+import { createProviderOAuthManager } from '../providers/oauth.js'
+import { createProviderCommandAuthManager } from '../providers/command-auth.js'
+import { activateProviderCredentialAccount } from '../providers/manager.js'
+import { requireProviderTarget } from '../providers/selection.js'
 import { SessionStore } from '../session/store.js'
 import { PermissionGate } from '../tools/permissions.js'
 import { ToolRegistry } from '../tools/registry.js'
@@ -21,10 +25,13 @@ import { questionTool } from '../tools/question.js'
 import { backgroundTool, taskStatusTool, taskCancelTool, backgroundAgentTool } from '../tools/background.js'
 import { TaskManager } from '../tasks/manager.js'
 import { loadPlugins } from '../plugins/loader.js'
-import { connectMCP } from '../mcp/client.js'
+import { MCPManager } from '../mcp/manager.js'
 import { Agent } from '../agent/agent.js'
+import { createWorkspaceLspRuntime } from '../lsp/runtime.js'
 import { projectionHash } from '../context/state.js'
-import { loadSkillCatalog } from '../skills/catalog.js'
+import { loadSkillCatalog, listSkillDescriptors } from '../skills/catalog.js'
+import { loadSkill, renderSkillInvocationContent } from '../skills/invoker.js'
+import { loadSkillCommands, RESERVED_SKILL_COMMAND_NAMES } from '../skills/commands.js'
 import { skillTools } from '../tools/skills.js'
 import { verifyTool } from '../tools/verify.js'
 import { agentModeTool } from '../tools/agent-mode.js'
@@ -37,6 +44,7 @@ import { SessionEventBus } from '../session/event-bus.js'
 import { CommandLedger } from '../interaction/ledger.js'
 import { SessionPromptQueue } from '../session/prompt-queue.js'
 import { toLiveEventEnvelope } from '../protocol/session-events.js'
+import type { ChatDocumentAttachment, ChatImageAttachment } from '../protocol/api.js'
 import type { LiveEventKind } from '../protocol/types.js'
 import type { QuestionPrompt, QuestionResponse } from '../tools/types.js'
 import type { DaemonOwnerPublicInfo } from './daemon-owner.js'
@@ -44,10 +52,44 @@ import type { DaemonOwnerPublicInfo } from './daemon-owner.js'
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>
 
 export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPublicInfo) {
-  const cfg=await loadConfig(cwd)
+  let cfg=await loadConfig(cwd)
+  const credentials=createProviderCredentialService()
+  let reloadProviderConfiguration: (() => Promise<unknown>) | undefined
+  const oauth=createProviderOAuthManager({
+    credentials,
+    getProfile: name => cfg.providers?.[name],
+    onDeviceCodeComplete: async (profileName, account, actor) => {
+      try {
+        await activateProviderCredentialAccount(cwd, profileName, account.id, { actor, recordAudit: false })
+        await credentials.recordActivation(account.id, actor)
+        if (!reloadProviderConfiguration) throw new Error('Provider runtime is not ready to activate the device-code account')
+        await reloadProviderConfiguration()
+      } catch (error) {
+        await credentials.remove(account.id, actor).catch(() => false)
+        throw error
+      }
+    },
+  })
+  const commandAuth=createProviderCommandAuthManager({
+    credentials,
+    getProfile: name => cfg.providers?.[name],
+    cwd,
+    onComplete: async (profileName, account, actor, descriptorId) => {
+      try {
+        await activateProviderCredentialAccount(cwd, profileName, account.id, { actor, recordAudit: false, authMethod: 'command', expectedDescriptorId: descriptorId })
+        await credentials.recordActivation(account.id, actor)
+        if (!reloadProviderConfiguration) throw new Error('Provider runtime is not ready to activate the command-auth account')
+        await reloadProviderConfiguration()
+      } catch (error) {
+        await credentials.remove(account.id, actor).catch(() => false)
+        throw error
+      }
+    },
+  })
   const events=new SessionEventBus()
   const store=new SessionStore(undefined,events)
   const tasks=new TaskManager()
+  tasks.setSessionStore(store)
   await tasks.recover()
   if(daemonInfo){
     const activeTaskSessions=new Set((await tasks.list())
@@ -66,35 +108,45 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
   })
   const registry=new ToolRegistry(gate)
   builtinTools({timeout:cfg.shellTimeoutMs,maxOutput:cfg.maxOutputBytes,toolOutputMaxLines:cfg.toolOutputMaxLines,toolOutputMaxBytes:cfg.toolOutputMaxBytes,toolOutputRetentionDays:cfg.toolOutputRetentionDays}).forEach(t=>registry.add(t)); registry.add(questionTool(store))
+  // Provider descriptors must be registered before the second config hydration:
+  // OAuth profiles resolve their credential through the descriptor's token endpoint.
+  await loadPlugins(cwd,registry,cfg.plugins||[],{trustedProviderPlugins:cfg.trustedProviderPlugins||[]})
+  cfg=await loadConfig(cwd)
   let providerCfg:any=resolveProviderConfig(cfg)
   let provider:any=createProvider(providerCfg)
   registry.add(backgroundTool(tasks)); registry.add(taskStatusTool(tasks)); registry.add(taskCancelTool(tasks));
   registry.add(verifyTool(cfg.shellTimeoutMs,cfg.maxOutputBytes,tasks))
   let agentMode='build'; let selectedCustom:any=undefined
   registry.add(agentModeTool(()=>agentMode,(m)=>{agentMode=m})); registry.add(sessionTodoTool(store))
-  const fallbackProviders=(cfg.fallbackProviders||[]).map(name=>createProvider(resolveProviderConfig(cfg,name) as any))
-  const roleProviders:any={}
-  for(const [role,name] of Object.entries(cfg.routing||{})){if(typeof name==='string'&&name){const target=resolveProviderTarget(cfg,name);if(target)roleProviders[role]=[target]}}
-  const smart=cfg.smartRouting
-  if(smart?.enabled){
-    const simple=resolveProviderTarget(cfg,smart.simpleModel); const strong=resolveProviderTarget(cfg,smart.strongModel)
-    if(simple)roleProviders.simple=[simple]
-    if(strong)roleProviders.strong=[strong]
-  }
-  if(fallbackProviders.length||Object.keys(roleProviders).length||smart?.enabled) provider=new ProviderRouter([provider,...fallbackProviders],()=>{},roleProviders,smart)
-  registry.add(backgroundAgentTool(tasks,provider,provider.config,registry)); registry.add(parallelAgentTool(tasks,provider,provider.config||providerCfg,registry))
-  registry.add(taskTool(provider,store,registry,tasks,provider.config))
-  await loadPlugins(cwd,registry,cfg.plugins||[])
+  // Keep one routing authority even when only a single provider is configured.
+  // Daemon requests and the standalone REPL use this same authority factory.
+  // It validates every configured target at startup rather than silently
+  // ignoring an invalid role, fallback, or smart-routing profile.
+  const routeAuthority=createProviderRouteAuthority(cfg,provider)
+  // Keep the router as the stable runtime provider handle even in the simple
+  // single-provider case. Provider profile changes update this router in place.
+  provider=routeAuthority
+  registry.add(backgroundAgentTool(tasks,routeAuthority,routeAuthority.config,registry)); registry.add(parallelAgentTool(tasks,routeAuthority,routeAuthority.config||providerCfg,registry))
+  registry.add(taskTool(routeAuthority,store,registry,tasks,routeAuthority.config))
   const pluginComponents=await loadInstalledPluginComponents()
   pluginComponents.errors.forEach(e=>console.error(`[plugin:${e.plugin}:${e.component}] ${e.error}`))
   const hookManager=new PluginHookManager(pluginComponents.hooks,gate)
-  const mcp=await connectMCP({...cfg.mcp,...pluginComponents.mcpServers},cwd); mcp.tools.forEach(t=>registry.add(t))
+  // Validate trusted LSP configuration before launching MCP child processes.
+  const lspRuntime=await createWorkspaceLspRuntime(cwd)
+  const mcp=new MCPManager({servers:{...cfg.mcp,...pluginComponents.mcpServers},cwd,registry,credentials}); await mcp.startAll()
   const skillContextLimits=contextLimitsFor(provider,cfg,'subagent')
   skillTools(async (sessionID,event)=>{ await store.append(sessionID,{type:`skill.${event.action}` as any,ts:Date.now(),data:event}) }, { maxBodyTokens: Math.min(48_000,Math.max(2_048,Math.floor(skillContextLimits.contextWindow*0.14))) }).forEach(t=>registry.add(t))
   const instructions=await loadInstructions(cwd)
   const skillCatalog=await loadSkillCatalog(cwd); const skills=skillCatalog.list()
   const customAgents=[...(await loadCustomAgents(cwd)),...pluginComponents.agents]
-  const customCommands=[...(await loadCustomCommands(cwd)),...pluginComponents.commands]
+  const baseCommands=[...(await loadCustomCommands(cwd)),...pluginComponents.commands]
+  const skillCommands=await loadSkillCommands(cwd,[...RESERVED_SKILL_COMMAND_NAMES,...baseCommands.map(command=>command.name)])
+  const customCommands=[...baseCommands,...skillCommands,...mcp.promptCommands([...baseCommands,...skillCommands].map(command=>command.name))]
+  mcp.onPromptCatalogChanged(()=>{
+    const fixed=customCommands.filter((command:any)=>command.source!=='mcp')
+    const next=[...fixed,...mcp.promptCommands(fixed.map((command:any)=>command.name))]
+    customCommands.splice(0,customCommands.length,...next)
+  })
   const activeControllers=new Map<string,AbortController>()
   const activeRunCompletions=new Map<string,Promise<void>>()
   const queueWorkers=new Map<string,Promise<void>>()
@@ -102,11 +154,25 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
   let kickQueue:(sessionId:string)=>Promise<void> = async()=>{}
   let repositoryMap=await buildRepositoryMap(cwd)
   const runtime:any = {
-    cwd,cfg,store,events,registry,tasks,mcp,instructions,skills,customAgents,customCommands,ledger,queue,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
+    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
+    async reloadProviderConfiguration(){
+      // Build and validate the replacement completely before publishing it. Any
+      // invalid routing target or unavailable credential leaves the live router
+      // untouched; already-running ProviderExecution objects remain pinned.
+      const nextCfg=await loadConfig(cwd)
+      const nextProviderCfg=resolveProviderConfig(nextCfg)
+      const nextBaseProvider=createProvider(nextProviderCfg)
+      const nextAuthority=createProviderRouteAuthority(nextCfg,nextBaseProvider)
+      Object.assign(cfg,nextCfg)
+      routeAuthority.replaceConfiguration(nextAuthority)
+      providerCfg=nextProviderCfg
+      provider=routeAuthority
+      return {provider:provider.id,model:provider.model}
+    },
     getMode:()=>agentMode,setMode:(m:string)=>{agentMode=m;selectedCustom=undefined},getCustom:()=>selectedCustom,
     setCustom:(a:any)=>{selectedCustom=a},getRepository:()=>repositoryMap,
     async refresh(){ repositoryMap=await buildRepositoryMap(cwd); return repositoryMap },
-    async runPrompt(sessionId:string,messages:any[],prompt:string,opts:{mode?:string;customAgent?:any;autonomous?:boolean;signal?:AbortSignal;onText?:(s:string)=>void;onReasoning?:(s:string)=>void;onTool?:(n:string,a:any,callId?:string)=>void;onToolResult?:(n:string,o:string,m?:any)=>void;onQuestion?:(questions:any[],signal?:AbortSignal)=>Promise<string[][]|import('../tools/types.js').QuestionResponse>;onStatus?:(s:string)=>void;allowedTools?:string[]}={}){
+    async runPrompt(sessionId:string,messages:any[],prompt:string,opts:{mode?:string;customAgent?:any;autonomous?:boolean;skill?:string;images?:ChatImageAttachment[];documents?:ChatDocumentAttachment[];signal?:AbortSignal;onText?:(s:string)=>void;onReasoning?:(s:string)=>void;onTool?:(n:string,a:any,callId?:string)=>void;onToolResult?:(n:string,o:string,m?:any)=>void;onQuestion?:(questions:any[],signal?:AbortSignal)=>Promise<string[][]|import('../tools/types.js').QuestionResponse>;onStatus?:(s:string)=>void;allowedTools?:string[]}={}){
       // Register ownership before any asynchronous context retrieval. Shutdown
       // must be able to abort every accepted run, not only runs that have
       // reached Agent.run() already.
@@ -138,7 +204,7 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
         return `Using ${name}`
       }
       const onTool=(name:string,args:unknown,callId?:string)=>{
-        emitLive('runtime.activity.changed',{state:'tool',phase:'started',name,activityLabel:describeToolActivity(name),callId})
+        emitLive('runtime.activity.changed',{state:'tool',phase:'started',name,activityLabel:describeToolActivity(name),callId,args})
         opts.onTool?.(name,args,callId)
       }
       const onToolResult=(name:string,output:string,metadata?:unknown)=>{
@@ -156,16 +222,29 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
       emitLive('runtime.activity.changed',{state:'preparing',phase:'context',message:'Preparing workspace context',activityLabel:'Preparing workspace context'})
       opts.onStatus?.('Preparing workspace context')
       try {
+        const explicitSkillInvocation = opts.skill
+          ? await loadSkill(cwd, opts.skill, { requireUserInvocable: true })
+          : undefined
+        const explicitSkill = explicitSkillInvocation
+          ? { id: explicitSkillInvocation.descriptor.id, content: await renderSkillInvocationContent(explicitSkillInvocation, prompt), sha256: explicitSkillInvocation.sha256 }
+          : undefined
+        if (explicitSkillInvocation) {
+          await store.append(sessionId, { type: 'skill.load', ts: Date.now(), data: { action: 'load', id: explicitSkillInvocation.descriptor.id, source: 'slash', sha256: explicitSkillInvocation.sha256 } } as any)
+        }
         const mode=opts.mode||agentMode
         const custom=opts.customAgent
-        const selectedProvider=custom?.model?(resolveProviderTarget(cfg,custom.model)||provider):provider
-        const role=mode==='plan'?'planning':mode==='build'?'building':'default'
+        const explicitProvider=custom?.model ? requireProviderTarget(cfg,custom.model,`custom agent ${String(custom.name||'').trim()||'(unnamed)'}`) : undefined
+        const enforcedAutonomous=Boolean(opts.autonomous)&&Boolean(registry.get('todo'))&&Boolean(registry.get('verify_project'))
+        const role=enforcedAutonomous?'planning':mode==='plan'?'planning':mode==='build'?'building':mode
+        const selectedProvider=routeAuthority.createExecution({role,userText:prompt,turnNumber:messages.length+1,hasNonTextContent:Boolean(opts.images?.length||opts.documents?.length),hasImageContent:Boolean(opts.images?.length),hasDocumentContent:Boolean(opts.documents?.length),explicitProvider})
         const repoBudget=repositoryBudgetFor(selectedProvider,cfg,role,repositoryMap.files.length,prompt,messages.length+1)
         const repositoryOverview=formatRepositoryMap(repositoryMap,repoBudget.mapPaths,repoBudget.mapTokens)
-        const retrieved=await retrieveContext(repositoryMap,prompt,{maxFiles:repoBudget.retrievalFiles,maxBytes:repoBudget.retrievalBytes,maxTokens:repoBudget.retrievalTokens,maxFileBytes:repoBudget.retrievalFileBytes})
+        const retrievalCheckpoint=await store.latestContextCheckpoint(sessionId)
+        const retrievalSessionEvidence=retrievalSessionEvidenceFromMachineState(retrievalCheckpoint?.machineState)
+        const retrieved=await retrieveContext(repositoryMap,prompt,{maxFiles:repoBudget.retrievalFiles,maxBytes:repoBudget.retrievalBytes,maxTokens:repoBudget.retrievalTokens,maxFileBytes:repoBudget.retrievalFileBytes,lspEvidence:lspRuntime.documents?.retrievalEvidence(),sessionEvidence:retrievalSessionEvidence})
         if(controller.signal.aborted) throw controller.signal.reason || new Error('Prompt interrupted')
-        const agent=new Agent(selectedProvider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,onStatus,skills,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification)
-        return await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,autonomous:opts.autonomous,mode,customAgent:opts.customAgent,signal:controller.signal,allowedTools:opts.allowedTools} as any)
+        const agent=new Agent(selectedProvider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,onStatus,skills,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification,tasks)
+        return await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:opts.autonomous,mode,customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
       } catch(error) {
         finalState=controller.signal.aborted?'interrupted':'failed'
         throw error
@@ -222,10 +301,15 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
     },
     async close(){
       shuttingDown=true
+      await commandAuth.close()
       for(const controller of activeControllers.values())controller.abort()
       await Promise.all([...activeRunCompletions.values()])
       await Promise.all([...queueWorkers.values()])
-      await Promise.all(mcp.clients.map(c=>c.close()))
+      try {
+        await lspRuntime.shutdown()
+      } finally {
+        await mcp.close()
+      }
     }
   }
 
@@ -253,6 +337,7 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
             mode:typeof next.metadata?.mode==='string'?next.metadata.mode:agentMode,
             autonomous:Boolean(next.metadata?.autonomous),
             customAgent:typeof next.metadata?.agent==='string'?customAgents.find((item:any)=>item.name===next.metadata!.agent):undefined,
+            skill:typeof next.metadata?.skill==='string'?next.metadata.skill:undefined,
             onQuestion:async(questions:QuestionPrompt[],signal?:AbortSignal):Promise<QuestionResponse>=>{
               const pending=await store.pendingInteractions(sessionId)
               // The durable interaction projection intentionally omits UI-only
@@ -300,5 +385,6 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
     queueWorkers.set(sessionId,worker)
     return worker
   }
+  reloadProviderConfiguration = () => runtime.reloadProviderConfiguration()
   return runtime
 }

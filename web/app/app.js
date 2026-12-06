@@ -1,4 +1,10 @@
 import { TermAgentClient, TermAgentError } from './web-assets/client/client.js';
+import { appendLiveTranscriptDelta, projectTransientToolCalls, projectTransientTranscriptBlocks, planLiveTranscriptPlacement, toggleExpandedTool, toolCallVisualStatus, upsertLiveToolCall, upsertLiveTranscriptToolBlock } from './tool-transcript.js';
+import { activityLoaderMarkup } from './activity-loaders.js';
+import { mergePendingInteractions, projectInteractionEvent } from './interaction-state.js';
+import { deriveEvidence, renderActivityMarkup, renderFilesView, renderPlanMarkup, renderQueueMarkup } from './session-panels.js';
+import { renderToolDiffMarkup } from './tool-diffs.js';
+import { createFrameScheduler } from './live-render-scheduler.js';
 
 /* TermAgent Web View, production browser client.
  * The v4 prototype's layout is preserved. This layer projects the canonical
@@ -16,18 +22,22 @@ const mobilePointer = matchMedia('(pointer: coarse)');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 const state = {
-  client: null, token: '', info: null, runtimeStatus: null,
+  client: null, token: '', info: null, runtimeStatus: null, loadingSession: false,
   sessions: [], sessionTitleById: new Map(), runningById: new Set(),
   activeId: localStore.get('termagent:webview:session', ''),
   meta: null, messages: [], pendingInteractions: [], todos: [], queue: [],
   tasks: [], checkpoints: [], context: null, diff: null,
   subagentPollTimer: null, subagentStreamAbort: null, subagentView: null, subagentRootId: '', subagentTaskId: '', subagentRequestKey: 0,
+  deviceCodePollTimer: null, deviceCodeAttemptId: '',
+  commandAuthPollTimer: null, commandAuthAttemptId: '',
   cursor: 0, historyEvents: [], activity: [], activityIds: new Set(),
-  toolLifecycle: new Map(), readFiles: new Map(), expandedTools: new Set(),
+  toolLifecycle: new Map(), liveToolCalls: new Map(), liveBlocks: [], readFiles: new Map(), expandedTools: new Set(),
+  interactionOverrides: new Map(), resolvingInteractionIds: new Set(),
   streamAbort: null, wasConnected: false, connectionLost: false, lastHeartbeat: 0,
   streamState: 'connecting', streamProbeAt: 0, streamProbeBusy: false,
   promptStreamActive: false, promptStreamSuppressUntil: 0,
-  status: null, pendingPrompt: '', liveText: '', liveReasoning: '', liveStreamId: '',
+  status: null, pendingPrompt: '', liveStreamId: '',
+  promptAttachments: [],
   localRunning: false, runHasState: false, runState: 'idle', runStartedAt: 0,
   runEndedAt: 0, runLabel: 'Working', runPhase: '', mode: 'Build',
   focus: localStore.get('termagent:webview:focus', '0') === '1',
@@ -83,8 +93,24 @@ function stopSubagentPolling() {
   state.subagentStreamAbort = null;
   state.subagentRequestKey += 1;
 }
+function stopDeviceCodePolling(cancel = true) {
+  if (state.deviceCodePollTimer) clearTimeout(state.deviceCodePollTimer);
+  state.deviceCodePollTimer = null;
+  const attemptId = state.deviceCodeAttemptId;
+  state.deviceCodeAttemptId = '';
+  if (cancel && attemptId && state.client) void state.client.cancelProviderDeviceCode(attemptId).catch(() => undefined);
+}
+function stopCommandAuthPolling(cancel = true) {
+  if (state.commandAuthPollTimer) clearTimeout(state.commandAuthPollTimer);
+  state.commandAuthPollTimer = null;
+  const attemptId = state.commandAuthAttemptId;
+  state.commandAuthAttemptId = '';
+  if (cancel && attemptId && state.client) void state.client.cancelProviderCommandAuth(attemptId).catch(() => undefined);
+}
 function openSheet(title, html) {
   stopSubagentPolling();
+  stopDeviceCodePolling();
+  stopCommandAuthPolling();
   returnFocus = document.activeElement;
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
@@ -96,6 +122,8 @@ function openSheet(title, html) {
 }
 function closeSheet() {
   stopSubagentPolling();
+  stopDeviceCodePolling();
+  stopCommandAuthPolling();
   if (!sheet.classList.contains('is-open')) return;
   sheet.classList.remove('is-open');
   sheet.setAttribute('aria-hidden', 'true');
@@ -287,6 +315,7 @@ async function loadRecentEvents(id, sequence) {
     if (!page.hasMore || !page.events?.length) break;
     after = Number(page.events.at(-1)?.sequence || after);
   }
+  if (id !== state.activeId) return;
   state.historyEvents = result;
   state.activityIds = new Set(result.map((event) => event.eventId));
   for (const event of result) observeDurableEvent(event, true);
@@ -298,7 +327,15 @@ async function selectSession(id, { persist = false } = {}) {
   if (!same) {
     state.streamAbort?.abort();
     state.streamAbort = null;
+    liveTranscriptScheduler?.cancel();
+    clearTimeout(state.refreshTimer);
+    state.refreshEpoch += 1;
     state.activeId = id;
+    state.loadingSession = true;
+    state.messages = [];
+    state.pendingInteractions = [];
+    state.interactionOverrides.clear();
+    state.expandedTools.clear();
     state.cursor = 0;
     state.lastHeartbeat = 0;
     state.wasConnected = false;
@@ -316,12 +353,13 @@ async function selectSession(id, { persist = false } = {}) {
     state.queueUpdate = null;
     state.status = null;
     state.pendingPrompt = '';
-    state.liveText = '';
-    state.liveReasoning = '';
+    state.liveBlocks = [];
     state.liveStreamId = '';
     state.localRunning = false;
     state.runHasState = false;
     state.runState = 'idle';
+    state.runLabel = 'Loading session';
+    state.runPhase = '';
     state.runStartedAt = 0;
     state.runEndedAt = 0;
     state.historyEvents = [];
@@ -329,10 +367,13 @@ async function selectSession(id, { persist = false } = {}) {
     state.stopRequested = false;
     state.activityIds = new Set();
     state.toolLifecycle = new Map();
+    state.liveToolCalls = new Map();
     state.readFiles = new Map();
+    state.resolvingInteractionIds.clear();
   }
   if (persist) localStore.set('termagent:webview:session', id);
   renderSidebar();
+  if (!same) renderAll();
   setDrawer(false);
   if (lastRenderSession !== id) {
     feed.scrollTop = 0;
@@ -340,8 +381,12 @@ async function selectSession(id, { persist = false } = {}) {
   }
   try {
     await refreshCurrent({ initial: true });
+    if (id !== state.activeId) return;
     startEventStream(id);
   } catch (error) {
+    if (id !== state.activeId) return;
+    state.loadingSession = false;
+    renderAll();
     if (isUnauthorized(error)) showConnectSheet('Token rejected or expired.');
     else setBanner(`Session could not be loaded: ${error.message || error}`, 'error');
   }
@@ -353,15 +398,18 @@ async function refreshCurrent({ initial = false } = {}) {
   const epoch = ++state.refreshEpoch;
   state.busyRefresh = true;
   try {
-    const snapshot = await state.client.getSnapshot(id);
+    const [snapshot, initialStatus] = await Promise.all([
+      state.client.getSnapshot(id),
+      state.client.getSessionStatus(id).catch(() => null),
+    ]);
     if (id !== state.activeId || epoch !== state.refreshEpoch) return;
     const snapshotSequence = Number(snapshot.sequence || 0);
     state.meta = snapshot.state?.meta || state.sessions.find((session) => session.id === id) || null;
     state.messages = Array.isArray(snapshot.state?.messages) ? snapshot.state.messages : [];
-    state.pendingInteractions = Array.isArray(snapshot.state?.pendingInteractions) ? snapshot.state.pendingInteractions : [];
+    state.pendingInteractions = mergePendingInteractions(snapshot.state?.pendingInteractions, snapshotSequence, state.interactionOverrides, state.resolvingInteractionIds);
     state.context = snapshot.state?.context || null;
     state.cursor = Math.max(state.cursor, snapshotSequence);
-    state.status = await state.client.getSessionStatus(id).catch(() => ({ running: false, sequence: snapshotSequence }));
+    state.status = initialStatus || { running: false, sequence: snapshotSequence };
     if (state.status.running) {
       state.localRunning = false;
       state.runHasState = true;
@@ -380,6 +428,7 @@ async function refreshCurrent({ initial = false } = {}) {
       state.client.listTasks(),
       state.client.listCheckpoints(id),
       state.client.listSubagents(id),
+      ...(initial ? [loadRecentEvents(id, snapshotSequence)] : []),
     ]);
     if (id !== state.activeId || epoch !== state.refreshEpoch) return;
     state.todos = unwrap(parts[0], []);
@@ -393,8 +442,8 @@ async function refreshCurrent({ initial = false } = {}) {
     state.sessionTitleById.set(id, activeTitle(state.messages, state.meta));
     const userMessages = state.messages.filter((message) => message.role === 'user');
     if (state.pendingPrompt && userMessages.some((message) => String(message.content || '').trim() === state.pendingPrompt.trim())) state.pendingPrompt = '';
-    if (initial) await loadRecentEvents(id, snapshotSequence).catch(() => {});
     if (id !== state.activeId || epoch !== state.refreshEpoch) return;
+    state.loadingSession = false;
     renderAll();
     renderSidebar();
   } finally {
@@ -437,9 +486,18 @@ function startEventStream(id) {
           const data = frame.data || {};
           if (typeof data.replayAfter === 'number') state.cursor = Math.max(state.cursor, data.replayAfter);
           if (state.connectionLost) {
-            setBanner(`Connection restored · replaying after seq ${state.cursor}`, 'done');
-            setTimeout(() => { if (state.wasConnected && !state.connectionLost) setBanner(''); }, 3000);
-            state.connectionLost = false;
+            // Durable replay repairs persisted events, but transient text/reasoning
+            // deltas may have occurred while this client was disconnected. Re-read
+            // the canonical session snapshot before declaring the peer fully synced.
+            try {
+              await refreshCurrent();
+              if (id !== state.activeId || controller.signal.aborted) break;
+              setBanner(`Connection restored · session reconciled at seq ${state.cursor}`, 'done');
+              setTimeout(() => { if (state.wasConnected && !state.connectionLost) setBanner(''); }, 3000);
+              state.connectionLost = false;
+            } catch (error) {
+              setBanner(`Live connection restored, but session reconciliation failed: ${error.message || error}`, 'warn');
+            }
           }
           state.streamState = 'connected';
           state.wasConnected = true;
@@ -483,24 +541,27 @@ function startEventStream(id) {
 
 function handleLiveEvent(event) {
   if (!event || event.sessionId !== state.activeId) return;
-  // The foreground POST stream is the authoritative live projection for a
-  // prompt initiated in this tab. Ignore its parallel EventBus copy to avoid
-  // rendering duplicate tokens and tool cards; durable events still reconcile
-  // through the session event stream.
+  // The client that submitted a foreground prompt receives one ordered stream
+  // containing text, reasoning, tool_start and tool_end. Mixing the EventBus
+  // copy into that stream can reorder independently buffered transports. Other
+  // attached clients still project EventBus events in their arrival order.
   if (state.promptStreamActive || Date.now() < state.promptStreamSuppressUntil) return;
   const payload = event.payload && typeof event.payload === 'object' ? event.payload : {};
   const streamId = String(payload.streamId || '');
+  const timestamp = Number(event.timestamp || Date.now());
   if (event.kind === 'runtime.status.changed') {
     if (payload.state === 'working') {
+      if (streamId && state.liveStreamId && streamId !== state.liveStreamId) {
+        state.liveBlocks = [];
+        state.liveToolCalls = new Map();
+      }
       state.localRunning = true;
       state.runHasState = true;
       state.runState = 'running';
       state.runStartedAt = Number(payload.startedAt || Date.now());
       state.runEndedAt = 0;
       state.liveStreamId = streamId || state.liveStreamId;
-      state.liveText = '';
-      state.liveReasoning = '';
-      state.runLabel = 'Working';
+      setRunLabel('Working');
       state.runPhase = String(payload.phase || 'started');
     } else {
       state.localRunning = false;
@@ -508,8 +569,6 @@ function handleLiveEvent(event) {
       state.runState = payload.phase === 'failed' ? 'error' : payload.phase === 'interrupted' ? 'stopped' : 'done';
       state.runEndedAt = Number(payload.endedAt || Date.now());
       state.status = state.status ? { ...state.status, running: false } : state.status;
-      if (payload.phase === 'completed') state.liveText = '';
-      if (payload.phase !== 'completed') state.liveReasoning = '';
       void refreshCurrent();
     }
     renderRunbar();
@@ -517,30 +576,40 @@ function handleLiveEvent(event) {
     renderSidebar();
     return;
   }
-  if (streamId && state.liveStreamId && streamId !== state.liveStreamId && (event.kind === 'session.text.delta' || event.kind === 'session.reasoning.delta')) {
+  if (streamId && state.liveStreamId && streamId !== state.liveStreamId
+      && (event.kind === 'session.text.delta' || event.kind === 'session.reasoning.delta')) {
     state.liveStreamId = streamId;
-    state.liveText = '';
-    state.liveReasoning = '';
+    state.liveBlocks = [];
+    state.liveToolCalls = new Map();
   } else if (streamId && !state.liveStreamId) state.liveStreamId = streamId;
 
   if (event.kind === 'session.text.delta') {
-    state.liveText += String(payload.delta || '');
-    state.runLabel = 'Generating response';
-    renderFeed();
+    state.liveBlocks = appendLiveTranscriptDelta(state.liveBlocks, 'text', payload.delta, streamId);
+    setRunLabel('Generating response');
+    liveTranscriptScheduler.schedule();
   } else if (event.kind === 'session.reasoning.delta') {
-    state.liveReasoning += String(payload.delta || '');
-    renderFeed();
+    state.liveBlocks = appendLiveTranscriptDelta(state.liveBlocks, 'reasoning', payload.delta, streamId);
+    liveTranscriptScheduler.schedule();
   } else if (event.kind === 'runtime.activity.changed') {
-    state.runLabel = String(payload.activityLabel || payload.message || payload.name || 'Working');
+    if (payload.state === 'tool' && payload.callId) {
+      state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, payload, { state: 'running', now: timestamp });
+      state.liveBlocks = upsertLiveTranscriptToolBlock(state.liveBlocks, payload.callId, timestamp);
+      liveTranscriptScheduler.schedule();
+    }
+    setRunLabel(String(payload.activityLabel || payload.message || payload.name || 'Working'));
     if (payload.name) {
-      state.activity.unshift({ title: String(payload.activityLabel || payload.name), sub: payload.args ? truncate(JSON.stringify(payload.args), 140) : '', at: Number(event.timestamp || Date.now()), s: 'running', eventId: event.eventId });
+      state.activity.unshift({ title: String(payload.activityLabel || payload.name), sub: payload.args ? truncate(JSON.stringify(payload.args), 140) : '', at: timestamp, s: 'running', eventId: event.eventId });
       state.activity = state.activity.slice(0, 40);
     }
-    renderRunbar();
     renderActivity();
   } else if (event.kind === 'session.tool.output.delta') {
+    state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, payload, {
+      state: payload.metadata?.toolLifecycle?.state || (payload.complete ? 'completed' : 'running'),
+      output: payload.output, now: timestamp,
+    });
+    liveTranscriptScheduler.schedule();
     const name = String(payload.name || 'Tool');
-    state.activity.unshift({ title: `${name} · result`, sub: truncate(String(payload.output || ''), 140), at: Number(event.timestamp || Date.now()), s: payload.metadata?.toolLifecycle?.state === 'error' ? 'error' : 'done', eventId: event.eventId });
+    state.activity.unshift({ title: `${name} · result`, sub: truncate(String(payload.output || ''), 140), at: timestamp, s: payload.metadata?.toolLifecycle?.state === 'error' ? 'error' : 'done', eventId: event.eventId });
     state.activity = state.activity.slice(0, 40);
     renderActivity();
   }
@@ -549,6 +618,22 @@ function handleLiveEvent(event) {
 function handleDurableEvent(event) {
   if (!event || event.sessionId !== state.activeId || event.durable !== true) return;
   if (Number.isSafeInteger(Number(event.sequence))) state.cursor = Math.max(state.cursor, Number(event.sequence));
+  const interactionUpdate = projectInteractionEvent(event);
+  if (interactionUpdate) {
+    state.interactionOverrides.set(interactionUpdate.requestId, { sequence: interactionUpdate.sequence, request: interactionUpdate.request });
+    state.resolvingInteractionIds.delete(interactionUpdate.requestId);
+    if (interactionUpdate.request) {
+      const existing = state.pendingInteractions.find(item => item.requestId === interactionUpdate.requestId);
+      state.pendingInteractions = [
+        ...state.pendingInteractions.filter(item => item.requestId !== interactionUpdate.requestId),
+        { ...existing, ...interactionUpdate.request },
+      ];
+    } else {
+      state.pendingInteractions = state.pendingInteractions.filter(item => item.requestId !== interactionUpdate.requestId);
+    }
+    renderFeed();
+    renderInteractionsSummary();
+  }
   if (!state.activityIds.has(event.eventId)) {
     state.activityIds.add(event.eventId);
     state.historyEvents.push(event);
@@ -556,21 +641,20 @@ function handleDurableEvent(event) {
     observeDurableEvent(event, true);
   }
   if (state.runState === 'running' || state.localRunning) {
-    if (event.kind === 'session.permission.asked') state.runLabel = 'Waiting for permission';
-    else if (event.kind === 'session.question.asked') state.runLabel = 'Waiting for your answer';
-    else if (event.kind === 'session.permission.resolved' || event.kind === 'session.question.resolved') state.runLabel = 'Thinking';
-    renderRunbar();
+    if (event.kind === 'session.permission.asked') setRunLabel('Waiting for permission');
+    else if (event.kind === 'session.question.asked') setRunLabel('Waiting for your answer');
+    else if (event.kind === 'session.permission.resolved' || event.kind === 'session.question.resolved') setRunLabel('Thinking');
   }
   const relevant = new Set([
     'session.message.user', 'session.message.assistant', 'session.message.tool', 'session.message.updated',
     'session.turn.started', 'session.turn.completed', 'session.turn.failed', 'session.turn.interrupted', 'session.tool.called',
-    'session.permission.asked', 'session.permission.resolved', 'session.question.asked', 'session.question.resolved',
     'session.todo.updated', 'session.workflow.updated', 'session.queue.updated', 'session.verification.completed',
     'session.diff.updated', 'session.mutation.applied', 'session.compaction.completed', 'session.history.undo',
     'session.history.redo', 'session.checkpoint.created', 'session.checkpoint.restored', 'session.context.checkpoint',
     'session.task.created', 'session.task.updated', 'session.task.notification',
   ]);
   if (relevant.has(event.kind)) scheduleRefresh();
+  if (event.kind === 'session.tool.called' || event.kind === 'session.tool.started' || event.kind === 'session.tool.completed' || event.kind === 'session.tool.failed') renderFeed();
   $('#kvSeq').textContent = `seq ${state.cursor}`;
   renderActivity();
   renderFiles();
@@ -581,6 +665,7 @@ function observeDurableEvent(event, shouldRender) {
   if (event.kind === 'session.tool.called' || event.kind === 'session.tool.started' || event.kind === 'session.tool.completed' || event.kind === 'session.tool.failed') {
     const id = String(payload.callId || payload.id || event.eventId);
     state.toolLifecycle.set(id, { ...state.toolLifecycle.get(id), ...payload, kind: event.kind, timestamp: event.timestamp });
+    state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, payload, { now: Number(event.timestamp || Date.now()) });
     const name = String(payload.name || payload.tool || 'Tool');
     const args = payload.parsedArguments || payload.arguments || payload.argumentsRaw || {};
     const pathValue = typeof args === 'object' && args ? (args.path || args.file_path || args.filePath) : null;
@@ -624,12 +709,65 @@ function renderAll() {
   renderFiles();
   renderInteractionsSummary();
 }
+
+// These adapters intentionally stay small: the pure projection helpers are
+// independently tested, while this layer owns the live DOM nodes.
+function renderPlan() {
+  const plan = $('#plan');
+  const projection = renderPlanMarkup(state.todos, state.runState);
+  if (!plan) return;
+  plan.classList.toggle('is-paused', projection.paused);
+  plan.innerHTML = projection.html;
+}
+
+function renderActivity() {
+  const timeline = $('#timeline');
+  if (timeline) timeline.innerHTML = renderActivityMarkup(state.activity, Date.now());
+}
+
+function renderEvidence() {
+  const evidence = deriveEvidence({
+    messages: state.messages,
+    toolLifecycle: state.toolLifecycle,
+    liveToolCalls: state.liveToolCalls,
+    tasks: state.tasks,
+    cwd: state.meta?.cwd || state.info?.cwd,
+    cursor: state.cursor,
+    context: state.context,
+  });
+  const setText = (selector, value) => { const node = $(selector); if (node) node.textContent = String(value); };
+  setText('#kvTools', evidence.toolCalls);
+  setText('#kvWorkspace', evidence.workspace);
+  const workspace = $('#kvWorkspace'); if (workspace) workspace.title = String(state.meta?.cwd || state.info?.cwd || '');
+  setText('#kvTasks', evidence.tasks); setText('#kvSeq', evidence.sequence); setText('#kvContext', evidence.context);
+}
+
+function renderQueue() {
+  const queue = $('#queue');
+  const html = renderQueueMarkup(state.queue);
+  if (!queue) return;
+  queue.hidden = !html;
+  queue.innerHTML = html;
+}
+
+function renderFiles() {
+  const view = renderFilesView(state.diff, state.readFiles);
+  const changedFiles = $('#changedFiles'); if (changedFiles) changedFiles.innerHTML = view.changedHtml;
+  const empty = $('#changesEmpty'); if (empty) empty.hidden = view.hasChanges;
+  const preview = $('#diffPreview'); if (preview) { preview.hidden = !view.diffText; preview.textContent = view.diffText; }
+  const readFiles = $('#readFiles'); if (readFiles) readFiles.innerHTML = view.readHtml;
+}
+
 function renderHeader() {
   $('#sessionTitle').textContent = state.activeId ? (state.sessionTitleById.get(state.activeId) || activeTitle(state.messages, state.meta)) : 'TermAgent';
   const model = state.meta?.model || state.info?.model;
   const provider = state.info?.provider;
-  $('#modelLabel').textContent = model ? `${provider || 'Runtime'} · ${model}` : 'Runtime connected';
-  $('#branchLabel').textContent = compactPath(state.meta?.cwd || state.info?.cwd || 'Workspace');
+  const modelName = model ? `${provider || 'Runtime'} · ${model}` : 'Runtime connected';
+  const directory = state.meta?.cwd || state.info?.cwd || 'Workspace';
+  $('#modelLabel').textContent = modelName;
+  $('#modelLabel').title = modelName;
+  $('#branchLabel').textContent = compactPath(directory);
+  $('#branchLabel').title = String(directory);
 }
 
 function renderRunbar() {
@@ -640,6 +778,7 @@ function renderRunbar() {
   const kind = running ? 'running' : state.runState === 'error' ? 'error' : state.runState === 'stopped' ? 'warn' : 'done';
   bar.dataset.state = running ? 'running' : state.runState === 'error' ? 'error' : state.runState === 'stopped' ? 'stopped' : 'done';
   $('#runDot').dataset.s = kind;
+  $('#runDot').innerHTML = running ? activityLoaderMarkup(state.runLabel) : icon(kind === 'error' ? 'x' : kind === 'warn' ? 'stop' : 'check', 'run-state-icon');
   $('#runLabel').textContent = running ? (state.runLabel || 'Working') : state.runState === 'error' ? 'Run failed' : state.runState === 'stopped' ? 'Run interrupted' : 'Run complete';
   const total = Math.max(1, state.todos.length);
   const done = state.todos.filter((item) => item.status === 'done').length;
@@ -655,6 +794,27 @@ function renderRunbar() {
   }).join('');
   $('#inspTitle').textContent = running ? 'Live run' : state.runHasState ? 'Last run' : 'Session';
   $('#inspSub').textContent = running ? (state.runLabel || 'Working') : state.runState === 'error' ? 'Failed' : state.runState === 'stopped' ? 'Interrupted' : state.runHasState ? 'Complete' : 'No active run';
+  syncLiveActivityCapsule();
+}
+
+function syncLiveActivityCapsule() {
+  const stage = $('#liveStage');
+  if (!stage) return;
+  const loader = $('.live-stage-loader', stage);
+  const label = $('.live-stage-label', stage);
+  const next = state.runLabel || 'Working';
+  if (label && label.textContent !== next) label.textContent = next;
+  if (loader && stage.dataset.activityLabel !== next) {
+    loader.innerHTML = activityLoaderMarkup(next);
+    stage.dataset.activityLabel = next;
+  }
+}
+
+function setRunLabel(label) {
+  const next = String(label || 'Working');
+  if (next === state.runLabel) return;
+  state.runLabel = next;
+  renderRunbar();
 }
 
 function renderMarkdown(value) {
@@ -753,24 +913,26 @@ function latestLifecycle(callId, name) {
   const matches = [...state.toolLifecycle.values()].filter((record) => String(record.name || record.tool || '') === String(name));
   return matches.at(-1);
 }
-function renderToolCard(call, messageIndex, output) {
+function renderToolCard(call, messageIndex, output, lifecycleOverride = null) {
   const toolName = String(call?.function?.name || call?.name || 'Tool');
   const argsRaw = call?.function?.arguments ?? call?.argumentsRaw ?? call?.arguments ?? '{}';
   const args = parseArgs(argsRaw);
   const callId = String(call?.id || call?.callId || `${messageIndex}:${toolName}`);
-  const lifecycle = latestLifecycle(callId, toolName);
-  const status = output ? 'done' : /failed|error/.test(String(lifecycle?.kind || lifecycle?.state || '')) ? 'error' : lifecycle?.state === 'running' ? 'running' : state.localRunning ? 'running' : 'done';
+  const lifecycle = lifecycleOverride || latestLifecycle(callId, toolName);
+  const status = toolCallVisualStatus(lifecycle, Boolean(output), state.localRunning);
   const expanded = state.expandedTools.has(callId);
+  const bodyId = `tool-body-${callId}`;
   const outputText = output?.content ?? lifecycle?.output ?? lifecycle?.result ?? (status === 'running' ? 'Waiting for tool output…' : 'No output was stored for this tool call.');
   return `<article class="tool${expanded ? ' is-open' : ''}" data-state="${status}" data-tool-id="${esc(callId)}">
-    <button class="tool-head" type="button" aria-expanded="${expanded}" data-tool-toggle="${esc(callId)}">
-      ${icon('terminal', 'tool-ico')}<span class="tool-cmd">${esc(toolSummary(toolName, args))}</span>
-      <span class="tool-state">${status === 'running' ? icon('spinner', 'spin') : status === 'error' ? '!' : icon('check')}</span>
+    <button class="tool-head" type="button" aria-expanded="${expanded}" aria-controls="${esc(bodyId)}" data-tool-toggle="${esc(callId)}">
+      ${icon('tool-call', 'tool-ico')}<span class="tool-cmd">${esc(toolSummary(toolName, args))}</span>
+      <span class="tool-state">${status === 'running' ? activityLoaderMarkup(promptToolActivity(toolName)) : status === 'error' ? icon('x') : icon('check')}</span>
       <time class="tool-time">${lifecycle?.durationMs ? esc(`${(Number(lifecycle.durationMs) / 1000).toFixed(1)}s`) : ''}</time>${icon('chevron-down', 'chev')}
     </button>
-    <div class="tool-body"><div>
+    <div class="tool-body" id="${esc(bodyId)}" role="region" aria-label="${esc(toolName)} details"><div>
       <p class="tool-desc">${esc(lifecycle?.description || `${toolName} · input and captured output`)}</p>
       <pre class="tool-args">${esc(typeof args === 'string' ? args : JSON.stringify(args, null, 2))}</pre>
+      ${renderToolDiffMarkup(lifecycle?.metadata, args)}
       <pre class="term"><code>${esc(String(outputText ?? ''))}</code></pre>
       <div class="tool-foot"><button class="link-btn" type="button" data-copy="${esc(callId)}">Copy output</button></div>
     </div></div>
@@ -779,7 +941,7 @@ function renderToolCard(call, messageIndex, output) {
 function renderInteraction(request) {
   const id = String(request.requestId || '');
   if (request.kind === 'permission') {
-    return `<section class="interaction" data-interaction="${esc(id)}" tabindex="-1" aria-labelledby="interaction-title-${esc(id)}"><h3 id="interaction-title-${esc(id)}">Permission required</h3><p>TermAgent needs permission to continue this action.</p><p class="interaction-meta">${esc(request.tool)} · ${esc(request.action)}</p>${Array.isArray(request.resources) && request.resources.length ? `<p>${request.resources.map(esc).join('<br>')}</p>` : ''}<div class="decision-actions"><button class="btn" data-action="permission" data-request-id="${esc(id)}" data-decision="once" type="button">Allow once</button><button class="btn" data-action="permission" data-request-id="${esc(id)}" data-decision="always" type="button">Always allow</button><button class="btn btn-danger" data-action="permission" data-request-id="${esc(id)}" data-decision="deny" type="button">Deny</button></div></section>`;
+    return `<section class="interaction" data-interaction="${esc(id)}" tabindex="-1" aria-labelledby="interaction-title-${esc(id)}"><h3 id="interaction-title-${esc(id)}">Permission required</h3><p>TermAgent needs permission to continue this action.</p><p class="interaction-meta">${esc(request.tool)} · ${esc(request.action)}</p>${request.taskId ? `<p class="interaction-meta">Subagent ${esc(request.specialistRole || '')} · ${esc(request.taskId)}</p>` : ''}${Array.isArray(request.resources) && request.resources.length ? `<p>${request.resources.map(esc).join('<br>')}</p>` : ''}<div class="decision-actions"><button class="btn" data-action="permission" data-request-id="${esc(id)}" data-decision="once" type="button">Allow once</button><button class="btn" data-action="permission" data-request-id="${esc(id)}" data-decision="always" type="button">Always allow</button><button class="btn btn-danger" data-action="permission" data-request-id="${esc(id)}" data-decision="deny" type="button">Deny</button></div></section>`;
   }
   const questions = Array.isArray(request.questions) ? request.questions : [];
   return `<form class="interaction question-form" data-interaction="${esc(id)}" data-question-form="${esc(id)}" tabindex="-1" aria-labelledby="interaction-title-${esc(id)}"><h3 id="interaction-title-${esc(id)}">TermAgent needs an answer</h3>${questions.map((question, index) => {
@@ -789,47 +951,165 @@ function renderInteraction(request) {
     return `<div class="question-item"><p>${esc(question.question || `Question ${index + 1}`)}</p>${options.map((option, optionIndex) => `<label class="answer-option"><input type="${type}" name="${esc(name)}" value="${esc(option.label)}"/><span>${esc(option.label)}${option.description ? `<small> · ${esc(option.description)}</small>` : ''}</span></label>`).join('')}${question.custom || !options.length ? `<input type="text" class="q-custom" data-question-index="${index}" placeholder="${options.length ? 'Other answer…' : 'Your answer…'}" aria-label="Answer ${index + 1}" />` : ''}</div>`;
   }).join('')}<div class="decision-actions"><button class="btn" type="submit">Submit answer</button><button class="btn" data-action="reject-question" data-request-id="${esc(id)}" type="button">Reject</button></div></form>`;
 }
+function renderLiveTranscriptBlocks(orderedLive, liveTurn, outputByCall) {
+  const output = [];
+  for (const block of orderedLive) {
+    if (block?.type === 'text' && block.content) {
+      output.push(`<div class="msg msg-agent" data-live-response="true">${renderMarkdown(block.content)}${liveTurn ? '<span class="caret" aria-hidden="true"></span>' : ''}</div>`);
+    } else if (block?.type === 'reasoning' && block.content) {
+      output.push(`<details class="reasoning" open><summary>Live reasoning / activity</summary><div class="reasoning-body">${esc(block.content)}${liveTurn ? '<span class="caret" aria-hidden="true"></span>' : ''}</div></details>`);
+    } else if (block?.type === 'tool') {
+      const id = String(block.callId || '');
+      const liveCall = state.liveToolCalls.get(id);
+      if (!liveCall) continue;
+      const call = { id: liveCall.id, function: { name: liveCall.name, arguments: liveCall.argumentsRaw || '{}' } };
+      const persistedOutput = outputByCall.get(id);
+      const toolOutput = liveCall.output ? { content: liveCall.output } : persistedOutput;
+      output.push(renderToolCard(call, `live-${liveCall.id}`, toolOutput, liveCall));
+    }
+  }
+  return output.join('');
+}
+
+function renderLiveTranscript() {
+  const host = $('#liveTranscript');
+  if (!host) {
+    renderFeed();
+    return;
+  }
+  const liveTurn = Boolean(state.localRunning || state.status?.running || state.runState === 'running');
+  const orderedLive = projectTransientTranscriptBlocks(state.messages, state.liveBlocks, { preservePersistedTools: liveTurn });
+  const wasAtBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+  const oldTop = feed.scrollTop;
+  host.innerHTML = renderLiveTranscriptBlocks(orderedLive, liveTurn, new Map());
+  if (wasAtBottom) feed.scrollTop = feed.scrollHeight;
+  else feed.scrollTop = oldTop;
+  $('#jump').classList.toggle('is-visible', feed.scrollHeight - feed.scrollTop - feed.clientHeight > 160);
+}
+
+const liveTranscriptScheduler = createFrameScheduler(renderLiveTranscript,
+  callback => requestAnimationFrame(callback),
+  handle => cancelAnimationFrame(handle),
+  { minIntervalMs: 24, now: () => performance.now() });
+
+
+function renderMessageAttachments(message) {
+  const images = Array.isArray(message.images) ? message.images : [];
+  const documents = Array.isArray(message.documents) ? message.documents : [];
+  const items = [
+    ...images.map((item) => ({ filename: item.filename || 'Image', label: String(item.mediaType || 'image').replace('image/', '').toUpperCase() })),
+    ...documents.map((item) => ({ filename: item.filename || 'Document', label: String(item.mediaType || 'document').split('/').pop().toUpperCase() })),
+  ];
+  if (!items.length) return '';
+  return `<div class="msg-attachments" aria-label="Attached files">${items.map((item) => `<span class="msg-attachment">${icon('file')}<span title="${esc(item.filename)}">${esc(item.filename)}</span><small>${esc(item.label)}</small></span>`).join('')}</div>`;
+}
+
 function renderFeed() {
   if (!feedInner) return;
+  if (state.loadingSession) {
+    const title = state.sessionTitleById.get(state.activeId) || `Session ${String(state.activeId || '').slice(0, 8)}`;
+    feedInner.innerHTML = `<div class="session-loading" role="status" aria-live="polite">${activityLoaderMarkup('Loading session')}<strong>Loading ${esc(title)}</strong><span>Restoring conversation and live activity…</span></div>`;
+    return;
+  }
   const wasAtBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
   const oldTop = feed.scrollTop;
   const outputByCall = new Map();
   for (const message of state.messages) if (message.role === 'tool' && message.tool_call_id) outputByCall.set(message.tool_call_id, message);
   const items = [];
+  const liveTurn = Boolean(state.localRunning || state.status?.running || state.runState === 'running');
+  const orderedLive = projectTransientTranscriptBlocks(state.messages, state.liveBlocks, { preservePersistedTools: liveTurn });
+  const orderedToolIds = new Set(orderedLive.filter(block => block?.type === 'tool').map(block => String(block.callId)));
+  const placement = planLiveTranscriptPlacement(state.messages, state.pendingPrompt, liveTurn);
+  const messagesBeforeCurrentTurn = placement.before;
+  const currentTurnMessages = placement.after;
+  const hasOrderedLiveTurn = liveTurn && orderedLive.length > 0;
+  const liveTimelineHtml = hasOrderedLiveTurn ? renderLiveTranscriptBlocks(orderedLive, liveTurn, outputByCall) : '';
   let toolIndex = 0;
-  for (let i = 0; i < state.messages.length; i++) {
-    const message = state.messages[i];
-    if (!message || message.role === 'system') continue;
+
+  const renderCanonicalMessage = (message, index, { deferToolCalls = false } = {}) => {
+    if (!message || message.role === 'system') return;
     if (message.role === 'user') {
-      items.push(`<div class="msg msg-user" data-message-index="${i}">${renderMarkdown(message.content || '')}</div>`);
+      const media = renderMessageAttachments(message);
+      items.push(`<div class="msg msg-user" data-message-index="${index}">${renderMarkdown(message.content || '')}${media}</div>`);
     } else if (message.role === 'assistant') {
-      if (message.content) items.push(`<div class="msg msg-agent" data-message-index="${i}">${renderMarkdown(message.content)}</div>`);
+      if (message.content) items.push(`<div class="msg msg-agent" data-message-index="${index}">${renderMarkdown(message.content)}</div>`);
       if (message.reasoning) items.push(`<details class="reasoning"><summary>Reasoning / activity details</summary><div class="reasoning-body">${esc(message.reasoning)}</div></details>`);
       if (Array.isArray(message.tool_calls)) {
         for (const call of message.tool_calls) {
           toolIndex++;
-          items.push(renderToolCard(call, i, outputByCall.get(call.id)));
+          if (hasOrderedLiveTurn && orderedToolIds.has(String(call.id))) continue;
+          const card = renderToolCard(call, index, outputByCall.get(call.id));
+          if (deferToolCalls) deferredCurrentTurnItems.push(card);
+          else items.push(card);
         }
       }
     } else if (message.role === 'tool' && !message.tool_call_id) {
-      items.push(renderToolCard({ id: `tool-${i}`, function: { name: message.name || 'Tool', arguments: '{}' } }, i, message));
+      const card = renderToolCard({ id: `tool-${index}`, function: { name: message.name || 'Tool', arguments: '{}' } }, index, message);
+      if (deferToolCalls) deferredCurrentTurnItems.push(card);
+      else items.push(card);
     }
+  };
+
+  const deferredCurrentTurnItems = [];
+  for (let index = 0; index < messagesBeforeCurrentTurn.length; index++) {
+    renderCanonicalMessage(messagesBeforeCurrentTurn[index], index);
   }
-  if (state.pendingPrompt && !state.messages.some((message) => message.role === 'user' && String(message.content || '').trim() === state.pendingPrompt.trim())) {
-    items.push(`<div class="msg msg-user" data-pending-prompt="true">${renderMarkdown(state.pendingPrompt)}</div>`);
+
+  if (placement.pendingAfterCanonical) {
+    items.push(`<div class="msg msg-user" data-pending-prompt="true">${renderMarkdown(placement.pendingPrompt)}</div>`);
+    if (hasOrderedLiveTurn) items.push(`<div class="live-transcript" id="liveTranscript">${liveTimelineHtml}</div>`);
+  } else {
+    // When the prompt is already durable, anchor the live stream after that
+    // user message and before partial assistant/tool snapshots for this turn.
+    if (hasOrderedLiveTurn) items.push(`<div class="live-transcript" id="liveTranscript">${liveTimelineHtml}</div>`);
   }
-  if (state.localRunning || state.status?.running || state.runState === 'running') {
+
+  for (let offset = 0; offset < currentTurnMessages.length; offset++) {
+    const message = currentTurnMessages[offset];
+    const index = messagesBeforeCurrentTurn.length + offset;
+    if (hasOrderedLiveTurn) {
+      // Foreground text/reasoning snapshots are already represented by the
+      // ordered stream above. Only calls that never received a live start frame
+      // are retained as a safe fallback after that stream.
+      if (message?.role === 'assistant' && Array.isArray(message.tool_calls)) {
+        for (const call of message.tool_calls) {
+          if (!orderedToolIds.has(String(call.id))) deferredCurrentTurnItems.push(renderToolCard(call, index, outputByCall.get(call.id)));
+        }
+      } else if (message?.role === 'tool' && !message.tool_call_id) {
+        deferredCurrentTurnItems.push(renderToolCard({ id: `tool-${index}`, function: { name: message.name || 'Tool', arguments: '{}' } }, index, message));
+      }
+      continue;
+    }
+    renderCanonicalMessage(message, index);
+  }
+
+  if (!hasOrderedLiveTurn && orderedLive.length) {
+    // After the run settles, canonical messages lead. Keep any still-unprojected
+    // stream suffix as a recovery fallback until the next snapshot catches up.
+    items.push(`<div class="live-transcript" id="liveTranscript">${renderLiveTranscriptBlocks(orderedLive, false, outputByCall)}</div>`);
+  }
+
+  items.push(...deferredCurrentTurnItems);
+
+  // Durable tool records can arrive without an ephemeral start frame (for
+  // example after reconnect). Append only those not already placed in the
+  // ordered transcript; their canonical position takes over at settle.
+  for (const liveCall of projectTransientToolCalls(state.messages, state.liveToolCalls)) {
+    if (orderedToolIds.has(String(liveCall.id))) continue;
+    const call = { id: liveCall.id, function: { name: liveCall.name, arguments: liveCall.argumentsRaw || '{}' } };
+    const output = liveCall.output ? { content: liveCall.output } : outputByCall.get(String(liveCall.id)) || null;
+    items.push(renderToolCard(call, `live-${liveCall.id}`, output, liveCall));
+  }
+
+  if (liveTurn) {
     const stage = state.runLabel || 'Working';
-    items.push(`<div class="live-stage" role="status" aria-live="polite"><span class="dot" data-s="running"></span><span>${esc(stage)}</span><small>Live activity</small></div>`);
+    items.push(`<div class="live-stage" id="liveStage" role="status" aria-live="polite"><span class="live-stage-loader">${activityLoaderMarkup(stage)}</span><span class="live-stage-label">${esc(stage)}</span><small>Live activity</small></div>`);
   }
-  if (state.liveReasoning) items.push(`<details class="reasoning"><summary>Live reasoning / activity</summary><div class="reasoning-body">${esc(state.liveReasoning)}<span class="caret" aria-hidden="true"></span></div></details>`);
-  if (state.liveText && (state.localRunning || state.status?.running || state.runState === 'running')) items.push(`<div class="msg msg-agent" data-live-response="true">${renderMarkdown(state.liveText)}<span class="caret" aria-hidden="true"></span></div>`);
   const pending = state.pendingInteractions.filter((item) => item.status === 'pending');
   items.push(...pending.map(renderInteraction));
   const proofs = recentProofs();
   if (proofs.length) items.push(`<div class="proofs">${proofs.map((proof) => `<span class="proof" data-s="${proof.ok ? 'success' : 'error'}">${icon(proof.ok ? 'check' : 'x')}${esc(proof.label)}</span>`).join('')}</div>`);
   if (!items.length) {
-    $('#feedEmpty').hidden = false;
     feedInner.innerHTML = '<div class="empty empty-transcript" id="feedEmpty"><strong>Start with a prompt</strong><p>TermAgent will show messages, tool activity, permissions and verified changes here.</p></div>';
   } else {
     feedInner.innerHTML = items.join('');
@@ -838,6 +1118,7 @@ function renderFeed() {
   else feed.scrollTop = oldTop;
   $('#jump').classList.toggle('is-visible', feed.scrollHeight - feed.scrollTop - feed.clientHeight > 160);
 }
+
 function recentProofs() {
   const events = state.historyEvents.filter((event) => event.kind === 'session.verification.completed').slice(-3);
   return events.map((event) => {
@@ -848,141 +1129,12 @@ function recentProofs() {
   });
 }
 
-feed.addEventListener('scroll', () => {
-  const gap = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-  $('#jump').classList.toggle('is-visible', gap > 160);
-}, { passive: true });
-$('#jump').addEventListener('click', () => feed.scrollTo({ top: feed.scrollHeight, behavior: reducedMotion.matches ? 'auto' : 'smooth' }));
-new ResizeObserver(() => {
-  if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90) feed.scrollTop = feed.scrollHeight;
-}).observe(feedInner);
-
-feedInner.addEventListener('click', async (event) => {
-  const head = event.target.closest('[data-tool-toggle]');
-  if (head) {
-    const id = head.dataset.toolToggle;
-    const card = head.closest('.tool');
-    const open = card.classList.toggle('is-open');
-    head.setAttribute('aria-expanded', String(open));
-    if (open) state.expandedTools.add(id); else state.expandedTools.delete(id);
-    return;
-  }
-  const copy = event.target.closest('[data-copy]');
-  if (copy) {
-    const card = copy.closest('.tool');
-    const output = card?.querySelector('.term code')?.textContent || '';
-    try { await navigator.clipboard.writeText(output); toast('Output copied'); }
-    catch { toast('Clipboard access is blocked in this browser'); }
-    return;
-  }
-  const permission = event.target.closest('[data-action="permission"]');
-  if (permission) {
-    permission.disabled = true;
-    try {
-      await state.client.resolvePermission(state.activeId, permission.dataset.requestId, permission.dataset.decision);
-      toast(permission.dataset.decision === 'deny' ? 'Permission denied' : 'Permission resolved');
-      await refreshCurrent();
-    } catch (error) { toast(error.message || 'Permission response failed'); permission.disabled = false; }
-  }
-  const reject = event.target.closest('[data-action="reject-question"]');
-  if (reject) {
-    reject.disabled = true;
-    try { await state.client.rejectQuestion(state.activeId, reject.dataset.requestId); await refreshCurrent(); toast('Question rejected'); }
-    catch (error) { toast(error.message || 'Could not reject question'); reject.disabled = false; }
-  }
-});
-feedInner.addEventListener('submit', async (event) => {
-  const form = event.target.closest('[data-question-form]');
-  if (!form) return;
-  event.preventDefault();
-  const id = form.dataset.questionForm;
-  const request = state.pendingInteractions.find((item) => item.requestId === id && item.kind === 'question');
-  if (!request) return toast('That question is no longer pending');
-  const answers = (request.questions || []).map((question, index) => {
-    const name = `answer-${id}-${index}`;
-    const selected = $$(`input[name="${CSS.escape(name)}"]:checked`, form).map((input) => input.value);
-    const custom = $(`.q-custom[data-question-index="${index}"]`, form)?.value.trim();
-    if (custom) selected.push(custom);
-    return selected;
-  });
-  const submit = $('button[type="submit"]', form);
-  submit.disabled = true;
-  try { await state.client.answerQuestion(state.activeId, id, answers); await refreshCurrent(); toast('Answer submitted'); }
-  catch (error) { toast(error.message || 'Could not submit answer'); submit.disabled = false; }
-});
-
-function renderPlan() {
-  const list = $('#plan');
-  const todos = Array.isArray(state.todos) ? state.todos : [];
-  const workflow = state.workflow || {};
-  const sorted = [...todos];
-  if (!sorted.length) {
-    list.innerHTML = `<li data-s="todo"><span class="pi"></span><span>${esc(workflow.summary || workflow.lastProgress || 'No plan recorded for this session yet.')}</span></li>`;
-    return;
-  }
-  list.classList.toggle('is-paused', state.runState === 'stopped');
-  list.innerHTML = sorted.map((item) => {
-    const status = item.status === 'done' ? 'done' : item.status === 'in_progress' ? 'current' : 'todo';
-    return `<li data-s="${status}"><span class="pi">${icon('check')}</span><span>${esc(item.task || item.title || 'Task')}</span></li>`;
-  }).join('');
-}
-function renderActivity() {
-  const list = $('#timeline');
-  const activities = [...state.activity].slice(0, 18);
-  if (!activities.length) {
-    list.innerHTML = `<li><span class="dot" data-s="idle"></span><div><strong>No recent activity</strong><small>Live tool and verification events appear here.</small></div></li>`;
-    return;
-  }
-  list.innerHTML = activities.map((item) => {
-    const status = item.s === 'error' ? 'error' : item.s === 'running' ? 'running' : item.s === 'warn' ? 'warn' : 'done';
-    return `<li><span class="dot" data-s="${status}"></span><div><strong>${esc(item.title)}</strong><small>${esc(item.sub || '')}</small></div><time>${esc(formatAgo(item.at))}</time></li>`;
-  }).join('');
-}
-function renderEvidence() {
-  const toolMessages = state.messages.reduce((sum, message) => sum + (Array.isArray(message.tool_calls) ? message.tool_calls.length : 0), 0);
-  $('#kvTools').textContent = String(Math.max(toolMessages, state.toolLifecycle.size));
-  $('#kvTasks').textContent = `${state.tasks.filter((task) => ['queued', 'running'].includes(task.status)).length} active`;
-  $('#kvSeq').textContent = `seq ${state.cursor}`;
-  $('#kvWorkspace').textContent = state.diff?.files?.length ? `${state.diff.files.length} changed` : 'No diff';
-  const tokens = Number(state.context?.tokens || 0);
-  const limit = Number(state.context?.limit || 0);
-  $('#kvContext').textContent = limit ? `${formatCompact(tokens)} / ${formatCompact(limit)}` : '—';
-  const context = $('#ctx');
-  if (limit > 0) {
-    const pct = Math.min(100, Math.round(tokens / limit * 100));
-    context.title = `${tokens.toLocaleString()} of ${limit.toLocaleString()} estimated tokens`;
-    context.innerHTML = `<i style="--p:${pct}%"></i>${pct}%`;
-  } else {
-    context.title = 'Context usage unavailable';
-    context.innerHTML = '<i style="--p:0%"></i>—';
-  }
-}
-function renderQueue() {
-  const queue = $('#queue');
-  const active = (state.queue || []).filter((item) => ['queued', 'executing'].includes(item.status)).sort((a, b) => a.position - b.position);
-  if (!active.length) { queue.hidden = true; queue.innerHTML = ''; return; }
-  const first = active[0];
-  queue.hidden = false;
-  queue.innerHTML = `<span class="q-label">${first.status === 'executing' ? 'Next' : 'Queued'}</span><span class="q-text" title="${esc(first.content)}">${esc(first.content)}</span>${active.length > 1 ? `<span class="q-more">+${active.length - 1}</span>` : ''}<button class="icon-btn" type="button" data-action="cancel-queue" data-queue-id="${esc(first.id)}" aria-label="Remove queued prompt">${icon('x')}</button>`;
-}
-function renderFiles() {
-  const diff = state.diff && typeof state.diff === 'object' ? state.diff : { text: 'No changes.', files: [] };
-  const files = Array.isArray(diff.files) ? diff.files : [];
-  $('#changesEmpty').hidden = files.length > 0;
-  $('#changedFiles').innerHTML = files.map((file) => `<li><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span class="fpath">${esc(file.path)}</span><span class="tag">+${Number(file.additions || 0)} −${Number(file.deletions || 0)}</span></li>`).join('');
-  const text = String(diff.text || 'No changes.');
-  const preview = $('#diffPreview');
-  preview.hidden = !files.length;
-  preview.textContent = text;
-  const reads = [...state.readFiles.values()].slice(-24).reverse();
-  $('#readFiles').innerHTML = reads.length ? reads.map((file) => `<li><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span class="fpath">${esc(file.path)}</span><span class="tag">${esc(file.status)}</span></li>`).join('') : '<li><span class="empty">No file paths recorded in recent tool events.</span></li>';
-}
 function renderInteractionsSummary() {
   const pending = state.pendingInteractions.filter((item) => item.status === 'pending');
   const btn = $('#permBtn');
-  const small = $('.row-copy small', btn);
-  small.textContent = pending.length ? `${pending.length} waiting for a response` : 'No pending requests';
-  btn.setAttribute('aria-label', pending.length ? `${pending.length} pending permissions or questions` : 'No pending permission or question requests');
+  const small = btn ? $('.row-copy small', btn) : null;
+  if (small) small.textContent = pending.length ? `${pending.length} waiting for a response` : 'No pending requests';
+  btn?.setAttribute('aria-label', pending.length ? `${pending.length} pending permissions or questions` : 'No pending permission or question requests');
 }
 function formatCompact(value) {
   const n = Number(value || 0);
@@ -1010,7 +1162,7 @@ function resizeInput() {
   input.style.height = `${Math.min(168, Math.max(48, input.scrollHeight))}px`;
 }
 input.addEventListener('input', () => {
-  sendButton.disabled = !input.value.trim();
+  sendButton.disabled = !input.value.trim() && !state.promptAttachments.length;
   resizeInput();
   updateSlash();
 });
@@ -1082,32 +1234,30 @@ function handlePromptStreamFrame(frame, sessionId) {
     return;
   }
   if (frame.event === 'status') {
-    state.runLabel = String(payload.message || 'Working');
-    renderRunbar();
-    renderFeed();
+    setRunLabel(String(payload.message || 'Working'));
     return;
   }
   if (frame.event === 'text') {
-    state.liveText += String(payload.delta || '');
-    state.runLabel = 'Generating response';
-    renderFeed();
-    renderRunbar();
+    state.liveBlocks = appendLiveTranscriptDelta(state.liveBlocks, 'text', payload.delta, state.liveStreamId);
+    setRunLabel('Generating response');
+    liveTranscriptScheduler.schedule();
     return;
   }
   if (frame.event === 'reasoning') {
-    state.liveReasoning += String(payload.delta || '');
-    renderFeed();
+    state.liveBlocks = appendLiveTranscriptDelta(state.liveBlocks, 'reasoning', payload.delta, state.liveStreamId);
+    liveTranscriptScheduler.schedule();
     return;
   }
   if (frame.event === 'tool_start') {
     const name = String(payload.name || 'Tool');
+    state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, payload, { state: 'running' });
+    state.liveBlocks = upsertLiveTranscriptToolBlock(state.liveBlocks, payload.callId, Date.now());
     const label = promptToolActivity(name);
-    state.runLabel = label;
+    setRunLabel(label);
     state.activity.unshift({ title: label, sub: truncate(toolSummary(name, payload.args), 140), at: Date.now(), s: 'running', eventId: String(payload.callId || `live-${Date.now()}`) });
     state.activity = state.activity.slice(0, 40);
     renderActivity();
-    renderRunbar();
-    renderFeed();
+    liveTranscriptScheduler.schedule();
     return;
   }
   if (frame.event === 'tool_end') {
@@ -1115,26 +1265,27 @@ function handlePromptStreamFrame(frame, sessionId) {
     const metadata = payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : {};
     const lifecycle = metadata.toolLifecycle && typeof metadata.toolLifecycle === 'object' ? metadata.toolLifecycle : {};
     const output = String(payload.output || '');
+    const displayOutput = typeof metadata.toolOutput?.text === 'string' ? metadata.toolOutput.text : output;
     const denied = /permission denied|denied by permission/i.test(output);
-    const failed = denied || lifecycle.state === 'error' || Boolean(lifecycle.error);
+    const failed = denied || lifecycle.state === 'error' || lifecycle.state === 'interrupted' || Boolean(lifecycle.error);
+    state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, {
+      ...payload, callId: payload.callId || lifecycle.callId, name, metadata,
+    }, { state: lifecycle.state || (failed ? 'error' : 'completed'), output: displayOutput, error: lifecycle.error, outcome: lifecycle.outcome });
     state.activity.unshift({
       title: `${name} · ${denied ? 'permission denied' : failed ? 'failed' : 'completed'}`,
       sub: truncate(output, 140), at: Date.now(), s: failed ? 'error' : 'done',
       eventId: String(payload.callId || `result-${Date.now()}`),
     });
     state.activity = state.activity.slice(0, 40);
-    if (denied) state.runLabel = `Permission denied for ${name}`;
-    else state.runLabel = 'Thinking';
+    if (denied) setRunLabel(`Permission denied for ${name}`);
+    else setRunLabel('Thinking');
     renderActivity();
-    renderRunbar();
-    renderFeed();
+    liveTranscriptScheduler.schedule();
     return;
   }
   if (frame.event === 'question') {
-    state.runLabel = 'Waiting for your answer';
+    setRunLabel('Waiting for your answer');
     scheduleRefresh();
-    renderRunbar();
-    renderFeed();
     return;
   }
   if (frame.event === 'error') {
@@ -1143,14 +1294,21 @@ function handlePromptStreamFrame(frame, sessionId) {
 }
 
 async function submitPrompt() {
-  const prompt = input.value.trim();
+  const attachments = state.promptAttachments;
+  const hasAttachments = attachments.length > 0;
+  const prompt = input.value.trim() || (hasAttachments ? 'Please review the attached images and documents.' : '');
   if (!prompt || !state.client || !state.activeId) return;
   hideSlash();
   if (prompt.startsWith('/') && SLASH_COMMANDS.some((item) => item.command === prompt.split(/\s+/)[0])) {
+    if (hasAttachments) { toast('Send attachments separately from slash commands'); return; }
     input.value = ''; sendButton.disabled = true; resizeInput();
     return executeSlash(prompt);
   }
   const wasBusy = Boolean(state.status?.running || state.localRunning || state.runState === 'running');
+  if (wasBusy && hasAttachments) {
+    toast('Attachments cannot be queued yet. Wait for the active run to finish, then send them.');
+    return;
+  }
   input.value = ''; sendButton.disabled = true; resizeInput();
   if (wasBusy) {
     try {
@@ -1160,6 +1318,12 @@ async function submitPrompt() {
     } catch (error) { toast(error.message || 'Could not queue prompt'); input.value = prompt; sendButton.disabled = false; resizeInput(); }
     return;
   }
+  const mediaPayload = {
+    ...(attachments.some(item => item.kind === 'image') ? { images: attachments.filter(item => item.kind === 'image').map(({ kind, id, size, ...item }) => item) } : {}),
+    ...(attachments.some(item => item.kind === 'document') ? { documents: attachments.filter(item => item.kind === 'document').map(({ kind, id, size, ...item }) => item) } : {}),
+  };
+  state.promptAttachments = [];
+  renderPromptAttachments();
   state.pendingPrompt = prompt;
   state.lastPrompt = prompt;
   state.stopRequested = false;
@@ -1169,8 +1333,8 @@ async function submitPrompt() {
   state.runStartedAt = Date.now();
   state.runEndedAt = 0;
   state.runLabel = 'Preparing workspace context';
-  state.liveText = '';
-  state.liveReasoning = '';
+  state.liveBlocks = [];
+  state.liveToolCalls = new Map();
   state.liveStreamId = '';
   renderAll();
   const promptSessionId = state.activeId;
@@ -1178,7 +1342,7 @@ async function submitPrompt() {
   state.promptStreamActive = true;
   try {
     const mode = state.mode === 'Ask' ? 'explore' : state.mode.toLowerCase();
-    for await (const frame of state.client.streamPrompt(promptSessionId, prompt, { mode, autonomous: false })) {
+    for await (const frame of state.client.streamPrompt(promptSessionId, prompt, { mode, autonomous: false, ...mediaPayload })) {
       handlePromptStreamFrame(frame, promptSessionId);
       if (frame.event === 'done') receivedDone = true;
     }
@@ -1187,8 +1351,6 @@ async function submitPrompt() {
     state.runState = state.runState === 'running' ? 'done' : state.runState;
     state.runEndedAt = Date.now();
     state.pendingPrompt = '';
-    state.liveText = '';
-    state.liveReasoning = '';
     await refreshCurrent();
   } catch (error) {
     if (error instanceof TermAgentError && error.status === 409) {
@@ -1206,6 +1368,11 @@ async function submitPrompt() {
     state.runState = state.stopRequested ? 'stopped' : 'error';
     state.runEndedAt = Date.now();
     state.pendingPrompt = '';
+    if (hasAttachments && !state.promptAttachments.length) {
+      state.promptAttachments = attachments;
+      renderPromptAttachments();
+      sendButton.disabled = !input.value.trim() && !state.promptAttachments.length;
+    }
     await refreshCurrent().catch(() => {});
     toast(state.stopRequested ? 'Run interrupted' : (error.message || 'Prompt failed'));
     state.stopRequested = false;
@@ -1244,7 +1411,62 @@ $('#modeBtn').addEventListener('click', () => {
   $('#modeBtn').setAttribute('aria-label', `Mode: ${state.mode}. Tap to change.`);
   toast(`Mode: ${state.mode}${state.mode === 'Ask' ? ' · read-only exploration' : ''}`);
 });
-$('#attachBtn').addEventListener('click', openContext);
+$('#attachBtn').addEventListener('click', () => $('#attachmentInput').click());
+$('#attachmentInput').addEventListener('change', async (event) => {
+  const files = [...(event.target.files || [])];
+  event.target.value = '';
+  if (!files.length) return;
+  const supportedImages = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+  const supportedDocuments = new Set([
+    'application/pdf', 'text/csv', 'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'text/html', 'text/plain', 'text/markdown',
+  ]);
+  const existingBytes = state.promptAttachments.reduce((total, item) => total + item.size, 0);
+  let imageCount = state.promptAttachments.filter(item => item.kind === 'image').length;
+  let documentCount = state.promptAttachments.filter(item => item.kind === 'document').length;
+  let totalBytes = existingBytes;
+  const additions = [];
+  try {
+    for (const file of files) {
+      const mediaType = String(file.type || '').toLowerCase();
+      const kind = supportedImages.has(mediaType) ? 'image' : supportedDocuments.has(mediaType) ? 'document' : '';
+      if (!kind) throw new Error(`${file.name || 'File'} has an unsupported type`);
+      if (kind === 'image' && ++imageCount > 20) throw new Error('A Bedrock prompt can contain at most 20 images');
+      if (kind === 'document' && ++documentCount > 5) throw new Error('A Bedrock prompt can contain at most five documents');
+      const fileLimit = kind === 'image' ? 3_750_000 : 4_500_000;
+      if (!file.size || file.size > fileLimit) throw new Error(`${file.name || 'File'} exceeds the ${(fileLimit / 1_000_000).toFixed(2)} MB ${kind} limit`);
+      totalBytes += file.size;
+      if (totalBytes > 8 * 1024 * 1024) throw new Error('Combined attachments cannot exceed 8 MiB');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+      }
+      additions.push({
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+        kind, mediaType, data: btoa(binary), filename: file.name.slice(0, 200), size: file.size,
+      });
+    }
+    state.promptAttachments = [...state.promptAttachments, ...additions];
+    renderPromptAttachments();
+    sendButton.disabled = !input.value.trim() && !state.promptAttachments.length;
+  } catch (error) { toast(error.message || 'Could not read attachment'); }
+});
+$('#attachmentTray').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-remove-attachment]');
+  if (!button) return;
+  state.promptAttachments = state.promptAttachments.filter(item => item.id !== button.dataset.removeAttachment);
+  renderPromptAttachments();
+  sendButton.disabled = !input.value.trim() && !state.promptAttachments.length;
+});
+function renderPromptAttachments() {
+  const tray = $('#attachmentTray');
+  if (!tray) return;
+  tray.hidden = !state.promptAttachments.length;
+  tray.innerHTML = state.promptAttachments.map(item => `<div class="attachment-chip"><span>${icon(item.kind === 'image' ? 'image' : 'file-text')}</span><span title="${esc(item.filename)}">${esc(item.filename)}</span><small>${(item.size / 1024).toFixed(0)} KB</small><button type="button" data-remove-attachment="${esc(item.id)}" aria-label="Remove ${esc(item.filename)}">${icon('x')}</button></div>`).join('');
+}
 
 function toggleFocus() {
   state.focus = !state.focus;
@@ -1517,14 +1739,424 @@ function openContext({ showUsage = false } = {}) {
     <form class="sheet-form" id="contextPathForm"><label for="contextPath">Focus the next prompt on a path</label><input class="sheet-input" id="contextPath" placeholder="src/server/http.ts"/><button class="btn btn-block" type="submit">Add path to composer</button></form>
     <p class="sheet-note">The runtime gathers workspace context automatically. This control inserts a path hint into the prompt; it does not upload a separate attachment.</p>`);
 }
+function canManageProviderCredentials(auth) {
+  return auth?.authType === 'local' || auth?.authType === 'legacy-token' || Boolean(auth?.device?.scopes?.includes('provider:manage'));
+}
+
+async function openProviderAccounts() {
+  openSheet('Provider accounts', '<p class="sheet-note">Loading credential accounts and audit history…</p>');
+  try {
+    const [listed, audit, auth] = await Promise.all([
+      state.client.listProviderCredentials(),
+      state.client.listProviderCredentialAudit(undefined, 100),
+      state.client.getDevice(),
+    ]);
+    const accounts = listed.accounts || [];
+    const canManage = canManageProviderCredentials(auth);
+    const device = auth.device;
+    const approval = device && !canManage
+      ? `<div class="sheet-item"><strong>Management is read-only</strong><small>This paired device can inspect account metadata. To manage credentials, request owner approval. The one-time code is printed only in the TermAgent server terminal.</small><button class="btn" data-action="request-provider-manage" data-return-view="accounts" type="button">Request owner approval</button></div>`
+      : '';
+    const createForm = canManage ? `<form class="sheet-form" id="providerCredentialCreateForm"><label for="providerCredentialId">Provider identity</label><input class="sheet-input" id="providerCredentialId" name="providerId" required maxlength="128" placeholder="openai-compatible" autocomplete="off"><label for="providerCredentialLabel">Account label</label><input class="sheet-input" id="providerCredentialLabel" name="label" maxlength="80" placeholder="Personal API key" autocomplete="off"><label for="providerCredentialValue">API key</label><input class="sheet-input" id="providerCredentialValue" name="value" type="password" required maxlength="16384" autocomplete="new-password" spellcheck="false"><button class="btn btn-block" type="submit">Save credential account</button><p class="sheet-note">The key is sent directly to the daemon over this authenticated connection. It is not saved in browser storage and is never returned by the API.</p></form>` : '';
+    const accountMarkup = accounts.length ? `<div class="sheet-list">${accounts.map(account => `<div class="sheet-item"><strong>${esc(account.label)} · ${esc(account.providerId)}</strong><small>${esc(account.status)} · ${esc(account.type)} · created ${esc(new Date(Number(account.createdAt || 0)).toLocaleString())}</small><small>Account ${esc(account.accountId)} · reference ${esc(account.id)}</small><small>Stored credential only; attaching it to an active provider profile remains a separate provider-profile action.</small>${account.expiresAt ? `<small>Expires ${esc(new Date(Number(account.expiresAt)).toLocaleString())}</small>` : ''}${canManage ? `<div class="item-actions"><button class="btn" data-action="provider-credential-rename" data-credential-id="${esc(account.id)}" data-label="${esc(account.label)}" type="button">Rename</button>${account.status === 'active' ? `<button class="btn" data-action="provider-credential-revoke" data-credential-id="${esc(account.id)}" type="button">Revoke</button>` : ''}<button class="btn btn-danger" data-action="provider-credential-remove" data-credential-id="${esc(account.id)}" type="button">Remove</button></div>` : ''}</div>`).join('')}</div>` : '<p class="sheet-note">No provider credential accounts are stored yet.</p>';
+    const auditMarkup = (audit.events || []).length ? `<div class="sheet-list">${[...(audit.events || [])].reverse().map(item => `<div class="sheet-item"><strong>${esc(item.action)} · ${esc(item.providerId)}</strong><small>${esc(new Date(Number(item.at || 0)).toLocaleString())} · account ${esc(item.accountId)}</small><small>Actor: ${esc(item.actor?.type || 'unknown')}${item.actor?.id ? ` (${esc(item.actor.id)})` : ''}${item.changedFields?.length ? ` · changed ${esc(item.changedFields.join(', '))}` : ''}</small></div>`).join('')}</div>` : '<p class="sheet-note">No credential audit events have been recorded.</p>';
+    $('#sheetBody').innerHTML = `${approval}${createForm}<div class="sheet-item"><strong>Stored accounts (${accounts.length})</strong><small>Account metadata only. Secret values are never included in this view.</small></div>${accountMarkup}<button class="sheet-action" data-action="provider-profiles" type="button">Manage provider profiles and attach accounts</button><div class="sheet-item"><strong>Recent credential audit</strong><small>Latest ${Math.min((audit.events || []).length, 100)} events</small></div>${auditMarkup}<button class="sheet-action" data-action="provider-accounts-refresh" type="button">Refresh accounts and audit</button>`;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load provider accounts')}</p><button class="btn" data-action="provider-accounts-refresh" type="button">Retry</button>`;
+  }
+}
+
+function providerProfileIdentity(profile) {
+  return String(profile.providerId || profile.vendorId || profile.gatewayId || profile.descriptorId || profile.provider || '');
+}
+
+function profileDescriptorIdentity(descriptor) {
+  return String(descriptor?.vendorId || descriptor?.gatewayId || descriptor?.id || '');
+}
+
+function profileAuthMethods(descriptor) {
+  return (descriptor?.authMethods || []).filter(method => ['none', 'environment', 'api-key'].includes(method) || (method === 'oauth' && Boolean(descriptor?.oauth)) || (method === 'device-code' && Boolean(descriptor?.deviceCode)) || (method === 'command' && Boolean(descriptor?.commandAuth)) || (method === 'cloud-identity' && Boolean(descriptor?.cloudIdentity)));
+}
+
+function updateProviderProfileAuthOptions(form) {
+  const descriptorSelect = $('#providerProfileDescriptor', form);
+  const authSelect = $('#providerProfileAuth', form);
+  const identityField = $('#providerProfileIdentity', form);
+  const descriptor = descriptorSelect?.selectedOptions?.[0];
+  if (!descriptor || !authSelect) return;
+  let declared = [];
+  try { declared = JSON.parse(descriptor.dataset.authMethods || '[]'); } catch {}
+  const oauthReady = descriptor.dataset.oauthReady === 'true';
+  const deviceCodeReady = descriptor.dataset.deviceCodeReady === 'true';
+  const commandAuthReady = descriptor.dataset.commandAuthReady === 'true';
+  const cloudIdentityReady = descriptor.dataset.cloudIdentityReady === 'true';
+  const cloudIdentityLabel = descriptor.dataset.cloudIdentityLabel || 'Cloud identity';
+  const cloudIdentityNote = $('#providerProfileCloudIdentityNote', form);
+  if (cloudIdentityNote) {
+    const strategy = descriptor.dataset.cloudIdentityStrategy;
+    cloudIdentityNote.textContent = strategy === 'aws-cli'
+      ? 'AWS cloud identity uses AWS CLI v2 and its configure export-credentials command. Configure AWS IAM Identity Center / SSO or another supported AWS CLI credential source before saving; set AWS_PROFILE before starting TermAgent to select a named profile. Temporary credentials are resolved in memory for each request and never stored.'
+      : strategy === 'azure-cli'
+        ? 'Azure cloud identity requires an existing Azure CLI sign-in (az login); access tokens are kept in memory and refreshed before expiry, never stored as API keys.'
+        : strategy === 'google-adc'
+          ? 'Google Vertex uses Application Default Credentials. Run gcloud auth application-default login or configure GOOGLE_APPLICATION_CREDENTIALS, then select a project and location. Tokens are refreshed in memory and never stored in the profile.'
+          : 'Cloud identity is available only when the selected provider explicitly implements a trusted identity strategy.';
+  }
+  const vertexSettings = $('#providerProfileVertexSettings', form);
+  const isGoogleAdc = descriptor.dataset.cloudIdentityStrategy === 'google-adc';
+  if (vertexSettings) vertexSettings.hidden = !isGoogleAdc;
+  const vertexProject = $('#providerProfileVertexProject', form);
+  if (vertexProject) vertexProject.required = isGoogleAdc;
+  const supported = declared.filter(method => ['none', 'environment', 'api-key'].includes(method) || (method === 'oauth' && oauthReady) || (method === 'device-code' && deviceCodeReady) || (method === 'command' && commandAuthReady) || (method === 'cloud-identity' && cloudIdentityReady));
+  const identity = identityField?.value.trim() || descriptor.dataset.identity || '';
+  const canReuseAccount = form.dataset.hasCredential === 'true'
+    && descriptor.value === form.dataset.originalDescriptor
+    && identity === form.dataset.credentialIdentity;
+  const methods = supported.filter(method => method !== 'api-key' || canReuseAccount);
+  const previous = authSelect.value;
+  authSelect.innerHTML = methods.map(method => {
+    const label = method === 'none' ? 'No authentication'
+      : method === 'environment' ? 'Environment variable'
+      : method === 'oauth' ? 'OAuth sign-in (PKCE)'
+      : method === 'device-code' ? 'OAuth device-code sign-in'
+      : method === 'command' ? 'Run trusted local command'
+      : method === 'cloud-identity' ? cloudIdentityLabel : 'Attached credential account';
+    return `<option value="${method}">${label}</option>`;
+  }).join('');
+  if (!methods.length) {
+    authSelect.innerHTML = '<option value="">No supported auth method in this build</option>';
+    authSelect.disabled = true;
+  } else {
+    authSelect.disabled = false;
+    authSelect.value = methods.includes(previous) ? previous : methods[0];
+  }
+  const envField = $('#providerProfileApiKeyEnv', form);
+  if (envField) {
+    const useEnv = authSelect.value === 'environment';
+    envField.disabled = !useEnv;
+    envField.required = useEnv;
+  }
+}
+
+function renderProviderProfileForm(profile, catalog) {
+  const editing = Boolean(profile);
+  const descriptors = catalog.descriptors || [];
+  const selectedDescriptor = profile?.descriptorId || descriptors.find(item => item.adapterId === profile?.adapterId)?.id || descriptors.find(item => item.adapterId === profile?.provider)?.id || descriptors[0]?.id || '';
+  const descriptor = descriptors.find(item => item.id === selectedDescriptor);
+  const declaredAuth = profileAuthMethods(descriptor);
+  const cloudIdentityLabel = descriptor?.cloudIdentity?.label || 'Cloud identity';
+  const cloudIdentityNote = descriptor?.cloudIdentity?.strategy === 'aws-cli'
+    ? 'AWS cloud identity runs the fixed AWS CLI v2 configure export-credentials command for the configured AWS profile chain. Configure AWS IAM Identity Center / SSO or another supported AWS CLI credential source before saving; set AWS_PROFILE before starting TermAgent to select a named profile. Temporary credentials are resolved in memory for each request and never stored as API keys.'
+    : descriptor?.cloudIdentity?.strategy === 'azure-cli'
+      ? 'Azure cloud identity requires an existing Azure CLI sign-in (az login); access tokens are kept in memory and refreshed before expiry, never stored as API keys.'
+      : descriptor?.cloudIdentity?.strategy === 'google-adc'
+        ? 'Google Vertex uses Application Default Credentials. Run gcloud auth application-default login or configure GOOGLE_APPLICATION_CREDENTIALS, then select a project and location. Access tokens are refreshed in memory and never stored in the profile.'
+        : 'Cloud identity is available only when the selected provider explicitly implements a trusted identity strategy.';
+  const canReuseAccount = Boolean(profile?.credentialRef && profile?.descriptorId === selectedDescriptor);
+  const initialMode = profile?.authMethod || (profile?.credentialRef ? 'api-key' : profile?.apiKeyEnv ? 'environment' : undefined);
+  const mode = initialMode && declaredAuth.includes(initialMode) && (initialMode !== 'api-key' || canReuseAccount)
+    ? initialMode
+    : declaredAuth.find(method => method !== 'api-key') || declaredAuth[0] || '';
+  const descriptorOptions = descriptors.map(item => `<option value="${esc(item.id)}" data-auth-methods="${esc(JSON.stringify(item.authMethods || []))}" data-oauth-ready="${item.oauth ? 'true' : 'false'}" data-device-code-ready="${item.deviceCode ? 'true' : 'false'}" data-command-auth-ready="${item.commandAuth ? 'true' : 'false'}" data-cloud-identity-ready="${item.cloudIdentity ? 'true' : 'false'}" data-cloud-identity-label="${esc(item.cloudIdentity?.label || 'Cloud identity')}" data-cloud-identity-strategy="${esc(item.cloudIdentity?.strategy || '')}" data-default-base-url="${esc(item.defaultBaseUrl || '')}" data-identity="${esc(profileDescriptorIdentity(item))}" ${item.id === selectedDescriptor ? 'selected' : ''}>${esc(item.label)} · ${esc(item.id)} · ${esc(item.adapterId)}</option>`).join('');
+  const modeOptions = declaredAuth.filter(method => method !== 'api-key' || canReuseAccount).map(method => {
+    const label = method === 'none' ? 'No authentication'
+      : method === 'environment' ? 'Environment variable'
+      : method === 'oauth' ? 'OAuth sign-in (PKCE)'
+      : method === 'device-code' ? 'OAuth device-code sign-in'
+      : method === 'command' ? 'Run trusted local command'
+      : method === 'cloud-identity' ? cloudIdentityLabel : 'Attached credential account';
+    return `<option value="${method}" ${mode === method ? 'selected' : ''}>${label}</option>`;
+  }).join('');
+  return `<form class="sheet-form" id="providerProfileForm" data-existing-name="${esc(profile?.name || '')}" data-has-credential="${profile?.credentialRef ? 'true' : 'false'}" data-original-descriptor="${esc(profile?.descriptorId || '')}" data-credential-identity="${esc(profile ? providerProfileIdentity(profile) : '')}">
+    <label for="providerProfileName">Profile name</label><input class="sheet-input" id="providerProfileName" name="name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" value="${esc(profile?.name || '')}" placeholder="personal-openai" autocomplete="off">
+    <label for="providerProfileDescriptor">Provider descriptor</label><select class="sheet-input" id="providerProfileDescriptor" name="descriptorId" required>${descriptorOptions}</select>
+    <label for="providerProfileIdentity">Provider identity override (optional)</label><input class="sheet-input" id="providerProfileIdentity" name="providerId" maxlength="96" value="${esc(profile?.providerId || '')}" placeholder="Defaults to provider identity" autocomplete="off">
+    <label for="providerProfileModel">Model</label><input class="sheet-input" id="providerProfileModel" name="model" required maxlength="256" value="${esc(profile?.model || '')}" placeholder="model-id" autocomplete="off">
+    <label for="providerProfileBaseUrl">Base URL</label><input class="sheet-input" id="providerProfileBaseUrl" name="baseUrl" data-descriptor-default-base-url="${esc(descriptor?.defaultBaseUrl || '')}" required maxlength="2048" value="${esc(profile?.baseUrl || descriptor?.defaultBaseUrl || '')}" placeholder="https://api.example.com/v1" autocomplete="url">
+    <div id="providerProfileVertexSettings" ${descriptor?.cloudIdentity?.strategy === 'google-adc' ? '' : 'hidden'}>
+      <label for="providerProfileVertexProject">Google Cloud project ID</label><input class="sheet-input" id="providerProfileVertexProject" name="vertexProject" maxlength="30" ${descriptor?.cloudIdentity?.strategy === 'google-adc' ? 'required pattern="[a-z][a-z0-9-]{4,28}[a-z0-9]"' : ''} value="${esc(profile?.vertexProject || '')}" placeholder="my-google-cloud-project" autocomplete="off">
+      <label for="providerProfileVertexLocation">Vertex location</label><input class="sheet-input" id="providerProfileVertexLocation" name="vertexLocation" maxlength="64" pattern="(global|us|eu|[a-z]+(-[a-z]+)+[0-9]+)" value="${esc(profile?.vertexLocation || 'global')}" placeholder="global or us-central1" autocomplete="off">
+    </div>
+    <label for="providerProfileAuth">Authentication</label><select class="sheet-input" id="providerProfileAuth" name="authMethod" ${modeOptions ? '' : 'disabled'}>${modeOptions || '<option value="">No supported auth method in this build</option>'}</select>
+    <label for="providerProfileApiKeyEnv">API-key environment variable</label><input class="sheet-input" id="providerProfileApiKeyEnv" name="apiKeyEnv" maxlength="128" value="${esc(profile?.apiKeyEnv || '')}" placeholder="PROVIDER_API_KEY" autocomplete="off" spellcheck="false" ${mode === 'environment' ? 'required' : 'disabled'}>
+    <button class="btn btn-block" type="submit" ${modeOptions ? '' : 'disabled'}>${editing ? 'Save profile changes' : 'Create provider profile'}</button>
+    <p class="sheet-note">Only methods declared by the selected provider descriptor are offered. OAuth authorization-code uses PKCE S256 and requires a callback URL; device-code authorization opens the provider verification page and uses a short user code without a local callback listener. OAuth tokens remain in the daemon credential store. Command authentication runs a fixed executable from an explicitly trusted local provider plugin, without a shell.</p><p class="sheet-note" id="providerProfileCloudIdentityNote">${esc(cloudIdentityNote)}</p>
+  </form>`;
+}
+async function openProviderProfileForm(profile) {
+  const catalog = await state.client.listProviderProfiles();
+  openSheet(profile ? `Edit profile · ${profile.name}` : 'New provider profile', renderProviderProfileForm(profile, catalog));
+}
+
+function startProviderDeviceCodePolling(attempt, profileName) {
+  stopDeviceCodePolling(false);
+  state.deviceCodeAttemptId = attempt.id;
+  const schedule = () => {
+    if (state.deviceCodeAttemptId !== attempt.id) return;
+    state.deviceCodePollTimer = setTimeout(async () => {
+      try {
+        const current = await state.client.getProviderDeviceCodeAttempt(attempt.id);
+        const status = $('#providerDeviceCodeStatus');
+        if (status) {
+          status.textContent = current.status === 'pending' ? 'Waiting for approval from the provider…'
+            : current.status === 'complete' ? 'Authorization complete. Provider account connected.'
+            : current.error || `Authorization ${current.status}.`;
+        }
+        if (current.status === 'complete') {
+          state.deviceCodeAttemptId = '';
+          state.deviceCodePollTimer = null;
+          state.info = await state.client.info();
+          toast(`Provider account connected to “${profileName}”`);
+          await openProviderProfiles();
+          return;
+        }
+        if (['failed', 'cancelled', 'expired'].includes(current.status)) {
+          state.deviceCodeAttemptId = '';
+          state.deviceCodePollTimer = null;
+          const cancel = $('#providerDeviceCodeCancel');
+          if (cancel) cancel.disabled = true;
+          return;
+        }
+        schedule();
+      } catch (error) {
+        const status = $('#providerDeviceCodeStatus');
+        if (status) status.textContent = `${error.message || 'Connection check failed'} · retrying…`;
+        schedule();
+      }
+    }, 1600);
+  };
+  schedule();
+}
+
+function startProviderCommandAuthPolling(attempt, profileName) {
+  stopCommandAuthPolling(false);
+  state.commandAuthAttemptId = attempt.id;
+  const schedule = () => {
+    if (state.commandAuthAttemptId !== attempt.id) return;
+    state.commandAuthPollTimer = setTimeout(async () => {
+      try {
+        const current = await state.client.getProviderCommandAuthAttempt(attempt.id);
+        const status = $('#providerCommandAuthStatus');
+        if (status) status.textContent = current.status === 'pending' || current.status === 'completing'
+          ? 'Running the trusted provider authentication command…'
+          : current.status === 'complete' ? 'Authentication complete. Provider account connected.'
+          : current.error || `Authentication ${current.status}.`;
+        if (current.status === 'complete') {
+          state.commandAuthAttemptId = '';
+          state.commandAuthPollTimer = null;
+          state.info = await state.client.info();
+          toast(`Provider account connected to “${profileName}”`);
+          await openProviderProfiles();
+          return;
+        }
+        if (['failed', 'cancelled', 'expired'].includes(current.status)) {
+          state.commandAuthAttemptId = '';
+          state.commandAuthPollTimer = null;
+          const cancel = $('#providerCommandAuthCancel');
+          if (cancel) cancel.disabled = true;
+          return;
+        }
+        schedule();
+      } catch (error) {
+        const status = $('#providerCommandAuthStatus');
+        if (status) status.textContent = `${error.message || 'Connection check failed'} · retrying…`;
+        schedule();
+      }
+    }, 900);
+  };
+  schedule();
+}
+
+async function openProviderModels(profileName, refresh = false) {
+  openSheet(`Models · ${profileName}`, '<p class="sheet-note">Contacting the provider model catalog…</p>');
+  try {
+    const result = await state.client.discoverProviderModels(profileName, refresh);
+    const models = result.models || [];
+    const modelMarkup = models.length
+      ? `<div class="sheet-list">${models.map(model => {
+          const limits = [model.contextWindow ? `Context ${Number(model.contextWindow).toLocaleString()}` : '', model.maxOutputTokens ? `Output ${Number(model.maxOutputTokens).toLocaleString()}` : ''].filter(Boolean);
+          const details = [model.family, model.parameterSize, model.quantizationLevel, model.publisherVersionId ? `Version ${model.publisherVersionId}` : '', model.launchStage || '', model.versionState || '', model.sizeBytes ? `${(Number(model.sizeBytes) / (1024 ** 3)).toFixed(1)} GiB` : ''].filter(Boolean);
+          const publisherActions = Array.isArray(model.supportedActions) && model.supportedActions.length ? `<small>Model Garden actions ${esc(model.supportedActions.join(', '))}</small>` : '';
+          const capabilities = Object.entries(model.capabilities || {}).filter(([, enabled]) => enabled === true).map(([name]) => name);
+          return `<div class="sheet-item"><strong>${esc(model.label || model.id)}</strong><small>${esc(model.id)}</small>${model.owner ? `<small>Owner ${esc(model.owner)}</small>` : ''}${details.length ? `<small>${esc(details.join(' · '))}</small>` : ''}${limits.length ? `<small>${esc(limits.join(' · '))}</small>` : ''}${publisherActions}${capabilities.length ? `<small>Capabilities ${esc(capabilities.join(', '))}</small>` : ''}</div>`;
+        }).join('')}</div>`
+      : '<p class="sheet-note">The provider returned no usable models. Your configured model remains unchanged.</p>';
+    $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>${models.length} models · ${esc(result.adapterId)}</strong><small>Discovery: ${esc(result.discoveryMethod || 'adapter')} · Source: provider-native · Cache: ${esc(result.cacheStatus)} · Retrieved ${esc(new Date(Number(result.fetchedAt)).toLocaleString())}</small>${result.warning ? `<p>${esc(result.warning)}</p>` : ''}<small>Discovery is read-only. It does not change the profile’s selected model.</small></div>${modelMarkup}<button class="btn btn-block" data-action="provider-profile-discover-models-refresh" data-profile-name="${esc(profileName)}" type="button">Refresh model list</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not discover provider models')}</p><button class="btn" data-action="provider-profile-discover-models-refresh" data-profile-name="${esc(profileName)}" type="button">Retry discovery</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
+  }
+}
+
+function readVertexMediaFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onload = () => {
+      const value = String(reader.result || '');
+      const comma = value.indexOf(',');
+      if (comma < 0) reject(new Error(`Could not encode ${file.name}`));
+      else resolve({ mimeType: file.type, data: value.slice(comma + 1) });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderVertexControlResult(value) {
+  const output = $('#vertexControlOutput');
+  if (!output) return;
+  let text = '';
+  try { text = JSON.stringify(value, null, 2); } catch { text = String(value); }
+  output.textContent = text.length > 24_000 ? `${text.slice(0, 24_000)}\n… output truncated in the Web View` : text;
+}
+
+async function openVertexPlatformTools(profileName) {
+  for (const url of state.vertexImageObjectUrls || []) URL.revokeObjectURL(url);
+  state.vertexImageObjectUrls = [];
+  openSheet(`Google Vertex tools · ${profileName}`, '<p class="sheet-note">Preparing Vertex AI tools…</p>');
+  $('#sheetBody').innerHTML = `
+    <div class="sheet-item"><strong>Google Vertex platform</strong><small>Profile: ${esc(profileName)} · Project and location are taken from this saved profile. Google ADC tokens remain in the daemon.</small></div>
+    <form class="sheet-form" id="vertexEmbeddingsForm" data-profile-name="${esc(profileName)}">
+      <strong>Embeddings</strong>
+      <label for="vertexEmbeddingModel">Embedding model</label><input class="sheet-input" id="vertexEmbeddingModel" name="model" value="gemini-embedding-2" maxlength="256" required>
+      <label for="vertexEmbeddingTexts">Text inputs (one per line)</label><textarea class="sheet-input" id="vertexEmbeddingTexts" name="texts" rows="3" required placeholder="A first sentence\nA second sentence"></textarea>
+      <label for="vertexEmbeddingTask">Task type</label><select class="sheet-input" id="vertexEmbeddingTask" name="taskType"><option value="">Model default</option><option>RETRIEVAL_DOCUMENT</option><option>RETRIEVAL_QUERY</option><option>SEMANTIC_SIMILARITY</option><option>CLASSIFICATION</option><option>CLUSTERING</option><option>QUESTION_ANSWERING</option><option>FACT_VERIFICATION</option><option>CODE_RETRIEVAL_QUERY</option></select>
+      <label for="vertexEmbeddingDimensions">Output dimensions (optional)</label><input class="sheet-input" id="vertexEmbeddingDimensions" name="dimensions" type="number" min="1" max="3072" placeholder="3072">
+      <label for="vertexEmbeddingFiles">Gemini Embedding 2 media (optional)</label><input class="sheet-input" id="vertexEmbeddingFiles" name="media" type="file" multiple accept="image/png,image/jpeg,image/webp,image/bmp,image/heic,image/heif,image/avif,application/pdf,video/mp4,video/mpeg,audio/mp3,audio/wav">
+      <small>Up to six images and one PDF, audio or video file per request. Inline files are limited to 8 MiB each and 12 MiB combined.</small>
+      <button class="btn btn-block" type="submit">Create embeddings</button>
+      <p class="sheet-note" id="vertexEmbeddingOutput" role="status" aria-live="polite"></p>
+    </form>
+    <form class="sheet-form" id="vertexImagenForm" data-profile-name="${esc(profileName)}">
+      <strong>Imagen generation</strong>
+      <label for="vertexImagenModel">Imagen model</label><input class="sheet-input" id="vertexImagenModel" name="model" value="imagen-4.0-generate-001" maxlength="256" required>
+      <label for="vertexImagenPrompt">Prompt</label><textarea class="sheet-input" id="vertexImagenPrompt" name="prompt" rows="3" maxlength="8000" required placeholder="Describe the image to generate"></textarea>
+      <label for="vertexImagenCount">Number of images</label><select class="sheet-input" id="vertexImagenCount" name="sampleCount"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select>
+      <label for="vertexImagenRatio">Aspect ratio</label><select class="sheet-input" id="vertexImagenRatio" name="aspectRatio"><option value="1:1">1:1</option><option value="3:4">3:4</option><option value="4:3">4:3</option><option value="9:16">9:16</option><option value="16:9">16:9</option><option value="21:9">21:9</option></select>
+      <button class="btn btn-block" type="submit">Generate images</button>
+      <p class="sheet-note">Generated images are saved in .termagent/generated/vertex/ inside this workspace.</p>
+      <div id="vertexImagenOutput" class="sheet-list" aria-live="polite"></div>
+    </form>
+    <div class="sheet-item">
+      <strong>Vertex control plane</strong>
+      <small>Manage endpoints, deployments, models, tuning jobs, long-running operations, Model Garden access and IAM inspection. Mutating operations require provider:manage.</small>
+      <div class="item-actions">
+        <button class="btn" data-action="vertex-control-quick" data-profile-name="${esc(profileName)}" data-operation="endpoints.list" type="button">List endpoints</button>
+        <button class="btn" data-action="vertex-control-quick" data-profile-name="${esc(profileName)}" data-operation="models.list" type="button">List models</button>
+        <button class="btn" data-action="vertex-control-quick" data-profile-name="${esc(profileName)}" data-operation="tuningJobs.list" type="button">List tuning jobs</button>
+      </div>
+    </div>
+    <form class="sheet-form" id="vertexControlForm" data-profile-name="${esc(profileName)}">
+      <label for="vertexControlOperation">Control-plane operation</label>
+      <select class="sheet-input" id="vertexControlOperation" name="operation">
+        <optgroup label="Endpoints"><option>endpoints.list</option><option>endpoints.get</option><option>endpoints.create</option><option>endpoints.patch</option><option>endpoints.delete</option><option>endpoints.deploy</option><option>endpoints.undeploy</option><option>endpoints.mutateDeployedModel</option></optgroup>
+        <optgroup label="Models"><option>models.list</option><option>models.get</option><option>models.delete</option></optgroup>
+        <optgroup label="Tuning jobs"><option>tuningJobs.list</option><option>tuningJobs.get</option><option>tuningJobs.create</option><option>tuningJobs.cancel</option><option>tuningJobs.rebase</option></optgroup>
+        <optgroup label="Operations"><option>operations.get</option></optgroup>
+        <optgroup label="Model Garden"><option>modelGarden.model.get</option><option>modelGarden.eula.check</option><option>modelGarden.eula.accept</option><option>modelGarden.enable</option></optgroup>
+        <optgroup label="IAM"><option>iam.getPolicy</option><option>iam.testPermissions</option></optgroup>
+      </select>
+      <label for="vertexControlResourceId">Endpoint / model / tuning-job ID (optional)</label><input class="sheet-input" id="vertexControlResourceId" name="resourceId" maxlength="512" placeholder="Resource ID or full resource name">
+      <label for="vertexControlPublisherModel">Publisher model ID (optional)</label><input class="sheet-input" id="vertexControlPublisherModel" name="publisherModel" maxlength="256" placeholder="gemini-2.5-flash or claude model ID">
+      <label for="vertexControlResource">IAM resource (optional)</label><input class="sheet-input" id="vertexControlResource" name="resource" maxlength="1024" placeholder="projects/PROJECT/locations/REGION/endpoints/ID">
+      <label for="vertexControlPermissions">IAM permissions (comma-separated)</label><input class="sheet-input" id="vertexControlPermissions" name="permissions" maxlength="4096" placeholder="aiplatform.endpoints.get,aiplatform.endpoints.deploy">
+      <label for="vertexControlOperationName">Long-running operation name</label><input class="sheet-input" id="vertexControlOperationName" name="operationName" maxlength="1024" placeholder="projects/PROJECT/locations/REGION/operations/ID">
+      <label for="vertexControlApiVersion">Operation API version</label><select class="sheet-input" id="vertexControlApiVersion" name="apiVersion"><option value="v1">v1</option><option value="v1beta1">v1beta1</option></select>
+      <label for="vertexControlPageSize">Page size</label><input class="sheet-input" id="vertexControlPageSize" name="pageSize" type="number" min="1" max="1000" value="100">
+      <label for="vertexControlPageToken">Page token (optional)</label><input class="sheet-input" id="vertexControlPageToken" name="pageToken" maxlength="2048">
+      <label for="vertexControlPayload">Request payload (JSON object, when required)</label><textarea class="sheet-input" id="vertexControlPayload" name="payload" rows="5" spellcheck="false" placeholder='{"displayName":"My endpoint"}'></textarea>
+      <button class="btn btn-block" type="submit">Execute operation</button>
+      <pre class="sheet-code" id="vertexControlOutput" role="status" aria-live="polite">Control-plane results will appear here.</pre>
+    </form>
+    <button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
+}
+
+async function openPublicProviderCatalog(query = '', providerId = undefined, refresh = false) {
+  const title = providerId ? `Model catalogue · ${providerId}` : 'Public model catalogue';
+  openSheet(title, '<p class="sheet-note">Loading public model metadata from models.dev…</p>');
+  try {
+    const result = providerId
+      ? await state.client.getPublicProviderCatalogModels(providerId, { ...(query ? { query } : {}), limit: 50, refresh })
+      : await state.client.getPublicProviderCatalog({ ...(query ? { query } : {}), limit: 50, refresh });
+    const freshness = `${esc(result.cacheStatus)}${result.stale ? ' · stale snapshot' : ''} · ${esc(new Date(Number(result.fetchedAt)).toLocaleString())}`;
+    const searchForm = `<form class="sheet-form" id="publicProviderCatalogSearchForm" data-provider-id="${esc(providerId || '')}"><label for="publicProviderCatalogQuery">${providerId ? 'Search models' : 'Search providers or models'}</label><input class="sheet-input" id="publicProviderCatalogQuery" name="query" value="${esc(query)}" maxlength="200" placeholder="${providerId ? 'Model name or ID' : 'Provider, model, or gateway'}"><button class="btn" type="submit">Search</button></form>`;
+    if (providerId) {
+      const models = result.models || [];
+      const modelMarkup = models.length ? `<div class="sheet-list">${models.map(model => {
+        const limits = [model.contextWindow ? `Context ${Number(model.contextWindow).toLocaleString()}` : '', model.inputTokens ? `Input ${Number(model.inputTokens).toLocaleString()}` : '', model.outputTokens ? `Output ${Number(model.outputTokens).toLocaleString()}` : ''].filter(Boolean);
+        const modalities = [...(model.modalities?.input || []).map(value => `in:${value}`), ...(model.modalities?.output || []).map(value => `out:${value}`)];
+        const capabilities = Object.entries(model.capabilities || {}).filter(([, enabled]) => enabled === true).map(([name]) => name);
+        const pricing = model.pricing ? [`Input $${model.pricing.inputPerMillion ?? '—'}`, `Output $${model.pricing.outputPerMillion ?? '—'}`].join(' · ') + ' / million tokens' : '';
+        const adapter = model.matchingAdapterId ? `Candidate adapter: ${model.matchingAdapterId} (not a compatibility guarantee)` : model.adapterSupport === 'unsupported' ? `No mapped TermAgent adapter (${model.sdkPackage || 'SDK unspecified'})` : 'Adapter compatibility unknown';
+        return `<div class="sheet-item"><strong>${esc(model.name)}</strong><small>${esc(model.id)}${model.family ? ` · ${esc(model.family)}` : ''}${model.status ? ` · ${esc(model.status)}` : ''}</small>${limits.length ? `<small>${esc(limits.join(' · '))}</small>` : ''}${capabilities.length ? `<small>Capabilities ${esc(capabilities.join(', '))}</small>` : ''}${modalities.length ? `<small>${esc(modalities.join(', '))}</small>` : ''}${pricing ? `<small>${esc(pricing)}</small>` : ''}<small>${esc(adapter)}</small></div>`;
+      }).join('')}</div>` : '<p class="sheet-note">No matching models were found in this provider catalogue entry.</p>';
+      $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>models.dev · ${Number(result.total).toLocaleString()} models</strong><small>${freshness}</small>${result.warning ? `<small>${esc(result.warning)}</small>` : ''}</div>${searchForm}${modelMarkup}<button class="sheet-action" data-action="public-provider-catalog" type="button">Back to providers</button>`;
+      return;
+    }
+    const providers = result.providers || [];
+    const providerMarkup = providers.length ? `<div class="sheet-list">${providers.map(provider => `<div class="sheet-item"><strong>${esc(provider.name)}</strong><small>${esc(provider.id)} · ${Number(provider.modelCount).toLocaleString()} models · ${Number(provider.matchingModelCount).toLocaleString()} candidate adapter matches</small><small>${provider.matchingAdapterId ? `Candidate adapter: ${esc(provider.matchingAdapterId)} (not a compatibility guarantee)` : provider.adapterSupport === 'unsupported' ? `No mapped TermAgent adapter (${esc(provider.sdkPackage || 'SDK unspecified')})` : 'Adapter compatibility unknown'}</small><button class="btn" data-action="public-provider-catalog-provider" data-provider-id="${esc(provider.id)}" type="button">Browse models</button>${provider.doc ? `<a class="sheet-link" href="${esc(provider.doc)}" target="_blank" rel="noopener noreferrer">Provider documentation</a>` : ''}</div>`).join('')}</div>` : '<p class="sheet-note">No providers matched this search.</p>';
+    $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>models.dev · ${Number(result.total).toLocaleString()} providers</strong><small>${freshness}</small>${result.warning ? `<small>${esc(result.warning)}</small>` : ''}<small>Public catalogue data is descriptive only. It does not register providers, authenticate accounts, or guarantee protocol compatibility.</small></div>${searchForm}${providerMarkup}<button class="btn" data-action="public-provider-catalog-refresh" type="button">Refresh catalogue</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load public provider catalogue')}</p><button class="btn" data-action="public-provider-catalog-refresh" type="button">Retry</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
+  }
+}
+
+async function openProviderProfiles() {
+  openSheet('Provider profiles', '<p class="sheet-note">Loading provider profiles and stored account metadata…</p>');
+  try {
+    const [catalog, accountResult, auth] = await Promise.all([
+      state.client.listProviderProfiles(),
+      state.client.listProviderCredentials(),
+      state.client.getDevice(),
+    ]);
+    const accounts = accountResult.accounts || [];
+    const canManage = canManageProviderCredentials(auth);
+    const device = auth?.device;
+    const approval = device && !canManage
+      ? `<div class="sheet-item"><strong>Read-only profile view</strong><small>Request owner approval to edit, activate or attach provider accounts. The approval code is printed only in the server terminal.</small><button class="btn" data-action="request-provider-manage" data-return-view="profiles" type="button">Request owner approval</button></div>`
+      : '';
+    const profiles = catalog.profiles || [];
+    const profileMarkup = profiles.length ? `<div class="sheet-list">${profiles.map(profile => {
+      const identity = providerProfileIdentity(profile);
+      const attached = accounts.find(account => account.id === profile.credentialRef);
+      const choices = accounts.filter(account => account.providerId === identity && account.status === 'active');
+      const attachControl = canManage && choices.length
+        ? `<div class="sheet-form"><label for="attach-${esc(profile.name)}">Attach stored account</label><select class="sheet-input" id="attach-${esc(profile.name)}" data-profile-account-select="${esc(profile.name)}">${choices.map(account => `<option value="${esc(account.id)}" ${account.id === profile.credentialRef ? 'selected' : ''}>${esc(account.label)} · ${esc(account.id.slice(-8))}</option>`).join('')}</select><button class="btn" data-action="provider-profile-attach" data-profile-name="${esc(profile.name)}" type="button">Attach account</button></div>`
+        : canManage ? `<small>No active stored accounts match provider identity “${esc(identity)}”. Create one in Provider accounts first.</small>` : '';
+      const active = catalog.activeName === profile.name;
+      const descriptor = (catalog.descriptors || []).find(item => item.id === profile.descriptorId);
+      const adapter = (catalog.adapters || []).find(item => item.id === (profile.adapterId || descriptor?.adapterId || profile.provider));
+      const oauthControl = canManage && profile.authMethod === 'oauth' && descriptor?.oauth
+        ? `<div class="item-actions"><button class="btn" data-action="provider-oauth-connect" data-profile-name="${esc(profile.name)}" type="button">${attached ? 'Reconnect OAuth' : 'Connect OAuth'}</button></div>`
+        : '';
+      const deviceCodeControl = canManage && profile.authMethod === 'device-code' && descriptor?.deviceCode
+        ? `<div class="item-actions"><button class="btn" data-action="provider-device-code-connect" data-profile-name="${esc(profile.name)}" type="button">${attached ? 'Reconnect with device code' : 'Connect with device code'}</button></div>`
+        : '';
+      const commandAuthControl = canManage && profile.authMethod === 'command' && descriptor?.commandAuth
+        ? `<div class="item-actions"><button class="btn" data-action="provider-command-auth-connect" data-profile-name="${esc(profile.name)}" type="button">${attached ? 'Reconnect command credential' : 'Run authentication command'}</button></div>`
+        : '';
+      const discoverModelsControl = adapter?.capabilities?.modelDiscovery === 'supported'
+        ? `<div class="item-actions"><button class="btn" data-action="provider-profile-discover-models" data-profile-name="${esc(profile.name)}" type="button">Discover models</button></div>`
+        : '';
+      const vertexToolsControl = canManage && ['google-vertex-gemini', 'google-vertex-anthropic'].includes(profile.descriptorId)
+        ? `<div class="item-actions"><button class="btn" data-action="provider-profile-vertex-tools" data-profile-name="${esc(profile.name)}" type="button">Vertex platform tools</button></div>`
+        : '';
+      return `<div class="sheet-item"><strong>${esc(profile.name)} ${active ? '<span class="tag">Active</span>' : ''}</strong><small>${esc(profile.descriptorId || profile.provider)} · ${esc(profile.model)}</small><small>${esc(profile.baseUrl)} · identity ${esc(identity)}</small><small>Authentication: ${esc(profile.authMethod || 'none')} · ${profile.authMethod === 'cloud-identity' ? 'cloud identity configured' : profile.apiKeyConfigured ? 'credential configured' : 'no usable credential'}</small><small>Attached account: ${attached ? `${esc(attached.label)} (${esc(attached.status)})` : 'none'}</small>${attachControl}${oauthControl}${deviceCodeControl}${commandAuthControl}${discoverModelsControl}${vertexToolsControl}${canManage ? `<div class="item-actions"><button class="btn" data-action="provider-profile-edit" data-profile-name="${esc(profile.name)}" type="button">Edit</button>${active ? '' : `<button class="btn" data-action="provider-profile-activate" data-profile-name="${esc(profile.name)}" type="button">Set active</button>`}<button class="btn btn-danger" data-action="provider-profile-remove" data-profile-name="${esc(profile.name)}" type="button">Remove</button></div>` : ''}</div>`;
+    }).join('')}</div>` : '<p class="sheet-note">No provider profiles are configured. Create a profile to keep model and endpoint settings separate from credential accounts.</p>';
+    const descriptors = (catalog.descriptors || []).length;
+    $('#sheetBody').innerHTML = `${approval}<button class="btn btn-block" data-action="public-provider-catalog" type="button">Browse public model catalogue</button><div class="sheet-item"><strong>Active provider profile</strong><small>${esc(catalog.activeName || 'Environment / default configuration')} · ${esc(state.info?.provider || 'provider unknown')} · ${esc(state.info?.model || 'model unknown')}</small><small>Profile edits are applied to the daemon router. Running turns keep their already-resolved route.</small></div>${canManage ? '<button class="btn btn-block" data-action="provider-profile-add" type="button">Add provider profile</button>' : ''}<div class="sheet-item"><strong>Configured profiles (${profiles.length})</strong><small>${descriptors} registered provider descriptors · ${accounts.length} stored accounts</small></div>${profileMarkup}<div class="sheet-item"><strong>Account attachment rules</strong><small>An account can only be attached when its provider identity exactly matches the profile identity. Credentials are never copied into profile config or browser storage.</small></div><button class="sheet-action" data-action="provider-profiles-refresh" type="button">Refresh profiles and accounts</button><button class="sheet-action" data-action="provider-accounts" type="button">Open credential accounts</button>`;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load provider profiles')}</p><button class="btn" data-action="provider-profiles-refresh" type="button">Retry</button>`;
+  }
+}
+
 async function openRuntime() {
   const info = state.info || {};
   const auth = await state.client.getDevice().catch(() => null);
   const device = auth?.device;
   const deviceMarkup = device
     ? `<div class="sheet-item"><strong>Paired device</strong><small>${esc(device.name || 'TermAgent Web')} · expires ${esc(new Date(Number(device.expiresAt || 0)).toLocaleString())}</small><small>Device ID: ${esc(device.id || 'unknown')}</small><small>Scopes: ${esc((device.scopes || []).join(', '))}</small></div><button class="sheet-action danger" data-action="revoke-device" type="button">Revoke this device token ${icon('lock')}</button>`
-    : `<div class="sheet-item"><strong>Authentication</strong><small>${esc(auth?.authType || 'Not reported')} · ${device ? 'paired' : 'no paired-device record'}</small></div>`;
-  openSheet('Runtime', `<div class="sheet-item"><strong>Connection</strong><small>${esc(location.origin)} · ${state.wasConnected ? 'connected' : 'not connected'}</small></div><div class="sheet-item"><strong>Version</strong><small>${esc(info.version || 'Unknown')}</small></div><div class="sheet-item"><strong>Workspace</strong><small>${esc(info.cwd || 'Unknown')}</small></div><div class="sheet-item"><strong>Provider / model</strong><small>${esc(info.provider || 'Unknown')} · ${esc(info.model || 'Unknown')}</small></div>${deviceMarkup}<div class="sheet-item"><strong>Available protocol features</strong><p>${esc((info.features || []).join(', ') || 'Feature list unavailable')}</p></div><button class="sheet-action" data-action="reconnect" type="button">Reconnect runtime ${icon('replay')}</button><button class="sheet-action danger" data-action="disconnect" type="button">Clear in-memory token</button><p class="sheet-note">Device tokens are not written to browser storage. Revoking this device immediately blocks future requests and closes its live streams.</p>`);
+    : `<div class="sheet-item"><strong>Authentication</strong><small>${esc(auth?.authType || 'Not reported')} · no paired-device record</small></div>`;
+  openSheet('Runtime', `<div class="sheet-item"><strong>Connection</strong><small>${esc(location.origin)} · ${state.wasConnected ? 'connected' : 'not connected'}</small></div><div class="sheet-item"><strong>Version</strong><small>${esc(info.version || 'Unknown')}</small></div><div class="sheet-item"><strong>Workspace</strong><small>${esc(info.cwd || 'Unknown')}</small></div><div class="sheet-item"><strong>Provider / model</strong><small>${esc(info.provider || 'Unknown')} · ${esc(info.model || 'Unknown')}</small></div>${deviceMarkup}<button class="sheet-action" data-action="provider-profiles" type="button">Provider profiles and activation ${icon('sliders')}</button><button class="sheet-action" data-action="provider-accounts" type="button">Provider accounts and audit ${icon('key')}</button><div class="sheet-item"><strong>Available protocol features</strong><p>${esc((info.features || []).join(', ') || 'Feature list unavailable')}</p></div><button class="sheet-action" data-action="reconnect" type="button">Reconnect runtime ${icon('replay')}</button><button class="sheet-action danger" data-action="disconnect" type="button">Clear in-memory token</button><p class="sheet-note">Device tokens are not written to browser storage. Revoking this device immediately blocks future requests and closes its live streams.</p>`);
 }
 function openHelp() {
   openSheet('Web View commands', `<div class="sheet-list">${SLASH_COMMANDS.map((item) => `<div class="sheet-item"><strong>${esc(item.command)}</strong><p>${esc(item.desc)}</p></div>`).join('')}</div><p class="sheet-note">Enter sends on desktop. On touch devices, Enter inserts a newline; use the send button or Ctrl/⌘ + Enter.</p>`);
@@ -1534,6 +2166,32 @@ $('#subagentsBtn').addEventListener('click', () => void openSubagents());
 $('#tasksBtn').addEventListener('click', () => void openTasks());
 $('#checkpointsBtn').addEventListener('click', () => void openCheckpoints());
 $('#runtimeBtn').addEventListener('click', () => { void openRuntime(); });
+
+document.addEventListener('change', (event) => {
+  const form = event.target.closest('#providerProfileForm');
+  if (!form) return;
+  if (event.target.matches('#providerProfileDescriptor, #providerProfileIdentity')) {
+    if (event.target.matches('#providerProfileDescriptor')) {
+      const baseUrl = $('#providerProfileBaseUrl', form);
+      const nextDefault = event.target.selectedOptions?.[0]?.dataset.defaultBaseUrl || '';
+      if (baseUrl && (!baseUrl.value.trim() || baseUrl.value === baseUrl.dataset.descriptorDefaultBaseUrl)) {
+        baseUrl.value = nextDefault;
+      }
+      if (baseUrl) baseUrl.dataset.descriptorDefaultBaseUrl = nextDefault;
+      const vertexSettings = $('#providerProfileVertexSettings', form);
+      const isGoogleAdc = event.target.selectedOptions?.[0]?.dataset.cloudIdentityStrategy === 'google-adc';
+      if (vertexSettings) vertexSettings.hidden = !isGoogleAdc;
+      const project = $('#providerProfileVertexProject', form);
+      if (project) project.required = isGoogleAdc;
+    }
+    updateProviderProfileAuthOptions(form);
+  }
+  if (event.target.matches('#providerProfileAuth')) {
+    const envField = $('#providerProfileApiKeyEnv', form);
+    const useEnv = event.target.value === 'environment';
+    if (envField) { envField.disabled = !useEnv; envField.required = useEnv; }
+  }
+});
 
 document.addEventListener('click', async (event) => {
   const themeButton = event.target.closest('[data-theme-choice]');
@@ -1547,7 +2205,119 @@ document.addEventListener('click', async (event) => {
   if (!actionButton) return;
   const action = actionButton.dataset.action;
   try {
-    if (action === 'compact') { actionButton.disabled = true; await state.client.compact(state.activeId); closeSheet(); toast('Context compacted'); await refreshCurrent(); }
+    if (action === 'provider-accounts') await openProviderAccounts();
+    else if (action === 'provider-accounts-refresh') await openProviderAccounts();
+    else if (action === 'provider-profiles' || action === 'provider-profiles-refresh') await openProviderProfiles();
+    else if (action === 'request-provider-manage') {
+      const result = await state.client.requestProviderManageApproval();
+      const seconds = Math.max(1, Math.ceil((Number(result.expiresAt || 0) - Date.now()) / 1000));
+      const returnView = actionButton.dataset.returnView === 'profiles' ? 'profiles' : 'accounts';
+      $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>Owner approval requested</strong><p>Check the TermAgent server terminal for the one-time approval code. It expires in about ${seconds} seconds and is not sent back to this browser.</p></div><form class="sheet-form" id="providerManageApprovalForm" data-return-view="${returnView}"><label for="providerManageApprovalCode">Code from the server terminal</label><input class="sheet-input" id="providerManageApprovalCode" name="code" required minlength="10" maxlength="10" pattern="[A-Fa-f0-9]{10}" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false"><button class="btn btn-block" type="submit">Approve provider management</button><button class="btn btn-block" data-action="provider-${returnView}" type="button">Cancel</button></form>`;
+      $('#providerManageApprovalCode').focus();
+    }
+    else if (action === 'public-provider-catalog') await openPublicProviderCatalog();
+    else if (action === 'public-provider-catalog-refresh') await openPublicProviderCatalog('', undefined, true);
+    else if (action === 'public-provider-catalog-provider') await openPublicProviderCatalog('', actionButton.dataset.providerId);
+    else if (action === 'provider-profile-add') await openProviderProfileForm();
+    else if (action === 'provider-profile-discover-models' || action === 'provider-profile-discover-models-refresh') {
+      await openProviderModels(actionButton.dataset.profileName, action === 'provider-profile-discover-models-refresh');
+    }
+    else if (action === 'provider-profile-vertex-tools') {
+      await openVertexPlatformTools(actionButton.dataset.profileName);
+    }
+    else if (action === 'vertex-control-quick') {
+      const profileName = actionButton.dataset.profileName;
+      const operation = actionButton.dataset.operation;
+      renderVertexControlResult(await state.client.googleVertexControl(profileName, { operation }));
+    }
+    else if (action === 'provider-profile-edit') {
+      const catalog = await state.client.listProviderProfiles();
+      const profile = (catalog.profiles || []).find(item => item.name === actionButton.dataset.profileName);
+      if (!profile) throw new Error('Provider profile no longer exists. Refresh the list.');
+      await openProviderProfileForm(profile);
+    }
+    else if (action === 'provider-profile-activate') {
+      const name = actionButton.dataset.profileName;
+      if (!confirm(`Activate provider profile “${name}” for new turns? Existing turns keep their pinned provider route.`)) return;
+      await state.client.activateProviderProfile(name);
+      state.info = await state.client.info();
+      toast(`Provider profile “${name}” activated`);
+      await openProviderProfiles();
+    }
+    else if (action === 'provider-profile-attach') {
+      const name = actionButton.dataset.profileName;
+      const select = $$('[data-profile-account-select]').find(item => item.dataset.profileAccountSelect === name);
+      const credentialId = select?.value;
+      if (!credentialId) throw new Error('Choose an active credential account first.');
+      await state.client.attachProviderCredential(name, credentialId);
+      state.info = await state.client.info();
+      toast(`Credential account attached to “${name}”`);
+      await openProviderProfiles();
+    }
+    else if (action === 'provider-oauth-connect') {
+      const profileName = actionButton.dataset.profileName;
+      const attempt = await state.client.startProviderOAuth(profileName);
+      openSheet(`Connect OAuth · ${profileName}`, `<div class="sheet-item"><strong>1. Authorize with the provider</strong><p>Open this provider authorization link in your browser. TermAgent uses PKCE S256; no client secret is sent.</p><a class="btn btn-block" href="${esc(attempt.authorizationUrl)}" target="_blank" rel="noopener noreferrer">Open provider sign-in ↗</a><small>This authorization attempt expires ${esc(new Date(Number(attempt.expiresAt)).toLocaleTimeString())}.</small></div><form class="sheet-form" id="providerOAuthConnectForm" data-attempt-id="${esc(attempt.id)}" data-profile-name="${esc(profileName)}"><label for="providerOAuthRedirectUrl">2. Paste the complete callback URL</label><textarea class="sheet-input" id="providerOAuthRedirectUrl" name="redirectUrl" required maxlength="8192" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://localhost:1455/callback?code=…&state=…"></textarea><button class="btn btn-block" type="submit">Complete sign-in</button><button class="btn btn-block" data-action="provider-oauth-cancel" data-attempt-id="${esc(attempt.id)}" type="button">Cancel authorization</button><p class="sheet-note">The callback URL contains a one-time authorization code. It is sent only to this authenticated daemon endpoint and cleared from the form after submission.</p></form>`);
+    }
+    else if (action === 'provider-oauth-cancel') {
+      await state.client.cancelProviderOAuth(actionButton.dataset.attemptId);
+      await openProviderProfiles();
+      toast('OAuth authorization cancelled');
+    }
+    else if (action === 'provider-device-code-connect') {
+      const profileName = actionButton.dataset.profileName;
+      const attempt = await state.client.startProviderDeviceCode(profileName);
+      const verificationUrl = attempt.verificationUriComplete || attempt.verificationUri;
+      const expires = new Date(Number(attempt.expiresAt)).toLocaleTimeString();
+      openSheet(`Connect device · ${profileName}`, `<div class="sheet-item"><strong>1. Open the provider verification page</strong><p>Open this link in your browser. You can use the same phone or another device; TermAgent does not need a localhost callback.</p><a class="btn btn-block" href="${esc(verificationUrl)}" target="_blank" rel="noopener noreferrer">Open verification page ↗</a></div><div class="sheet-item"><strong>2. Enter this user code</strong><div class="provider-device-code" style="font-size:1.7rem;font-weight:750;letter-spacing:.12em;text-align:center;padding:12px 4px;user-select:all">${esc(attempt.userCode)}</div><p class="sheet-note">This is the user code, not the private device code. Expires at ${esc(expires)}.</p></div><div class="sheet-item"><strong>Authorization status</strong><p id="providerDeviceCodeStatus" role="status" aria-live="polite">Waiting for approval from the provider…</p><small>Polling interval: ${Math.ceil(attempt.intervalMs / 1000)} seconds. The daemon polls the provider directly.</small></div><button class="btn btn-block" id="providerDeviceCodeCancel" data-action="provider-device-code-cancel" data-attempt-id="${esc(attempt.id)}" type="button">Cancel authorization</button><p class="sheet-note">The private device code and tokens never leave the daemon. Closing this sheet cancels the authorization attempt.</p>`);
+      startProviderDeviceCodePolling(attempt, profileName);
+    }
+    else if (action === 'provider-device-code-cancel') {
+      const attemptId = actionButton.dataset.attemptId;
+      stopDeviceCodePolling(false);
+      await state.client.cancelProviderDeviceCode(attemptId);
+      toast('Device authorization cancelled');
+      await openProviderProfiles();
+    }
+    else if (action === 'provider-command-auth-connect') {
+      const profileName = actionButton.dataset.profileName;
+      const attempt = await state.client.startProviderCommandAuth(profileName);
+      openSheet(`Connect command auth · ${profileName}`, `<div class="sheet-item"><strong>Trusted local authentication command</strong><p>The configured executable runs on the TermAgent host without a shell. Its standard output is treated as the credential and is never displayed here.</p><p id="providerCommandAuthStatus" role="status" aria-live="polite">Starting authentication command…</p></div><button class="btn btn-block" id="providerCommandAuthCancel" data-action="provider-command-auth-cancel" data-attempt-id="${esc(attempt.id)}" type="button">Cancel authentication</button><p class="sheet-note">Only provider plugins you explicitly trust can configure this command. Closing this sheet cancels the attempt.</p>`);
+      startProviderCommandAuthPolling(attempt, profileName);
+    }
+    else if (action === 'provider-command-auth-cancel') {
+      const attemptId = actionButton.dataset.attemptId;
+      stopCommandAuthPolling(false);
+      await state.client.cancelProviderCommandAuth(attemptId);
+      toast('Command authentication cancelled');
+      await openProviderProfiles();
+    }
+    else if (action === 'provider-profile-remove') {
+      const name = actionButton.dataset.profileName;
+      if (!confirm(`Remove provider profile “${name}”? Its stored credential account will remain available and existing task routes remain pinned.`)) return;
+      await state.client.removeProviderProfile(name);
+      state.info = await state.client.info();
+      toast(`Provider profile “${name}” removed`);
+      await openProviderProfiles();
+    }
+    else if (action === 'provider-credential-rename') {
+      const id = actionButton.dataset.credentialId;
+      const label = prompt('New account label', actionButton.dataset.label || '');
+      if (label === null) return;
+      await state.client.updateProviderCredential(id, { label });
+      toast('Credential account renamed'); await openProviderAccounts();
+    }
+    else if (action === 'provider-credential-revoke') {
+      if (!confirm('Revoke this credential account? Provider profiles using it will no longer be able to authenticate.')) return;
+      await state.client.revokeProviderCredential(actionButton.dataset.credentialId);
+      toast('Credential account revoked'); await openProviderAccounts();
+    }
+    else if (action === 'provider-credential-remove') {
+      if (!confirm('Permanently remove this credential account? This may break a provider profile that references it.')) return;
+      await state.client.removeProviderCredential(actionButton.dataset.credentialId);
+      toast('Credential account removed'); await openProviderAccounts();
+    }
+    else if (action === 'compact') { actionButton.disabled = true; await state.client.compact(state.activeId); closeSheet(); toast('Context compacted'); await refreshCurrent(); }
     else if (action === 'undo') { closeSheet(); if (!confirm('Undo the last turn and restore its workspace snapshot?')) return; await state.client.undo(state.activeId); toast('Last turn undone'); await refreshCurrent(); }
     else if (action === 'redo') { closeSheet(); await state.client.redo(state.activeId); toast('Last turn restored'); await refreshCurrent(); }
     else if (action === 'checkpoint') { await state.client.createCheckpoint(state.activeId, 'web-view'); toast('Checkpoint created'); await refreshCurrent(); await openCheckpoints(); }
@@ -1603,6 +2373,92 @@ document.addEventListener('click', async (event) => {
   } catch (error) { toast(error.message || 'Action failed'); }
 });
 
+feed.addEventListener('click', async (event) => {
+  const toggle = event.target.closest('[data-tool-toggle]');
+  if (toggle) {
+    const id = String(toggle.dataset.toolToggle || '');
+    const article = toggle.closest('[data-tool-id]');
+    const disclosure = toggleExpandedTool(state.expandedTools, id);
+    state.expandedTools = disclosure.expandedTools;
+    const open = disclosure.open;
+    article?.classList.toggle('is-open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    return;
+  }
+  const copy = event.target.closest('[data-copy]');
+  if (copy) {
+    const id = String(copy.dataset.copy || '');
+    const record = state.liveToolCalls.get(id);
+    const text = String(record?.output || '');
+    try { await navigator.clipboard.writeText(text); toast('Tool output copied'); }
+    catch { toast('Clipboard access unavailable'); }
+    return;
+  }
+  const action = event.target.closest('[data-action="permission"], [data-action="reject-question"]');
+  if (!action) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const requestId = String(action.dataset.requestId || '');
+  if (!requestId || state.resolvingInteractionIds.has(requestId)) return;
+  const request = state.pendingInteractions.find(item => String(item.requestId) === requestId);
+  if (!request) { toast('This request is no longer pending'); return; }
+  const card = action.closest('[data-interaction]');
+  card?.querySelectorAll('button').forEach(button => { button.disabled = true; });
+  state.resolvingInteractionIds.add(requestId);
+  state.pendingInteractions = state.pendingInteractions.filter(item => String(item.requestId) !== requestId);
+  renderFeed(); renderInteractionsSummary();
+  try {
+    if (request.kind === 'permission') {
+        const decision = action.dataset.decision === 'always' ? 'always' : action.dataset.decision === 'deny' ? 'deny' : 'once';
+        await state.client.resolvePermission(state.activeId, requestId, decision);
+    } else {
+      await state.client.rejectQuestion(state.activeId, requestId);
+    }
+    await refreshCurrent();
+    state.resolvingInteractionIds.delete(requestId);
+    renderFeed(); renderInteractionsSummary();
+    toast(request.kind === 'permission' ? 'Permission resolved' : 'Question rejected');
+  } catch (error) {
+    state.resolvingInteractionIds.delete(requestId);
+    await refreshCurrent().catch(() => {});
+    renderFeed(); renderInteractionsSummary();
+    toast(error.message || 'Could not resolve request');
+  }
+});
+
+feed.addEventListener('submit', async (event) => {
+  const form = event.target.closest('[data-question-form]');
+  if (!form) return;
+  event.preventDefault();
+  const requestId = String(form.dataset.questionForm || '');
+  if (!requestId || state.resolvingInteractionIds.has(requestId)) return;
+  const request = state.pendingInteractions.find(item => String(item.requestId) === requestId && item.kind === 'question');
+  if (!request) { toast('This question is no longer pending'); return; }
+  const answers = (request.questions || []).map((question, index) => {
+    const selected = [...form.querySelectorAll(`[name="answer-${CSS.escape(requestId)}-${index}"]:checked`)].map(node => String(node.value));
+    const custom = form.querySelector(`[data-question-index="${index}"]`)?.value?.trim();
+    if (custom) selected.push(custom);
+    return selected;
+  });
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit) submit.disabled = true;
+  state.resolvingInteractionIds.add(requestId);
+  state.pendingInteractions = state.pendingInteractions.filter(item => String(item.requestId) !== requestId);
+  renderFeed(); renderInteractionsSummary();
+  try {
+    await state.client.answerQuestion(state.activeId, requestId, answers);
+    await refreshCurrent();
+    state.resolvingInteractionIds.delete(requestId);
+    renderFeed(); renderInteractionsSummary();
+    toast('Answer submitted');
+  } catch (error) {
+    state.resolvingInteractionIds.delete(requestId);
+    await refreshCurrent().catch(() => {});
+    renderFeed(); renderInteractionsSummary();
+    toast(error.message || 'Could not submit answer');
+  }
+});
+
 $('#sheetBody').addEventListener('submit', async (event) => {
   const form = event.target;
   if (form.id === 'connectForm') {
@@ -1627,6 +2483,213 @@ $('#sheetBody').addEventListener('submit', async (event) => {
       await bootstrap();
     } catch (error) {
       $('#connectError').textContent = error.message || 'Connection failed';
+      submit.disabled = false;
+    }
+  } else if (form.id === 'publicProviderCatalogSearchForm') {
+    event.preventDefault();
+    const query = $('#publicProviderCatalogQuery', form)?.value.trim() || '';
+    await openPublicProviderCatalog(query, form.dataset.providerId || undefined);
+  } else if (form.id === 'providerCredentialCreateForm') {
+    event.preventDefault();
+    const providerId = $('#providerCredentialId').value.trim();
+    const label = $('#providerCredentialLabel').value.trim();
+    const valueField = $('#providerCredentialValue');
+    const value = valueField.value;
+    const submit = $('button[type="submit"]', form);
+    if (!providerId || !value) return;
+    submit.disabled = true;
+    valueField.value = '';
+    try {
+      await state.client.createProviderCredential({ providerId, value, ...(label ? { label } : {}) });
+      toast('Credential account saved');
+      await openProviderAccounts();
+    } catch (error) {
+      toast(error.message || 'Could not save credential');
+      submit.disabled = false;
+      valueField.focus();
+    }
+  } else if (form.id === 'providerManageApprovalForm') {
+    event.preventDefault();
+    const field = $('#providerManageApprovalCode');
+    const code = field.value.trim();
+    const submit = $('button[type="submit"]', form);
+    if (!/^[A-Fa-f0-9]{10}$/.test(code)) { field.setCustomValidity('Enter the 10-character code printed in the server terminal.'); field.reportValidity(); return; }
+    field.value = '';
+    submit.disabled = true;
+    try {
+      await state.client.approveProviderManageApproval(code);
+      toast('Owner approval accepted');
+      if (form.dataset.returnView === 'profiles') await openProviderProfiles();
+      else await openProviderAccounts();
+    } catch (error) {
+      toast(error.message || 'Provider management approval failed');
+      submit.disabled = false;
+      field.focus();
+    }
+  } else if (form.id === 'providerOAuthConnectForm') {
+    event.preventDefault();
+    const redirectField = $('#providerOAuthRedirectUrl', form);
+    const redirectUrl = redirectField.value.trim();
+    const attemptId = form.dataset.attemptId;
+    const profileName = form.dataset.profileName;
+    const submit = $('button[type="submit"]', form);
+    if (!redirectUrl || !attemptId) return;
+    submit.disabled = true;
+    try {
+      const completed = await state.client.completeProviderOAuth(attemptId, redirectUrl);
+      redirectField.value = '';
+      state.info = await state.client.info();
+      toast(`OAuth account connected to “${profileName}”`);
+      await openProviderProfiles();
+    } catch (error) {
+      redirectField.value = '';
+      toast(error.message || 'Could not complete OAuth sign-in');
+      submit.disabled = false;
+      redirectField.focus();
+    }
+  } else if (form.id === 'vertexEmbeddingsForm') {
+    event.preventDefault();
+    const profileName = form.dataset.profileName;
+    const submit = $('button[type="submit"]', form);
+    const texts = $('#vertexEmbeddingTexts', form).value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    const files = [...$('#vertexEmbeddingFiles', form).files];
+    if (!texts.length) { toast('Enter at least one text input'); return; }
+    if (files.length && (texts.length !== 1 || !$('#vertexEmbeddingModel', form).value.trim().startsWith('gemini-embedding-2'))) { toast('Multimodal embedding requires exactly one text input and a Gemini Embedding 2 model'); return; }
+    if (files.length > 9 || files.some(file => file.size > 8 * 1024 * 1024) || files.reduce((sum, file) => sum + file.size, 0) > 12 * 1024 * 1024) {
+      toast('Media must fit the Gemini Embedding 2 file limits'); return;
+    }
+    submit.disabled = true;
+    $('#vertexEmbeddingOutput').textContent = 'Creating embeddings…';
+    try {
+      const media = await Promise.all(files.map(readVertexMediaFile));
+      const dimensions = $('#vertexEmbeddingDimensions', form).value.trim();
+      const result = await state.client.googleVertexEmbeddings(profileName, {
+        texts,
+        model: $('#vertexEmbeddingModel', form).value.trim(),
+        ...(($('#vertexEmbeddingTask', form).value) ? { taskType: $('#vertexEmbeddingTask', form).value } : {}),
+        ...(dimensions ? { outputDimensionality: Number(dimensions) } : {}),
+        ...(media.length ? { media } : {}),
+      });
+      $('#vertexEmbeddingOutput').textContent = `${result.embeddings.length} vector(s) · ${Number(result.dimensions).toLocaleString()} dimensions each\n${(result.statistics || []).map(item => item.tokenCount === undefined ? '' : `${item.tokenCount} token(s)${item.truncated ? ' · truncated' : ''}`).filter(Boolean).join('\n')}`;
+    } catch (error) {
+      $('#vertexEmbeddingOutput').textContent = error.message || 'Embedding request failed';
+    } finally { submit.disabled = false; }
+  } else if (form.id === 'vertexImagenForm') {
+    event.preventDefault();
+    const profileName = form.dataset.profileName;
+    const submit = $('button[type="submit"]', form);
+    const output = $('#vertexImagenOutput');
+    submit.disabled = true;
+    output.textContent = 'Generating images…';
+    try {
+      const result = await state.client.googleVertexImages(profileName, {
+        prompt: $('#vertexImagenPrompt', form).value.trim(),
+        model: $('#vertexImagenModel', form).value.trim(),
+        sampleCount: Number($('#vertexImagenCount', form).value),
+        aspectRatio: $('#vertexImagenRatio', form).value,
+      });
+      output.innerHTML = '';
+      for (const item of result.images || []) {
+        const card = document.createElement('div');
+        card.className = 'sheet-item';
+        const label = document.createElement('strong');
+        label.textContent = item.path;
+        const meta = document.createElement('small');
+        meta.textContent = `${item.mimeType} · ${Number(item.bytes).toLocaleString()} bytes`;
+        const enhanced = item.enhancedPrompt ? document.createElement('small') : null;
+        if (enhanced) enhanced.textContent = `Enhanced prompt: ${item.enhancedPrompt}`;
+        const image = document.createElement('img');
+        image.alt = `Generated image ${item.path}`;
+        image.loading = 'lazy';
+        image.style.maxWidth = '100%';
+        image.style.maxHeight = '320px';
+        image.style.objectFit = 'contain';
+        const blob = await state.client.googleVertexImage(profileName, item.path.split('/').pop());
+        const objectUrl = URL.createObjectURL(blob);
+        state.vertexImageObjectUrls.push(objectUrl);
+        image.src = objectUrl;
+        card.append(label, meta);
+        if (enhanced) card.append(enhanced);
+        card.append(image);
+        output.append(card);
+      }
+      if (!result.images?.length) output.textContent = 'The provider returned no images.';
+    } catch (error) {
+      output.textContent = error.message || 'Image generation failed';
+    } finally { submit.disabled = false; }
+  } else if (form.id === 'vertexControlForm') {
+    event.preventDefault();
+    const profileName = form.dataset.profileName;
+    const submit = $('button[type="submit"]', form);
+    const operation = $('#vertexControlOperation', form).value;
+    const payloadText = $('#vertexControlPayload', form).value.trim();
+    let payload;
+    if (payloadText) {
+      try { payload = JSON.parse(payloadText); } catch { toast('Request payload must be valid JSON'); return; }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { toast('Request payload must be a JSON object'); return; }
+    }
+    const permissions = $('#vertexControlPermissions', form).value.split(',').map(value => value.trim()).filter(Boolean);
+    const pageSize = Number($('#vertexControlPageSize', form).value || 100);
+    const input = {
+      operation,
+      ...($('#vertexControlResourceId', form).value.trim() ? { resourceId: $('#vertexControlResourceId', form).value.trim() } : {}),
+      ...($('#vertexControlPublisherModel', form).value.trim() ? { publisherModel: $('#vertexControlPublisherModel', form).value.trim() } : {}),
+      ...($('#vertexControlResource', form).value.trim() ? { resource: $('#vertexControlResource', form).value.trim() } : {}),
+      ...(permissions.length ? { permissions } : {}),
+      ...($('#vertexControlOperationName', form).value.trim() ? { operationName: $('#vertexControlOperationName', form).value.trim() } : {}),
+      apiVersion: $('#vertexControlApiVersion', form).value,
+      ...(Number.isSafeInteger(pageSize) && pageSize >= 1 && pageSize <= 1000 ? { pageSize } : {}),
+      ...($('#vertexControlPageToken', form).value.trim() ? { pageToken: $('#vertexControlPageToken', form).value.trim() } : {}),
+      ...(operation === 'iam.getPolicy' ? { requestedPolicyVersion: 3 } : {}),
+      ...(payload ? { payload } : {}),
+    };
+    if (['endpoints.create', 'endpoints.patch', 'endpoints.delete', 'endpoints.deploy', 'endpoints.undeploy', 'endpoints.mutateDeployedModel', 'models.delete', 'tuningJobs.create', 'tuningJobs.cancel', 'tuningJobs.rebase', 'modelGarden.eula.accept', 'modelGarden.enable'].includes(operation)
+      && !confirm(`Execute ${operation} against the selected Google Cloud project?`)) return;
+    submit.disabled = true;
+    renderVertexControlResult({ status: 'running', operation });
+    try {
+      renderVertexControlResult(await state.client.googleVertexControl(profileName, input));
+    } catch (error) {
+      renderVertexControlResult({ error: error.message || 'Control-plane request failed' });
+    } finally { submit.disabled = false; }
+  } else if (form.id === 'providerProfileForm') {
+    event.preventDefault();
+    const submit = $('button[type="submit"]', form);
+    const descriptorId = $('#providerProfileDescriptor').value;
+    const catalog = await state.client.listProviderProfiles();
+    const descriptor = (catalog.descriptors || []).find(item => item.id === descriptorId);
+    if (!descriptor) { toast('Select a registered provider descriptor'); return; }
+    const name = $('#providerProfileName').value.trim();
+    const model = $('#providerProfileModel').value.trim();
+    const baseUrl = $('#providerProfileBaseUrl').value.trim();
+    const providerId = $('#providerProfileIdentity').value.trim();
+    const authMethod = $('#providerProfileAuth').value;
+    const apiKeyEnv = $('#providerProfileApiKeyEnv').value.trim();
+    const existingName = form.dataset.existingName || undefined;
+    if (!name || !model || !baseUrl) return;
+    if (authMethod === 'environment' && !apiKeyEnv) { toast('Enter the environment-variable name for this profile'); $('#providerProfileApiKeyEnv').focus(); return; }
+    submit.disabled = true;
+    try {
+      await state.client.saveProviderProfile({
+        name,
+        provider: descriptor.adapterId,
+        descriptorId: descriptor.id,
+        adapterId: descriptor.adapterId,
+        model,
+        baseUrl,
+        ...(providerId ? { providerId } : {}),
+        authMethod,
+        ...(authMethod === 'environment' ? { apiKeyEnv } : {}),
+        ...(descriptor.cloudIdentity?.strategy === 'google-adc' ? {
+          vertexProject: $('#providerProfileVertexProject').value.trim(),
+          vertexLocation: $('#providerProfileVertexLocation').value.trim() || 'global',
+        } : {}),
+      }, existingName);
+      state.info = await state.client.info();
+      toast(`Provider profile “${name}” saved`);
+      await openProviderProfiles();
+    } catch (error) {
+      toast(error.message || 'Could not save provider profile');
       submit.disabled = false;
     }
   } else if (form.id === 'contextPathForm') {

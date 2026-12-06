@@ -121,13 +121,15 @@ export function renderExplorationGuidance(input: {
     adaptiveNudge,
     lastProgress ? `Latest evidence note: ${lastProgress}` : '',
     'This routing is adaptive guidance, not a mandatory repo_map → glob → grep → read ceremony. Skip tools that add no value and switch strategy when evidence stops being novel.',
+    'Continue from evidence already gathered in the conversation, prior tool results, shell output, and checkpoints. Do not restart repository discovery or scan unrelated directories once the relevant implementation area is known.',
     'Use repo_map when repository structure, symbols, or entry-point relationships are unclear; use glob for file-pattern discovery; use grep for content or symbol search; use read_file only when a concrete path or range is known.',
     'Prefer the smallest useful contiguous read. When a read overlaps already covered lines, continue from the uncovered range instead of rereading the covered evidence.',
     'Batch independent read/search calls in the same provider response when they are safe and do not depend on one another. Preserve the intended evidence order in your reasoning; do not serialize unrelated inspection merely to follow a fixed sequence.',
     hasTaskTool
       ? 'For broad exploration with independent sub-questions, use a specialized task/background/parallel agent only when it materially improves context efficiency. Give each delegated task a distinct focus or bounded scope, and do not repeat the same searches yourself.'
       : 'Use specialized subagents only when the active tool set exposes them and the broad exploration naturally splits into independent, bounded questions. Do not duplicate delegated work.',
-    'For truncated search results, follow the reported continuation/offset. For repeated no-progress actions, change query, path, tool, or read range rather than varying cosmetic arguments.',
+    'Do not repeat an equivalent grep, glob, or repo_map query page that already completed in this Agent turn; reuse its tool result. When a search page is truncated, follow the reported nextOffset; request a wider maxResults/tokens page only when the first page itself must be expanded. A successful write, shell operation, or provider-hosted action refreshes the search view, so a fresh query is then allowed.',
+    'For repeated no-progress actions, change query, path, tool, or read range rather than varying cosmetic arguments. The read_file cache independently skips unchanged fully covered ranges and reads only uncovered overlaps; use its reported cache status rather than forcing a reread.',
     'Remain strictly read-only in Explore mode. Do not create, modify, delete, move, copy, or execute commands that mutate system state.',
     'Return absolute file paths in the final report when possible, explain the evidence chain briefly, and distinguish verified findings from assumptions.',
   ].filter(Boolean).join('\n')

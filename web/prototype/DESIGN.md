@@ -50,7 +50,3 @@ Only motion that answers an action or marks live work: expand/collapse, drawer a
 
 ## Avoid
 Gradients, glow, all-caps eyebrows, numbered gutters, decorative brand marks, fake analytics, cards for routine tool calls.
-ers, decorative brand marks, fake analytics, cards for routine tool calls.
-
-## Signature
-Segmented gauge: the logo ticks, the run progress strip and the tool-row status rule share one idea. A single cyan segment marks what is live. Finished work is neutral, not green.

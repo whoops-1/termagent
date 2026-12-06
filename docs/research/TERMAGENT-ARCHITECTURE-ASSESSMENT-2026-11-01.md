@@ -49,7 +49,7 @@ Both accessible GitHub branches (`main` and `kilo/patient-stack-zu6`) were also 
 - Phase 13N-E LSP diagnostic state tests plus server HTTP/API test: **13/13 PASS**.
 - Separate cross-store wakeup probe: durable sequence advanced, local subscriber did not wake. This is an observed negative result, not a timing benchmark.
 
-The complete repository test suite was not used as a green gate in this review. The Phase 14D Chromium checks documented in `PHASE-14D-REPORT.md` use a deterministic fake-client fixture and desktop-host Chromium. They do not prove physical Android/Brave behavior or the full live-provider/server permission lifecycle. The prior mobile fetch receiver regression was fixed in the supplied archive, but that does not close the permission interaction issue.
+The complete repository test suite was not used as a green gate in this review. The Phase 14D Chromium checks documented in `docs/phases/PHASE-14D-REPORT.md` use a deterministic fake-client fixture and desktop-host Chromium. They do not prove physical Android/Brave behavior or the full live-provider/server permission lifecycle. The prior mobile fetch receiver regression was fixed in the supplied archive, but that does not close the permission interaction issue.
 
 ## 3. Phase 14D permission approval: confirmed root cause
 

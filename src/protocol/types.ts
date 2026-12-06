@@ -43,6 +43,7 @@ export type KnownEventKind =
   | 'session.task.created'
   | 'session.task.updated'
   | 'session.task.notification'
+  | 'session.task.reconciled'
   | 'session.todo.updated'
   | 'session.permission.asked'
   | 'session.permission.resolved'
@@ -125,6 +126,7 @@ export const DURABLE_EVENT_KINDS: ReadonlySet<KnownEventKind> = new Set([
   'session.message.tool',
   'session.message.updated',
   'session.task.notification',
+  'session.task.reconciled',
   'session.queue.updated',
 ])
 
@@ -283,6 +285,10 @@ export interface PermissionRequestState {
   toolCallId?: string
   action: string
   resources: string[]
+  /** Optional origin metadata when a child agent borrows its parent's interaction surface. */
+  originSessionId?: string
+  taskId?: string
+  specialistRole?: string
   createdAt: number
   resolvedAt?: number
   cancelReason?: string

@@ -293,3 +293,20 @@ test('prompt editor exposes dedicated live-overlay routing hooks for inspector c
   assert.equal(result, null)
   assert.deepEqual(seen, ['up'])
 })
+
+test('prompt editor routes Escape to the topmost overlay before considering turn interruption', async () => {
+  const seen = []
+  let interrupted = 0
+  let overlay = true
+  const editor = new PromptEditor({
+    isModalActive: () => overlay,
+    isOverlayActive: () => overlay,
+    onOverlayKey: key => { seen.push(key); if (key === 'escape') overlay = false },
+    onEscape: () => { interrupted++; return true },
+  })
+  await editor['handleSequence']?.('\x1b')
+  assert.deepEqual(seen, ['escape'])
+  assert.equal(interrupted, 0, 'dismissing the overlay must not also interrupt the active turn')
+  await editor['handleSequence']?.('\x1b')
+  assert.equal(interrupted, 1, 'the next Escape reaches the active-turn interrupt callback')
+})

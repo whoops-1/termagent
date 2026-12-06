@@ -65,9 +65,9 @@ Pure registry entries should publish the exact SHA-256 digest of the normalized 
 
 ## Discovery and invocation
 
-The catalog exposes only descriptors such as name and description. The full body is loaded only when the agent explicitly invokes the skill. That keeps large skill bodies out of the base request and provides a clear security boundary.
+The catalog exposes only descriptors such as name and description. The full body is loaded only when the agent explicitly invokes the skill. That keeps large skill bodies out of the base request.
 
-Skill content is scanned for hidden Unicode, fake role markers, credential/exfiltration patterns, unsafe fetches, concealed execution, and related instruction-injection signals. A blocked skill is not discoverable or invocable.
+TermAgent does not pattern-scan Markdown skill bodies or decide whether their contents are trustworthy. The user is responsible for choosing the skill source and author. Treat installed skill instructions as third-party prompt content. Loading a skill does not grant new tool privileges: tool calls continue through the ordinary tool registry and permission policy. Pure-registry installs additionally require explicit trust approval and retain source/version/digest identity, revocation, size, and path-containment checks.
 
 ## Registry trust and revocation
 

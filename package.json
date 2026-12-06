@@ -1,6 +1,6 @@
 {
   "name": "@whoops-1/termagent",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "description": "A lightweight, ARMv7-friendly coding agent for Termux and Node.js.",
   "type": "module",
   "bin": {
@@ -15,6 +15,10 @@
     "./protocol": {
       "types": "./dist/protocol/index.d.ts",
       "import": "./dist/protocol/index.js"
+    },
+    "./provider-plugins": {
+      "types": "./dist/providers/define.d.ts",
+      "import": "./dist/providers/define.js"
     }
   },
   "files": [
@@ -30,7 +34,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "test": "node --test --test-concurrency=1 tests/agent/phase16d4-redundant-search.test.mjs tests/context/phase16d4-search-preflight.test.mjs tests/context/phase16d3-evidence-fusion.test.mjs tests/context/phase16d1-content-hash-graph.test.mjs tests/context/phase16d2-language-analysis.test.mjs tests/*.test.mjs tests/agent/phase16b2-web-orchestration.test.mjs tests/mcp/*.test.mjs tests/lsp/*.test.mjs",
     "check": "npm run build && npm test",
     "clean": "rm -rf dist",
     "release:build": "node scripts/release.mjs",

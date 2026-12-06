@@ -1,5 +1,6 @@
 import type { ChatMessage, ToolCall } from '../session/store.js'
 import type { ToolRegistry } from '../tools/registry.js'
+import type { ProviderProfileMetadata, ProviderProtocol } from './descriptors.js'
 
 export interface ProviderModalityUsage {
   prompt?: Record<string, number>
@@ -297,12 +298,45 @@ export function aggregateProviderUsageEvents(events: readonly unknown[]): Provid
 export type StreamEvent =
   | { type:'text'; delta:string }
   | { type:'usage'; usage:ProviderUsage }
-  | { type:'reasoning'; delta:string }
+  | { type:'reasoning'; delta:string; blockIndex?:number; signature?:string; redactedData?:string }
   | { type:'tool_call'; call:ToolCall; providerExecuted?:boolean; providerMetadata?:unknown }
   | { type:'tool_result'; call:ToolCall; output:string; error?:string; providerExecuted?:boolean; providerMetadata?:unknown }
   | { type:'done'; finishReason?:string }
 
-export interface ProviderConfig { provider?:string; providerId?:string; model:string; apiKey?:string; apiKeyEnv?:string; baseUrl:string; temperature?:number; maxTokens?:number; maxOutputTokens?:number; contextWindow?:number; variant?:string; reasoningEffort?:'low'|'medium'|'high'|'max'; streamIdleTimeoutMs?:number; extra?:Record<string,unknown> }
+export interface ProviderConfig extends ProviderProfileMetadata { provider?:string; model:string; apiKey?:string; apiKeyEnv?:string; baseUrl:string; /** Runtime-only credential resolver. Never persist or serialize this callback or its result. */ resolveAuthToken?: (signal?:AbortSignal)=>Promise<string>; /** Runtime-only AWS credentials; never persisted or serialized. */ resolveAwsCredentials?: (signal?:AbortSignal)=>Promise<{accessKeyId:string;secretAccessKey:string;sessionToken?:string}>; temperature?:number; maxTokens?:number; maxOutputTokens?:number; contextWindow?:number; variant?:string; reasoningEffort?:'low'|'medium'|'high'|'max'; streamIdleTimeoutMs?:number; extra?:Record<string,unknown> }
+/** Safe, normalized metadata returned by a provider's native model-list endpoint. */
+export interface ProviderDiscoveredModel {
+  id: string
+  label: string
+  owner?: string
+  family?: string
+  families?: string[]
+  format?: string
+  sizeBytes?: number
+  parameterSize?: string
+  quantizationLevel?: string
+  /** Bedrock inventory metadata. These values are descriptive, never credentials. */
+  resourceArn?: string
+  status?: string
+  description?: string
+  /** Model Garden publisher metadata; action names are catalog hints, not inference capabilities. */
+  publisherVersionId?: string
+  launchStage?: string
+  versionState?: string
+  supportedActions?: string[]
+  backingModelIds?: string[]
+  contextWindow?: number
+  maxOutputTokens?: number
+  capabilities?: {
+    tools?: boolean
+    streaming?: boolean
+    vision?: boolean
+    audio?: boolean
+    video?: boolean
+    reasoning?: boolean
+  }
+}
+
 export interface ProviderTokenCount {
   /** Provider-counted input tokens, including supported system/tool framing. */
   inputTokens: number
@@ -311,13 +345,34 @@ export interface ProviderTokenCount {
 }
 
 export interface Provider {
+  /** Legacy adapter selector. Registered implementations use their adapter ID here. */
   readonly id: string
   readonly model: string
   readonly config?: ProviderConfig
+  /** Registered adapter identity when this provider is a protocol adapter. */
+  readonly adapterId?: string
+  /** Native wire protocol implemented by this provider. */
+  readonly protocol?: ProviderProtocol
   getActiveConfig?(): ProviderConfig
   setRole?(role: string): void
   setTurnContext?(input: { userText: string; turnNumber?: number; hasNonTextContent?: boolean }): void
   /** Optional exact-input preflight. Unsupported gateways return undefined and use the local estimate. */
   countTokens?(messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>, signal: AbortSignal): Promise<ProviderTokenCount | undefined>
+  /** Provider-native model listing. Optional adapters remain usable without discovery support. */
+  listModels?(signal: AbortSignal): Promise<ProviderDiscoveredModel[]>
   stream(messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>, signal: AbortSignal): AsyncGenerator<StreamEvent>
+}
+
+/** Version 1 contract shared by every factory-created protocol adapter. */
+export const PROVIDER_ADAPTER_CONTRACT_VERSION = 1 as const
+
+/**
+ * A Provider implementation bound to one executable wire protocol.
+ * Provider identity (vendor/gateway) lives in ProviderConfig metadata and is
+ * deliberately not used as a substitute for this adapter identity.
+ */
+export interface ProviderAdapter extends Provider {
+  readonly contractVersion: typeof PROVIDER_ADAPTER_CONTRACT_VERSION
+  readonly adapterId: string
+  readonly protocol: ProviderProtocol
 }

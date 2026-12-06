@@ -9,8 +9,13 @@ export const DEVICE_SCOPES = [
   'interaction:resolve',
   'task:control',
   'device:revoke:self',
+  'provider:read',
+  'provider:manage',
 ] as const
 
+// Pairing grants provider metadata reads, but credential mutation is deliberately
+// withheld until the owner explicitly elevates a device's scope.
+export const DEFAULT_DEVICE_SCOPES = DEVICE_SCOPES.filter(scope => scope !== 'provider:manage')
 export type DeviceScope = typeof DEVICE_SCOPES[number]
 
 export type DeviceRecord = {
@@ -29,9 +34,10 @@ export type SafeDeviceRecord = Omit<DeviceRecord, 'tokenHash' | 'workspaceId'>
 type AuditRecord = {
   id: string
   at: number
-  event: 'device.paired' | 'device.revoked' | 'pairing.locked'
+  event: 'device.paired' | 'device.revoked' | 'pairing.locked' | 'device.scope-granted'
   deviceId: string
   deviceName: string
+  scope?: DeviceScope
 }
 
 type AuthState = {
@@ -54,6 +60,8 @@ export type DeviceAuthOptions = {
   tokenTtlMs?: number
   now?: () => number
   onPairingCode?: (info: { code: string; expiresAt: number }) => void
+  /** Delivers a one-time provider-management approval code only to the owner-controlled server terminal. */
+  onProviderScopeApproval?: (info: { code: string; expiresAt: number; deviceId: string; deviceName: string; scope: DeviceScope }) => void
 }
 
 const PAIRING_TTL_MS = 5 * 60 * 1000
@@ -122,6 +130,8 @@ export class DeviceAuthStore {
   private readonly pairingTtlMs: number
   private readonly tokenTtlMs: number
   private readonly onPairingCode?: DeviceAuthOptions['onPairingCode']
+  private readonly onProviderScopeApproval?: DeviceAuthOptions['onProviderScopeApproval']
+  private readonly scopeApprovals = new Map<string, { codeHash: string; expiresAt: number; attempts: number }>()
   private state: AuthState
   private pairingCode = ''
   private pairingCodeHash = ''
@@ -142,6 +152,7 @@ export class DeviceAuthStore {
     this.pairingTtlMs = options.pairingTtlMs ?? PAIRING_TTL_MS
     this.tokenTtlMs = options.tokenTtlMs ?? TOKEN_TTL_MS
     this.onPairingCode = options.onPairingCode
+    this.onProviderScopeApproval = options.onProviderScopeApproval
     if (!Number.isFinite(this.pairingTtlMs) || this.pairingTtlMs <= 0) throw new Error('Pairing code TTL must be positive')
     if (!Number.isFinite(this.tokenTtlMs) || this.tokenTtlMs <= 0) throw new Error('Device token TTL must be positive')
     this.state = state
@@ -181,8 +192,9 @@ export class DeviceAuthStore {
           (item.revokedAt === undefined || Number.isFinite(item.revokedAt)),
         )),
         audit: raw.audit.filter((item): item is AuditRecord => Boolean(
-          item && typeof item.id === 'string' && ['device.paired', 'device.revoked', 'pairing.locked'].includes(String(item.event)) &&
-          typeof item.deviceId === 'string' && Number.isFinite(item.at),
+          item && typeof item.id === 'string' && ['device.paired', 'device.revoked', 'pairing.locked', 'device.scope-granted'].includes(String(item.event)) &&
+          typeof item.deviceId === 'string' && Number.isFinite(item.at) &&
+          (item.scope === undefined || DEVICE_SCOPES.includes(item.scope as DeviceScope)),
         )).slice(-MAX_AUDIT_RECORDS),
       }
     } catch (error) {
@@ -233,7 +245,7 @@ export class DeviceAuthStore {
         name: sanitizeDeviceName(name),
         tokenHash: sha256(token),
         workspaceId: this.workspaceId,
-        scopes: [...DEVICE_SCOPES],
+        scopes: [...DEFAULT_DEVICE_SCOPES],
         issuedAt: now,
         expiresAt: now + this.tokenTtlMs,
       }
@@ -275,6 +287,70 @@ export class DeviceAuthStore {
     return safeDevice(item)
   }
 
+  /**
+   * Requests owner approval for provider:manage. The challenge is process-local,
+   * hashed in memory, short-lived, rate-limited and never returned to the device.
+   * Only the callback may deliver the code, and the server wires that callback to
+   * the owner-controlled terminal.
+   */
+  async requestProviderManageApproval(id: string): Promise<{ requested: true; expiresAt: number; scope: 'provider:manage' }> {
+    return await this.serialize(async () => {
+      const now = this.now()
+      const item = this.state.devices.find(record => record.id === id)
+      if (!item || item.revokedAt || item.expiresAt <= now) throw new Error('Device not found or expired')
+      if (item.scopes.includes('provider:manage')) return { requested: true, expiresAt: now, scope: 'provider:manage' }
+      if (!this.rateLimiter.allow(`provider-scope-request:${id}`, 3, 5 * 60 * 1000, now)) {
+        throw new Error('Provider scope approval rate limited')
+      }
+      const code = crypto.randomBytes(5).toString('hex').toUpperCase()
+      const expiresAt = now + 2 * 60 * 1000
+      this.scopeApprovals.set(id, { codeHash: sha256(code), expiresAt, attempts: 0 })
+      try {
+        this.onProviderScopeApproval?.({ code, expiresAt, deviceId: item.id, deviceName: item.name, scope: 'provider:manage' })
+      } catch {}
+      return { requested: true, expiresAt, scope: 'provider:manage' }
+    })
+  }
+
+  /** Grants provider:manage only after the owner supplies the terminal-delivered code. */
+  async approveProviderManage(id: string, candidate: unknown): Promise<SafeDeviceRecord> {
+    return await this.serialize(async () => {
+      const now = this.now()
+      const item = this.state.devices.find(record => record.id === id)
+      if (!item || item.revokedAt || item.expiresAt <= now) throw new Error('Device not found or expired')
+      if (item.scopes.includes('provider:manage')) return safeDevice(item)
+      const pending = this.scopeApprovals.get(id)
+      if (!pending || pending.expiresAt <= now || pending.attempts >= 5) {
+        this.scopeApprovals.delete(id)
+        throw new Error('Provider scope approval is missing or expired')
+      }
+      const normalized = String(candidate || '').replace(/\s+/g, '').toUpperCase()
+      const candidateHash = /^[A-F0-9]{10}$/.test(normalized) ? sha256(normalized) : sha256('invalid-provider-scope-code')
+      if (!safeEqual(candidateHash, pending.codeHash)) {
+        pending.attempts += 1
+        if (pending.attempts >= 5) this.scopeApprovals.delete(id)
+        throw new Error('Invalid provider scope approval code')
+      }
+
+      const previousScopes = [...item.scopes]
+      const previousAudit = this.state.audit
+      item.scopes = [...new Set([...item.scopes, 'provider:manage' as const])]
+      this.state.audit = [...previousAudit, {
+        id: crypto.randomUUID(), at: now, event: 'device.scope-granted' as const,
+        deviceId: item.id, deviceName: item.name, scope: 'provider:manage' as const,
+      }].slice(-MAX_AUDIT_RECORDS)
+      try {
+        await this.persist()
+      } catch (error) {
+        item.scopes = previousScopes
+        this.state.audit = previousAudit
+        throw error
+      }
+      this.scopeApprovals.delete(id)
+      return safeDevice(item)
+    })
+  }
+
   async revokeSelf(id: string): Promise<boolean> {
     return await this.serialize(async () => {
       const item = this.state.devices.find(record => record.id === id)
@@ -290,6 +366,7 @@ export class DeviceAuthStore {
         this.state.audit = previousAudit
         throw error
       }
+      this.scopeApprovals.delete(id)
       return true
     })
   }

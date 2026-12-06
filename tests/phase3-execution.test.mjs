@@ -103,12 +103,51 @@ test('phase 3: verification failures enter iteration then block at the configure
   assert.equal(w.state.phase,'blocked')
 })
 
-test('phase 3: repeated identical tool calls are bounded', () => {
+test('phase 3: default tool loop guard tolerates repeated calls for a longer run', async () => {
+  const { ToolLoopGuard } = await import('../dist/agent/loop-guard.js')
+  const guard = new ToolLoopGuard()
+  for(let i=0;i<31;i++) assert.equal(guard.check('read_file',{path:'same'},{cwd:'/workspace'}).blocked,false)
+  const stopped=guard.check('read_file',{path:'same'},{cwd:'/workspace'})
+  assert.equal(stopped.blocked,true)
+  assert.equal(stopped.count,32)
+})
+
+test('phase 3: default workflow duplicate-call protection allows long runs and stops a sustained exact loop', () => {
   const w = new ExecutionWorkflow(initialWorkflow(),3)
   w.applyTodo([{id:'1',task:'x',status:'pending'}])
-  for(let i=0;i<5;i++) w.observeTool('read_file',{path:'same'},'No matches')
+  for(let i=0;i<31;i++) w.observeTool('read_file',{path:'same'},'No matches')
+  assert.notEqual(w.state.phase,'blocked')
+  w.observeTool('read_file',{path:'same'},'No matches')
   assert.equal(w.state.phase,'blocked')
-  assert.match(w.state.lastProgress || '', /repeated tool call loop/i)
+  assert.match(w.state.lastProgress || '', /32 identical calls/i)
+})
+
+test('phase 3: configured no-progress guard does not force build into verification or throw before finalization', () => {
+  const w = new ExecutionWorkflow(initialWorkflow(),3,2)
+  w.applyTodo([{id:'1',task:'implement a change',status:'pending'}])
+  w.afterRound(true,false,false)
+  assert.equal(w.state.phase,'building')
+  assert.equal(w.state.noProgressRounds,1)
+  w.afterRound(true,false,true)
+  assert.equal(w.state.phase,'building')
+  assert.equal(w.state.noProgressRounds,0)
+  w.afterRound(true,false,false)
+  w.afterRound(true,false,false)
+  assert.equal(w.state.phase,'building')
+  assert.doesNotThrow(()=>w.assertProgressAllowed())
+  assert.equal(w.state.phase,'blocked')
+  assert.doesNotThrow(()=>w.assertProgressAllowed())
+})
+
+
+test('phase 3: autonomous workflow has no implicit no-progress ceiling', () => {
+  const w = new ExecutionWorkflow(initialWorkflow(),3)
+  w.applyTodo([{id:'1',task:'long task',status:'pending'}])
+  for(let i=0;i<100;i++) w.afterRound(true,false,false)
+  assert.equal(w.state.phase,'building')
+  assert.equal(w.state.noProgressRounds,100)
+  assert.doesNotThrow(()=>w.assertProgressAllowed())
+  assert.equal(w.state.phase,'building')
 })
 
 test('phase 3: terminal states ignore late tool/todo/round callbacks', () => {
@@ -307,7 +346,7 @@ test('phase 3: recovery converts orphaned queued tasks into explicit failures', 
   assert.match(recovered.output,/Worker never started before recovery/i)
 })
 
-test('phase 3: partial parallel launch rolls back created tasks on spawn failure', async () => {
+test('phase 3: partial parallel launch cancels every created worker when a later spawn fails', async () => {
   const root=await tmpDir(); const manager=new TaskManager(root,false); let calls=0
   manager.spawnWorker=async()=>{calls++;if(calls===2)throw new Error('second spawn failed');return 7000+calls}
   const primary=new CountingProvider('primary',[{text:'unused'}])
@@ -315,8 +354,8 @@ test('phase 3: partial parallel launch rolls back created tasks on spawn failure
   await assert.rejects(()=>tool.execute({tasks:[{prompt:'a',paths:['a']},{prompt:'b',paths:['b']},{prompt:'c',paths:['c']}]},{sessionID:'s',agent:'build',cwd:root,abort:abortSignal}),/second spawn failed/)
   const tasks=await manager.list()
   assert.equal(tasks.length,2)
-  assert.ok(tasks.every(t=>t.status==='failed'))
-  assert.ok(tasks.every(t=>/Parallel launch failed|second spawn failed/.test(t.output)))
+  assert.ok(tasks.every(t=>t.status==='cancelled'))
+  assert.ok(tasks.every(t=>t.status!=='queued'&&t.status!=='running'))
 })
 
 test('phase 3: routed background agents persist the concrete subagent provider', async () => {

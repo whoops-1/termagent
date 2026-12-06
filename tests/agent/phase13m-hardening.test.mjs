@@ -71,8 +71,12 @@ test('13M hardening: incomplete version metadata cannot erase known read coverag
   assert.deepEqual(exploration.snapshot().files[0].coveredRanges, [{ startLine: 1, endLine: 100 }])
 })
 
-test('13M hardening: Build-mode read sequence terminates semantically before historical exhaustion', async () => {
+test('13M hardening: explicitly configured semantic guard terminates a redundant Build-mode read sequence', async () => {
   const root = await temp()
+  const previousLoopEnv = Object.fromEntries(['TERMAGENT_SEMANTIC_NUDGE_THRESHOLD','TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD','TERMAGENT_SEMANTIC_LOOP_THRESHOLD'].map(key => [key, process.env[key]]))
+  process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD = '1'
+  process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD = '2'
+  process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD = '3'
   try {
     const fixture = JSON.parse(await fs.readFile(path.join(process.cwd(), 'tests/fixtures/phase13m-build-mode-read-sequence.json'), 'utf8'))
     await makeCrypto(root)
@@ -119,6 +123,10 @@ test('13M hardening: Build-mode read sequence terminates semantically before his
     assert.ok(telemetry.noProgressRounds >= 3)
     assert.ok(telemetry.newRanges > 1)
   } finally {
+    for (const [key, value] of Object.entries(previousLoopEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     await fs.rm(root, { recursive: true, force: true })
   }
 })

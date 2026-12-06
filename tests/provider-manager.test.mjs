@@ -14,6 +14,8 @@ import {
   useEnvironmentProvider,
 } from '../dist/providers/manager.js'
 import { TerminalUI } from '../dist/cli/ui.js'
+import { loadConfig } from '../dist/config/config.js'
+import { getProviderCredentialStorePath, listProviderCredentials } from '../dist/providers/credentials.js'
 
 function fakeTTY() {
   const input = new EventEmitter()
@@ -51,13 +53,37 @@ test('provider manager persists, activates, renames, removes, and clears active 
     const globalPath = path.join(home, '.termagent', 'config.json')
     const config = JSON.parse(await readFile(globalPath, 'utf8'))
     assert.equal(config.providers.nvidia.model, 'nvidia/test-model')
+    assert.equal(config.providers.nvidia.apiKey, undefined)
+    assert.match(config.providers.nvidia.credentialRef, /^cred_[a-f0-9]{32}$/)
     assert.equal(config.provider, 'nvidia')
+    assert.equal((await readFile(globalPath, 'utf8')).includes('secret-value'), false)
+    const credentialPath = getProviderCredentialStorePath()
+    const credentialStore = JSON.parse(await readFile(credentialPath, 'utf8'))
+    assert.equal(credentialStore.credentials.length, 1)
+    assert.equal(credentialStore.credentials[0].value, 'secret-value')
+    const credentialStat = await import('node:fs/promises').then(m => m.stat(credentialPath))
+    assert.equal(credentialStat.mode & 0o777, 0o600)
+    const loaded = await loadConfig(cwd)
+    assert.equal(loaded.providers.nvidia.apiKey, 'secret-value')
 
-    const listed = await listProviderProfiles(cwd, { providers: config.providers, provider: config.provider })
+    loaded.providers.nvidia.headers = { authorization: 'Bearer projection-secret' }
+    loaded.providers.nvidia.extra = { token: 'projection-secret', privateOption: true }
+    loaded.providers.nvidia.variants = { safe: { reasoningEffort: 'high', extra: { token: 'projection-secret' } } }
+    loaded.providers.nvidia.capabilities = { tools: true, streaming: false, unexpected: 'projection-secret' }
+    loaded.providers.nvidia.capabilityProvenance = { source: 'user', detail: 'projection-secret', observedAt: 123, unexpected: 'projection-secret' }
+    const listed = await listProviderProfiles(cwd, loaded)
     assert.equal(listed.activeName, 'nvidia')
     assert.equal(listed.profiles[0].apiKeyConfigured, true)
+    assert.equal('apiKey' in listed.profiles[0], false)
+    assert.equal('headers' in listed.profiles[0], false)
+    assert.equal('extra' in listed.profiles[0], false)
+    assert.equal(listed.profiles[0].variants.safe.extra, undefined)
+    assert.equal(listed.profiles[0].capabilities.unexpected, undefined)
+    assert.equal(listed.profiles[0].capabilityProvenance.detail, undefined)
+    assert.equal(JSON.stringify(listed).includes('projection-secret'), false)
 
-    await setActiveProviderProfile(cwd, 'nvidia')
+    const activated = await setActiveProviderProfile(cwd, 'nvidia')
+    assert.equal(activated.profile.apiKey, 'secret-value')
     const edited = await saveProviderProfile(cwd, {
       name: 'nvidia-main',
       provider: 'openai-compatible',
@@ -68,12 +94,15 @@ test('provider manager persists, activates, renames, removes, and clears active 
     assert.equal(edited.name, 'nvidia-main')
     const afterEdit = JSON.parse(await readFile(globalPath, 'utf8'))
     assert.equal(afterEdit.providers.nvidia, undefined)
-    assert.equal(afterEdit.providers['nvidia-main'].apiKey, 'secret-value')
+    assert.equal(afterEdit.providers['nvidia-main'].apiKey, undefined)
+    assert.equal(afterEdit.providers['nvidia-main'].credentialRef, config.providers.nvidia.credentialRef)
+    assert.equal(edited.profile.apiKey, 'secret-value')
 
     await removeProviderProfile(cwd, 'nvidia-main')
     const afterRemove = JSON.parse(await readFile(globalPath, 'utf8'))
     assert.equal(afterRemove.providers['nvidia-main'], undefined)
     assert.equal(afterRemove.provider, undefined)
+    assert.equal((await listProviderCredentials()).length, 1, 'profile deletion does not silently destroy its independent account record')
 
     await saveProviderProfile(cwd, {
       name: 'a', provider: 'openai-compatible', model: 'a-model', baseUrl: 'https://a.test/v1', apiKey: 'a-key',

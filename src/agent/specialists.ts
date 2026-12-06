@@ -22,7 +22,7 @@ export const SPECIALIST_ROLES: Record<SpecialistRoleName, SpecialistRole> = {
     readOnly: false,
     allowShell: false,
     allowWrite: false,
-    maxRounds: 80,
+    maxRounds: 0,
   },
   researcher: {
     name: 'researcher',
@@ -32,7 +32,7 @@ export const SPECIALIST_ROLES: Record<SpecialistRoleName, SpecialistRole> = {
     readOnly: true,
     allowShell: false,
     allowWrite: false,
-    maxRounds: 10,
+    maxRounds: 0,
   },
   planner: {
     name: 'planner',
@@ -42,7 +42,7 @@ export const SPECIALIST_ROLES: Record<SpecialistRoleName, SpecialistRole> = {
     readOnly: true,
     allowShell: false,
     allowWrite: false,
-    maxRounds: 10,
+    maxRounds: 0,
   },
   coder: {
     name: 'coder',
@@ -52,7 +52,7 @@ export const SPECIALIST_ROLES: Record<SpecialistRoleName, SpecialistRole> = {
     readOnly: false,
     allowShell: false,
     allowWrite: true,
-    maxRounds: 12,
+    maxRounds: 0,
   },
   reviewer: {
     name: 'reviewer',
@@ -62,7 +62,7 @@ export const SPECIALIST_ROLES: Record<SpecialistRoleName, SpecialistRole> = {
     readOnly: true,
     allowShell: false,
     allowWrite: false,
-    maxRounds: 10,
+    maxRounds: 0,
   },
   tester: {
     name: 'tester',
@@ -72,7 +72,7 @@ export const SPECIALIST_ROLES: Record<SpecialistRoleName, SpecialistRole> = {
     readOnly: true,
     allowShell: true,
     allowWrite: false,
-    maxRounds: 10,
+    maxRounds: 0,
   },
 }
 

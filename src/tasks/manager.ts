@@ -4,9 +4,12 @@ import crypto from 'node:crypto'
 import { ensureDir, within } from '../util/fs.js'
 import { spawn } from 'node:child_process'
 import { terminateProcessGroup } from '../util/child-process.js'
+import { acquireProcessLock, releaseProcessLock, type ProcessLockLease } from '../util/process-lock.js'
 import { TaskEventLog } from './events.js'
 import type { ApprovalMode, PermissionRule } from '../config/config.js'
 import type { ProviderConfig } from '../providers/types.js'
+import { assertProviderRouteMatches, assertProviderRouteSnapshotIntegrity, createProviderRouteSnapshot, isProviderRouteSnapshot, type ProviderRouteSnapshot } from '../providers/route.js'
+import { getProviderCredentialSecret } from '../providers/credentials.js'
 
 export type TaskKind = 'shell'|'agent'
 export type TaskStatus = 'queued'|'running'|'exited'|'failed'|'cancelled'
@@ -15,8 +18,10 @@ export interface TaskRecord {
   id:string; kind:TaskKind; command?:string; prompt?:string; cwd:string; started:number; updated:number; ended?:number;
   status:TaskStatus; pid?:number; exitCode?:number; output:string; sessionId?:string; childSessionId?:string; parentSessionId?:string;
   result?:string; error?:string; pendingPrompts?:string[]; runCount?:number; background?:boolean; parentNotified?:boolean;
-  permissionMode?:ApprovalMode; permissionRules?:PermissionRule[]; allowedTools?:string[]; coordinated?:boolean; specialistRole?:string; delegationDepth?:number; parentTaskId?:string;
+  permissionMode?:ApprovalMode; permissionRules?:PermissionRule[]; allowedTools?:string[]; coordinated?:boolean; specialistRole?:string; delegationDepth?:number; parentTaskId?:string; parentTurnId?:string; providerCredentialRef?:string;
+  launchFingerprint?:string; launchRetryReason?:string; launchRetryReasonFingerprint?:string;
   provider?:ProviderConfig;
+  providerRoute?:ProviderRouteSnapshot;
   usage?:{inputTokens:number;outputTokens:number;totalTokens:number;estimated:boolean};
   activity?:TaskActivity;
   workerToken?:string;
@@ -26,38 +31,32 @@ export interface TaskRecord {
 
 export class TaskManager {
   private events:TaskEventLog
+  private sessionStore?:import('../session/store.js').SessionStore
   private saveQueues=new Map<string,Promise<void>>()
+  private providerCredentials=new Map<string,string>()
   private readonly sessionRoot:string
-  constructor(private root=process.env.TERMAGENT_TASK_ROOT||path.join(process.env.HOME||process.cwd(),'.termagent','tasks'), private workerDetached=true, sessionRoot=process.env.TERMAGENT_SESSION_ROOT||path.join(process.env.HOME||process.cwd(),'.termagent','sessions')){this.events=new TaskEventLog(root);this.sessionRoot=sessionRoot}
+  constructor(private root=process.env.TERMAGENT_TASK_ROOT||path.join(process.env.HOME||process.cwd(),'.termagent','tasks'), private workerDetached=true, sessionRoot=process.env.TERMAGENT_SESSION_ROOT||path.join(process.env.HOME||process.cwd(),'.termagent','sessions'), private workerEntryPath=new URL('./worker-entry.js',import.meta.url).pathname){this.events=new TaskEventLog(root);this.sessionRoot=sessionRoot}
   private file(id:string){return path.join(this.root,`${id}.json`)}
+  /** Bind the runtime's canonical session store so in-process task events wake its subscribers. Detached workers retain durable-log polling as the cross-process fallback. */
+  setSessionStore(store:import('../session/store.js').SessionStore){
+    if(path.resolve(store.root)!==path.resolve(this.sessionRoot)) throw new Error('TaskManager session store root does not match its configured session root')
+    this.sessionStore=store
+  }
+  private async getSessionStore(){
+    if(this.sessionStore)return this.sessionStore
+    const {SessionStore}=await import('../session/store.js')
+    return new SessionStore(this.sessionRoot)
+  }
   async event(id:string,type:string,data:any){return this.events.append(id,type,data)}
   async history(id:string){return this.events.read(id)}
   private lockFile(id:string){return path.join(this.root,`.${id}.task.lock`)}
   private sessionLockFile(sessionId:string){return path.join(this.root,`.session-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0,32)}.lock`)}
+  private launchLockFile(fingerprint:string){return path.join(this.root,`.launch-${fingerprint.slice(0,40)}.lock`)}
   private async withTaskLock<T>(id:string,fn:()=>Promise<T>):Promise<T>{
-    await ensureDir(this.root)
-    const lockPath=this.lockFile(id),token=crypto.randomBytes(12).toString('hex'),payload=JSON.stringify({pid:process.pid,token,started:Date.now()})+'\n'
-    for(let attempt=0;attempt<60;attempt++){
-      try{
-        const handle=await fs.open(lockPath,'wx'); try{await handle.writeFile(payload,'utf8')}finally{await handle.close()}
-        try{return await fn()}finally{
-          try{const owner=JSON.parse(await fs.readFile(lockPath,'utf8'));if(owner?.pid===process.pid&&owner?.token===token)await fs.rm(lockPath,{force:true})}catch(error){if((error as {code?:string}).code!=='ENOENT')throw error}
-        }
-      }catch(error){
-        if((error as {code?:string}).code!=='EEXIST')throw error
-        let owner:any
-        try{owner=JSON.parse(await fs.readFile(lockPath,'utf8'))}catch(error){
-          if((error as {code?:string}).code==='ENOENT')continue
-          const info=await fs.stat(lockPath).catch(()=>undefined); if(info&&Date.now()-info.mtimeMs<5000){await new Promise(r=>setTimeout(r,10));continue}
-          await fs.rm(lockPath,{force:true}); continue
-        }
-        const pid=Number(owner?.pid)
-        if(Number.isInteger(pid)&&pid>0){try{process.kill(pid,0);await new Promise(r=>setTimeout(r,10));continue}catch(error){if((error as {code?:string}).code!=='ESRCH')throw error}}
-        await fs.rm(lockPath,{force:true})
-      }
-    }
-    throw new Error(`Task ${id} is busy: unable to acquire task lock`)
+    const lease=await acquireProcessLock(this.lockFile(id),{operation:'task record'})
+    try{return await fn()}finally{await releaseProcessLock(lease)}
   }
+
   private async saveUnlocked(t:TaskRecord){
     await ensureDir(this.root)
     t.updated=Date.now()
@@ -65,7 +64,7 @@ export class TaskManager {
     const tmp=`${target}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
     await fs.writeFile(tmp,JSON.stringify(t,null,2))
     await fs.rename(tmp,target)
-    await this.events.append(t.id,'state',{kind:t.kind,status:t.status,pid:t.pid,exitCode:t.exitCode,outputTail:(t.output||'').slice(-2000),sessionId:t.sessionId,childSessionId:t.childSessionId,parentSessionId:t.parentSessionId,parentTaskId:t.parentTaskId,specialistRole:t.specialistRole,activity:t.activity})
+    await this.events.append(t.id,'state',{kind:t.kind,status:t.status,pid:t.pid,exitCode:t.exitCode,outputTail:(t.output||'').slice(-2000),sessionId:t.sessionId,childSessionId:t.childSessionId,parentSessionId:t.parentSessionId,parentTaskId:t.parentTaskId,parentTurnId:t.parentTurnId,specialistRole:t.specialistRole,activity:t.activity})
   }
   async save(t:TaskRecord){
     const previous=this.saveQueues.get(t.id)||Promise.resolve()
@@ -118,45 +117,140 @@ export class TaskManager {
   }
   async recover(){
     const tasks=await this.list()
-    for(const t of tasks){
-      if(t.status==='queued' && !t.pid){
-        const failed=await this.update(t.id,{status:'failed',error:'Worker never started before recovery.',output:(t.output||'')+'\nWorker never started before recovery.',ended:Date.now()})
-        if(failed.parentSessionId && (failed.background||failed.backgrounded)) await this.notifyParentCompletion(failed).catch(()=>{})
-        continue
-      }
-      if((t.status==='running'||t.status==='queued') && t.pid){
-        let alive=true; try{process.kill(t.pid,0)}catch{alive=false}
+    for(const original of tasks){
+      let task=original
+      if(task.status==='queued' && !task.pid){
+        task=await this.update(task.id,{status:'failed',error:'Worker never started before recovery.',output:(task.output||'')+'\nWorker never started before recovery.',ended:Date.now()})
+      } else if((task.status==='running'||task.status==='queued') && task.pid){
+        let alive=true; try{process.kill(task.pid,0)}catch{alive=false}
         if(!alive){
-          const failed=await this.update(t.id,{status:'failed',error:'Worker disappeared before completion.',output:(t.output||'')+'\nWorker disappeared before completion.',ended:Date.now()})
-          if(failed.parentSessionId && (failed.background||failed.backgrounded) && !failed.parentNotified) {
-            await this.notifyParentCompletion(failed).catch(()=>{})
-            await this.update(failed.id,{parentNotified:true}).catch(()=>{})
-          }
+          task=await this.update(task.id,{status:'failed',error:'Worker disappeared before completion.',output:(task.output||'')+'\nWorker disappeared before completion.',ended:Date.now()})
         }
+      }
+      // Retry terminal background notifications too. The parent-session append
+      // is idempotent by task ID, covering a crash after admission but before
+      // parentNotified was saved in the task record.
+      task=await this.get(task.id).catch(()=>task)
+      if(['exited','failed','cancelled'].includes(task.status)&&(task.background||task.backgrounded)&&task.parentSessionId&&!task.parentNotified){
+        try{
+          await this.notifyParentCompletion(task)
+          await this.update(task.id,{parentNotified:true})
+        }catch{}
       }
     }
     await this.cleanup().catch(()=>{})
   }
-  async createShell(command:string,cwd:string,parentSessionId?:string,scopePaths?:string[],options:{background?:boolean;coordinated?:boolean;timeoutMs?:number}={}){
+  async createShell(command:string,cwd:string,parentSessionId?:string,scopePaths?:string[],options:{background?:boolean;coordinated?:boolean;timeoutMs?:number;parentTaskId?:string;parentTurnId?:string}={}){
     const normalized=scopePaths?.length?scopePaths.map(String):[]
     this.assertValidScopes(cwd,normalized)
     await this.assertScopeAvailable(cwd,normalized,undefined,Boolean(options.coordinated))
-    const id=crypto.randomBytes(5).toString('hex');const outputPath=path.join(this.root,'outputs',`${id}.log`);const t:TaskRecord={id,kind:'shell',command,cwd,started:Date.now(),updated:Date.now(),status:'queued',output:'',outputPath,parentSessionId,scopePaths:normalized,background:Boolean(options.background),coordinated:Boolean(options.coordinated),timeoutMs:options.timeoutMs};await this.save(t);return t
+    const id=crypto.randomBytes(5).toString('hex');const outputPath=path.join(this.root,'outputs',`${id}.log`);const t:TaskRecord={id,kind:'shell',command,cwd,started:Date.now(),updated:Date.now(),status:'queued',output:'',outputPath,parentSessionId,scopePaths:normalized,background:Boolean(options.background),coordinated:Boolean(options.coordinated),timeoutMs:options.timeoutMs,parentTaskId:options.parentTaskId,parentTurnId:options.parentTurnId};await this.save(t);return t
   }
   outputPath(id:string){ return path.join(this.root,'outputs',`${id}.log`) }
-  async createAgent(prompt:string,cwd:string,provider:any,scopePaths?:string[],parentSessionId?:string,options:{permissionMode?:ApprovalMode;permissionRules?:PermissionRule[];allowedTools?:string[];background?:boolean;coordinated?:boolean;sessionId?:string;specialistRole?:string;delegationDepth?:number;parentTaskId?:string}={}){
+  async createAgent(prompt:string,cwd:string,provider:any,scopePaths?:string[],parentSessionId?:string,options:{permissionMode?:ApprovalMode;permissionRules?:PermissionRule[];allowedTools?:string[];background?:boolean;coordinated?:boolean;sessionId?:string;specialistRole?:string;delegationDepth?:number;parentTaskId?:string;parentTurnId?:string;providerCredential?:string;providerRoute?:ProviderRouteSnapshot;retryReason?:string}={}){
     const normalized=scopePaths?.length?scopePaths.map(String):['.']
     this.assertValidScopes(cwd,normalized)
-    await this.assertScopeAvailable(cwd,normalized,undefined,Boolean(options.coordinated))
-    const active=parentSessionId ? await this.activeAgentTasks(parentSessionId) : []
-    const limit=Number(process.env.TERMAGENT_MAX_ACTIVE_AGENTS||4)
-    if(active.length >= Math.max(1,Number.isFinite(limit)?Math.floor(limit):4)) throw new Error(`Agent delegation limit exceeded: ${active.length} active child agent(s); at most ${Math.max(1,Number.isFinite(limit)?Math.floor(limit):4)} may run concurrently for this parent session.`)
-    const depth=Number.isFinite(options.delegationDepth) ? Math.max(0,Math.floor(options.delegationDepth!)) : (options.parentTaskId ? 1 : 0)
-    const maxDepth=Math.max(0,Number(process.env.TERMAGENT_MAX_AGENT_DEPTH||1))
-    if(depth>maxDepth) throw new Error(`Agent delegation depth ${depth} exceeds the configured maximum of ${maxDepth}.`)
-    const id=crypto.randomBytes(5).toString('hex');const t:TaskRecord={id,kind:'agent',prompt,cwd,started:Date.now(),updated:Date.now(),status:'queued',output:'',provider,sessionId:parentSessionId,parentSessionId,scopePaths:normalized,childSessionId:options.sessionId,permissionMode:options.permissionMode,permissionRules:options.permissionRules,allowedTools:options.allowedTools,background:Boolean(options.background),coordinated:Boolean(options.coordinated),runCount:0,pendingPrompts:[],specialistRole:options.specialistRole||'general',delegationDepth:depth,parentTaskId:options.parentTaskId};await this.save(t);await this.events.append(id,'agent.created',{specialistRole:t.specialistRole,parentSessionId,parentTaskId:t.parentTaskId,delegationDepth:depth,scopePaths:normalized,prompt:prompt.slice(0,500)});return t
+    const suppliedProvider=provider&&typeof provider==='object'?provider as ProviderConfig:undefined
+    if(!suppliedProvider||!suppliedProvider.model||!suppliedProvider.baseUrl)throw new Error('Agent task requires a valid provider route snapshot')
+    const safeProvider:ProviderConfig={...suppliedProvider}
+    if(options.providerRoute){
+      if(!isProviderRouteSnapshot(options.providerRoute)) throw new Error('Agent task requires a valid provider route snapshot')
+      assertProviderRouteSnapshotIntegrity(options.providerRoute)
+      assertProviderRouteMatches(options.providerRoute,{
+        id:safeProvider.adapterId||safeProvider.provider||'legacy',
+        model:safeProvider.model,
+        adapterId:safeProvider.adapterId,
+        protocol:safeProvider.protocol,
+      },safeProvider)
+    }
+    const providerApiKey=safeProvider.apiKey
+    delete safeProvider.apiKey
+    const credential=options.providerCredential||providerApiKey
+    const canonicalPrompt=String(prompt||'').normalize('NFKC').replace(/\r\n?/g,'\n').replace(/\s+/g,' ').trim().toLowerCase()
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi,'<id>')
+      .replace(/\b(task|session)[-_ ]?[0-9a-f]{8,}\b/gi,'$1-<id>').replace(/[.!?]+$/g,'').trim()
+    const canonicalScopes=normalized.map(scope=>path.resolve(cwd,scope)).sort()
+    const routeId=options.providerRoute?.id || createProviderRouteSnapshot({id:safeProvider.adapterId||safeProvider.provider||'legacy',model:safeProvider.model},safeProvider).id
+    const launchFingerprint=crypto.createHash('sha256').update(JSON.stringify({
+      parentSessionId:parentSessionId||null,parentTaskId:options.parentTaskId||null,parentTurnId:options.parentTurnId||null,
+      cwd:path.resolve(cwd),prompt:canonicalPrompt,scopes:canonicalScopes,role:options.specialistRole||'general',
+      provider:safeProvider.provider||null,model:safeProvider.model,baseUrl:safeProvider.baseUrl,providerRouteId:routeId,
+    })).digest('hex')
+    const retryReason=String(options.retryReason||'').normalize('NFKC').replace(/\s+/g,' ').trim().slice(0,500)
+    if(retryReason && retryReason.length<12) throw new Error('retryReason must explain a materially changed cause in at least 12 characters')
+    const canonicalRetryReason=retryReason.toLowerCase().replace(/[.!?]+$/g,'').trim()
+    const retryReasonFingerprint=canonicalRetryReason?crypto.createHash('sha256').update(canonicalRetryReason).digest('hex'):undefined
+    const launchLock=await this.acquireNamedLock(this.launchLockFile(launchFingerprint))
+    try {
+      const prior=(await this.list()).filter(task=>task.kind==='agent'&&task.launchFingerprint===launchFingerprint)
+      const activeDuplicate=prior.find(task=>task.status==='queued'||task.status==='running')
+      if(activeDuplicate) throw new Error(`Duplicate child-agent launch rejected: equivalent task ${activeDuplicate.id} is ${activeDuplicate.status}. Inspect it with task_status or resume it with task_id="${activeDuplicate.id}"; do not launch a second copy.`)
+      if(prior.length){
+        if(!retryReasonFingerprint) {
+          const previous=prior.at(-1)!
+          throw new Error(`Repeated child-agent launch rejected: equivalent task ${previous.id} already reached ${previous.status}. Resume it with task_id="${previous.id}" or provide retry_reason (at least 12 characters) explaining what materially changed.`)
+        }
+        if(prior.some(task=>task.launchRetryReasonFingerprint===retryReasonFingerprint)) {
+          const previous=prior.at(-1)!
+          throw new Error(`Repeated retry rejected: task ${previous.id} already used the same retry_reason. State a new changed cause/configuration, or resume the existing task with task_id="${previous.id}".`)
+        }
+      }
+      await this.assertScopeAvailable(cwd,normalized,undefined,Boolean(options.coordinated))
+      const active=parentSessionId ? await this.activeAgentTasks(parentSessionId) : []
+      const limit=Number(process.env.TERMAGENT_MAX_ACTIVE_AGENTS||4)
+      if(active.length >= Math.max(1,Number.isFinite(limit)?Math.floor(limit):4)) throw new Error(`Agent delegation limit exceeded: ${active.length} active child agent(s); at most ${Math.max(1,Number.isFinite(limit)?Math.floor(limit):4)} may run concurrently for this parent session.`)
+      const depth=Number.isFinite(options.delegationDepth) ? Math.max(0,Math.floor(options.delegationDepth!)) : (options.parentTaskId ? 1 : 0)
+      const maxDepth=Math.max(0,Number(process.env.TERMAGENT_MAX_AGENT_DEPTH||1))
+      if(depth>maxDepth) throw new Error(`Agent delegation depth ${depth} exceeds the configured maximum of ${maxDepth}.`)
+      const id=crypto.randomBytes(5).toString('hex')
+      const providerCredentialRef=credential ? crypto.randomBytes(16).toString('hex') : undefined
+      const taskPrompt=retryReason?`${prompt}\n\nRetry cause (must be addressed explicitly): ${retryReason}`:prompt
+      const t:TaskRecord={id,kind:'agent',prompt:taskPrompt,cwd,started:Date.now(),updated:Date.now(),status:'queued',output:'',provider:safeProvider,providerRoute:options.providerRoute,sessionId:parentSessionId,parentSessionId,scopePaths:normalized,childSessionId:options.sessionId,permissionMode:options.permissionMode,permissionRules:options.permissionRules,allowedTools:options.allowedTools,background:Boolean(options.background),coordinated:Boolean(options.coordinated),runCount:0,pendingPrompts:[],specialistRole:options.specialistRole||'general',delegationDepth:depth,parentTaskId:options.parentTaskId,parentTurnId:options.parentTurnId,providerCredentialRef,launchFingerprint,launchRetryReason:retryReason||undefined,launchRetryReasonFingerprint:retryReasonFingerprint}
+      await this.save(t)
+      if(providerCredentialRef) this.providerCredentials.set(providerCredentialRef,credential!)
+      await this.events.append(id,'agent.created',{specialistRole:t.specialistRole,parentSessionId,parentTaskId:t.parentTaskId,parentTurnId:t.parentTurnId,delegationDepth:depth,scopePaths:normalized,prompt:taskPrompt.slice(0,500),launchFingerprint,hasRetryReason:Boolean(retryReason)})
+      return t
+    } finally {
+      await this.releaseNamedLock(launchLock)
+    }
+  }
+  /** Resolve a credential only from this manager instance's process-local memory map. */
+  async resolveProcessLocalProviderCredential(id:string){
+    const task=await this.get(id)
+    return task.providerCredentialRef?this.providerCredentials.get(task.providerCredentialRef):undefined
+  }
+  /** Bind a process-local provider secret to an opaque durable task reference. The secret itself is never serialized. */
+  async bindProviderCredential(id:string,credential?:string){
+    const task=await this.get(id)
+    const previousRef=task.providerCredentialRef
+    if(!credential){
+      await this.update(id,{providerCredentialRef:undefined})
+      if(previousRef)this.providerCredentials.delete(previousRef)
+      return
+    }
+    const ref=crypto.randomBytes(16).toString('hex')
+    this.providerCredentials.set(ref,credential)
+    try{await this.update(id,{providerCredentialRef:ref})}catch(error){this.providerCredentials.delete(ref);throw error}
+    if(previousRef)this.providerCredentials.delete(previousRef)
   }
   async activeAgentTasks(sessionId:string){ return (await this.list()).filter(t=>t.kind==='agent'&&t.parentSessionId===sessionId&&(t.status==='queued'||t.status==='running')) }
+  /** Return direct delegated agents and persistent background shell tasks for one parent scope. */
+  async childTasks(parentSessionId:string,parentTaskId?:string,options:{turnId?:string;includePreviousTurns?:boolean;limit?:number}={}){
+    const limit=Math.max(1,Math.min(100,Math.floor(options.limit??100)))
+    const tasks=(await this.list()).filter(task=>{
+      if(task.parentSessionId!==parentSessionId)return false
+      if(parentTaskId ? task.parentTaskId!==parentTaskId : Boolean(task.parentTaskId))return false
+      if(task.kind!=='agent'&&!task.background&&!task.backgrounded)return false
+      if(options.turnId&&!options.includePreviousTurns&&task.parentTurnId!==options.turnId)return false
+      return true
+    })
+    return tasks.sort((a,b)=>a.started-b.started||a.id.localeCompare(b.id)).slice(-limit)
+  }
+  /** Persist the parent's observation of child outcomes in the existing session event log. */
+  async recordChildReconciliation(parentSessionId:string,data:{parentTaskId?:string;parentTurnId?:string;taskIds:string[];status:'reconciled'|'partially_reconciled'|'empty';waited:boolean;timeoutMs:number;counts:Record<string,number>}){
+    const store=await this.getSessionStore()
+    await store.append(parentSessionId,{type:'task.reconciliation',ts:Date.now(),data:{...data,taskIds:[...new Set(data.taskIds)].slice(0,100)}})
+  }
   async appendOutput(id:string,chunk:string){
     if(!chunk)return
     const task=await this.get(id)
@@ -220,53 +314,38 @@ ${text}`:text}finally{await h.close()}
   }
   async notifyParentCompletion(task:TaskRecord){
     if(!task.parentSessionId)return
-    const { SessionStore }=await import('../session/store.js')
-    const store=new SessionStore(this.sessionRoot)
+    const store=await this.getSessionStore()
     const status=task.status==='exited'?'completed':task.status==='cancelled'?'cancelled':'failed'
     const summary=(task.result||task.error||task.output||'').replace(/\s+/g,' ').trim().slice(0,2000)
-    await store.append(task.parentSessionId,{type:'task.notification',ts:Date.now(),data:{taskId:task.id,kind:task.kind,status,summary,outputPath:task.outputPath,childSessionId:task.childSessionId||task.sessionId,completedAt:Date.now()}})
+    await store.appendTaskNotificationOnce(task.parentSessionId,{taskId:task.id,kind:task.kind,status,summary,outputPath:task.outputPath,childSessionId:task.childSessionId||task.sessionId,completedAt:task.ended||Date.now()})
     await this.events.append(task.id,'parent_notified',{parentSessionId:task.parentSessionId,status})
+  }
+  /** Retry a missed terminal background-task notification before a parent finalizes. */
+  async ensureParentNotification(id:string){
+    return await this.withTaskLock(id,async()=>{
+      const task=await this.get(id)
+      if(!['exited','failed','cancelled'].includes(task.status)||!(task.background||task.backgrounded)||!task.parentSessionId||task.parentNotified)return false
+      await this.notifyParentCompletion(task)
+      task.parentNotified=true
+      await this.saveUnlocked(task)
+      return true
+    })
   }
   async cleanup(retentionDays=7){
     const cutoff=Date.now()-Math.max(1,retentionDays)*86400000
     for(const task of await this.list()){
       if((task.status==='queued'||task.status==='running')||task.updated>cutoff)continue
       try{if(task.outputPath)await fs.rm(task.outputPath,{force:true})}catch{}
+      if(task.providerCredentialRef)this.providerCredentials.delete(task.providerCredentialRef)
     }
   }
-  private async acquireNamedLock(lockPath:string):Promise<{lockPath:string;token:string}> {
-    await ensureDir(this.root)
-    const token=crypto.randomBytes(12).toString('hex')
-    const payload=JSON.stringify({pid:process.pid,token,started:Date.now()})+'\n'
-    for(let attempt=0;attempt<60;attempt++){
-      try{
-        const handle=await fs.open(lockPath,'wx')
-        try{await handle.writeFile(payload,'utf8')}finally{await handle.close()}
-        return {lockPath,token}
-      }catch(error){
-        if((error as {code?:string}).code!=='EEXIST')throw error
-        let owner:any
-        try{owner=JSON.parse(await fs.readFile(lockPath,'utf8'))}catch(error){
-          if((error as {code?:string}).code==='ENOENT')continue
-          const info=await fs.stat(lockPath).catch(()=>undefined)
-          if(info&&Date.now()-info.mtimeMs<5000){await new Promise(r=>setTimeout(r,10));continue}
-          await fs.rm(lockPath,{force:true});continue
-        }
-        const pid=Number(owner?.pid)
-        if(Number.isInteger(pid)&&pid>0){
-          try{process.kill(pid,0);await new Promise(r=>setTimeout(r,10));continue}catch(error){if((error as {code?:string}).code!=='ESRCH')throw error}
-        }
-        await fs.rm(lockPath,{force:true})
-      }
-    }
-    throw new Error(`Task scheduler is busy: unable to acquire ${path.basename(lockPath)}`)
+  private async acquireNamedLock(lockPath:string):Promise<ProcessLockLease> {
+    return await acquireProcessLock(lockPath,{operation:'task scheduler'})
   }
-  private async releaseNamedLock(lock:{lockPath:string;token:string}){
-    try{
-      const owner=JSON.parse(await fs.readFile(lock.lockPath,'utf8'))
-      if(owner?.pid===process.pid&&owner?.token===lock.token)await fs.rm(lock.lockPath,{force:true})
-    }catch(error){if((error as {code?:string}).code!=='ENOENT')throw error}
+  private async releaseNamedLock(lock:ProcessLockLease){
+    await releaseProcessLock(lock)
   }
+
   async withSessionLock<T>(sessionId:string,fn:()=>Promise<T>):Promise<T>{
     const lock=await this.acquireNamedLock(this.sessionLockFile(sessionId))
     try{return await fn()}finally{await this.releaseNamedLock(lock)}
@@ -312,17 +391,34 @@ ${text}`:text}finally{await h.close()}
   }
   async spawnWorker(id:string,detached=this.workerDetached){
     const task=await this.get(id)
+    const processCredential=task.providerCredentialRef?this.providerCredentials.get(task.providerCredentialRef):undefined
+    const persistentCredential=task.providerRoute?.credentialRef?await getProviderCredentialSecret(task.providerRoute.credentialRef):undefined
+    const providerCredential=processCredential||persistentCredential
+    if(task.providerCredentialRef&&!providerCredential&&!task.providerRoute?.credentialRef) throw new Error(`Task ${id} references a process-local provider credential that is no longer available. Re-select the same provider account and resume the task to rebind credentials; raw keys are never restored from task files.`)
+    if(task.providerRoute?.credentialRef&&!providerCredential) throw new Error(`Task ${id} references an unavailable persistent provider credential. Reconnect or reactivate the same provider account before resuming; raw keys are never restored from task files.`)
     const workerToken=crypto.randomBytes(16).toString('hex')
     await this.update(id,{workerToken})
-    const workerEntry=new URL('./worker-entry.js',import.meta.url).pathname
-    const env={...process.env,TERMAGENT_TASK_ROOT:this.root,TERMAGENT_WORKER_TOKEN:workerToken}; delete (env as any).NODE_TEST_CONTEXT; delete (env as any).NODE_TEST_WORKER_ID
-    const child=spawn(process.execPath,[workerEntry,id],{cwd:task.cwd,detached,stdio:'ignore',env})
+    const workerEntry=this.workerEntryPath
+    const env={...process.env,TERMAGENT_TASK_ROOT:this.root,TERMAGENT_SESSION_ROOT:this.sessionRoot,TERMAGENT_WORKER_TOKEN:workerToken}; delete (env as any).TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD; if(providerCredential)env.TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD='3'; delete (env as any).NODE_TEST_CONTEXT; delete (env as any).NODE_TEST_WORKER_ID
+    const stdio:any=providerCredential?['ignore','ignore','ignore','pipe']:'ignore'
+    const child=spawn(process.execPath,[workerEntry,id],{cwd:task.cwd,detached,stdio,env})
     const pid=await new Promise<number>((resolve,reject)=>{
       const onSpawn=()=>{cleanup();resolve(child.pid||0)}
       const onError=(error:Error)=>{cleanup();reject(error)}
       const cleanup=()=>{child.off('spawn',onSpawn);child.off('error',onError)}
       child.once('spawn',onSpawn);child.once('error',onError)
     })
+    if(providerCredential){
+      const credentialPipe=child.stdio[3] as any
+      if(!credentialPipe){try{process.kill(pid,'SIGTERM')}catch{};throw new Error(`Task ${id} could not open its private provider credential handoff pipe.`)}
+      await new Promise<void>((resolve,reject)=>{
+        const onError=(error:Error)=>{cleanup();reject(error)}
+        const onFinish=()=>{cleanup();resolve()}
+        const cleanup=()=>{credentialPipe.off('error',onError);credentialPipe.off('finish',onFinish)}
+        credentialPipe.once('error',onError);credentialPipe.once('finish',onFinish)
+        credentialPipe.end(providerCredential,'utf8')
+      }).catch(error=>{try{process.kill(pid,'SIGTERM')}catch{};throw error})
+    }
     child.unref(); await this.recordProcessIdentity(id,pid,`${process.execPath} ${workerEntry} ${id}`,task.cwd).catch(()=>{}); return pid
   }
   async cancel(id:string){

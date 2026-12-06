@@ -29,7 +29,7 @@ test('public client consumes paged session/events/diff and model discovery endpo
   try {
     await mkdir(path.join(root,'.termagent'),{recursive:true})
     await writeFile(path.join(root,'.termagent','config.json'),JSON.stringify({approvals:'auto'}))
-    modelServer=http.createServer((req,res)=>{let data='';req.on('data',c=>data+=c);req.on('end',()=>{res.writeHead(200,{'content-type':'text/event-stream'});res.write('data: '+JSON.stringify({choices:[{delta:{content:'ok'}}]})+'\n\n');res.write('data: '+JSON.stringify({choices:[{finish_reason:'stop',delta:{}}]})+'\n\n');res.end()})})
+    modelServer=http.createServer((req,res)=>{let data='';req.on('data',c=>data+=c);req.on('end',()=>{res.writeHead(200,{'content-type':'text/event-stream'});res.write('data: '+JSON.stringify({choices:[{delta:{content:'ok'}}]})+'\n\n');res.write('data: '+JSON.stringify({choices:[{finish_reason:'stop',delta:{}}]})+'\n\n');res.write('data: [DONE]\n\n');res.end()})})
     await new Promise(resolve=>modelServer.listen(0,resolve))
     const modelPort=modelServer.address().port
     process.env.HOME=home; process.env.TERMAGENT_PROVIDER='openai-compatible'; process.env.TERMAGENT_BASE_URL=`http://127.0.0.1:${modelPort}`; process.env.TERMAGENT_API_KEY='test'; process.env.TERMAGENT_MODEL='mock'; process.env.TERMAGENT_APPROVALS='auto'
@@ -82,6 +82,7 @@ test('prompt SSE emits text and completes cleanly', async () => {
         res.writeHead(200,{'content-type':'text/event-stream'})
         res.write('data: '+JSON.stringify({choices:[{delta:{content:'answer'}}]})+'\n\n')
         res.write('data: '+JSON.stringify({choices:[{finish_reason:'stop',delta:{}}]})+'\n\n')
+        res.write('data: [DONE]\n\n')
         res.end()
       })
     })

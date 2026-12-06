@@ -545,6 +545,19 @@ code { font-family: var(--mono); font-size: .87em; padding: .14em .42em; border-
   .spin { animation: none; }
 }
 
+.msg-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.msg-attachment { display: inline-flex; align-items: center; gap: 6px; max-width: min(100%, 280px); padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--text-2); font-size: 11px; }
+.msg-attachment > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-attachment small { color: var(--text-3); white-space: nowrap; }
+.msg-attachment .i { width: 13px; height: 13px; flex: 0 0 auto; }
+.attachment-tray { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 10px 8px; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 7px; max-width: min(100%, 260px); min-height: 34px; padding: 3px 5px 3px 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); color: var(--text-2); font-size: 12px; }
+.attachment-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-chip small { color: var(--text-3); white-space: nowrap; }
+.attachment-chip button { display: grid; place-items: center; width: 24px; height: 24px; flex: 0 0 auto; border-radius: 6px; color: var(--text-3); }
+.attachment-chip button:hover { background: var(--bg-3); color: var(--text); }
+.attachment-chip .i { width: 13px; height: 13px; }
+
 /* Runtime-backed Web View additions. These extend the v4 contract without
    changing the prototype's spacing, palette, typography or breakpoints. */
 .empty-transcript { margin: auto; max-width: 38ch; padding: 48px 12px; text-align: center; color: var(--text-3); }
@@ -706,11 +719,112 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline-offs
   border: 1px solid var(--line); border-radius: 999px;
   background: var(--bg-1); color: var(--text-2); font-size: 12.5px;
 }
-.live-stage .dot { width: 7px; height: 7px; }
+.live-stage .activity-loader { width: 18px; height: 18px; }
 .live-stage small { color: var(--text-3); font-size: 11px; }
-0px;
-  border: 1px solid var(--line); border-radius: 999px;
-  background: var(--bg-1); color: var(--text-2); font-size: 12.5px;
+
+/* 14I-H mobile header clamp: retain both metadata fields without horizontal overflow. */
+.head-title { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.head-meta { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 100%; min-width: 0; overflow: hidden; }
+.meta { flex: 1 1 0; min-width: 0; overflow: hidden; }
+.meta:first-child > span, .meta:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta:last-child { display: block; }
+.tool[data-state="running"] .tool-state .activity-loader { color: var(--text-2); }
+.head-actions { flex: none; }
+/* Compact activity loaders adapted from Uiverse.io and CSS Loaders patterns. */
+.run-indicator { display: inline-grid; place-items: center; flex: none; width: 24px; height: 24px; color: var(--text-2); }
+.run-state-icon { width: 17px; height: 17px; }
+.activity-loader { position: relative; display: inline-grid; place-items: center; flex: none; width: 18px; height: 18px; color: currentColor; }
+.activity-loader--ripple { grid-template-columns: repeat(3, 4px); grid-template-rows: repeat(3, 4px); gap: 2px; }
+.activity-loader--ripple span { width: 4px; height: 4px; border-radius: 1px; background: transparent; animation: ta-ripple 1.35s ease-in-out infinite; }
+.activity-loader--ripple span:nth-child(3n + 2) { animation-delay: .1s; }
+.activity-loader--ripple span:nth-child(3n) { animation-delay: .2s; }
+.activity-loader--ripple span:nth-child(n + 7) { animation-delay: .3s; }
+.activity-loader--honeycomb { display: block; width: 20px; height: 18px; }
+.activity-loader--honeycomb i { position: absolute; width: 7px; height: 6px; background: currentColor; opacity: .15; clip-path: polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%); animation: ta-hex 1.9s ease-in-out infinite; }
+.activity-loader--honeycomb i:nth-child(1) { left: 6px; top: 0; }
+.activity-loader--honeycomb i:nth-child(2) { left: 1px; top: 4px; animation-delay: .12s; }
+.activity-loader--honeycomb i:nth-child(3) { left: 11px; top: 4px; animation-delay: .24s; }
+.activity-loader--honeycomb i:nth-child(4) { left: 6px; top: 8px; animation-delay: .36s; }
+.activity-loader--honeycomb i:nth-child(5) { left: 1px; top: 12px; animation-delay: .48s; }
+.activity-loader--honeycomb i:nth-child(6) { left: 11px; top: 12px; animation-delay: .6s; }
+.activity-loader--honeycomb i:nth-child(7) { left: 6px; top: 16px; animation-delay: .72s; }
+.activity-loader--matrix { display: flex; align-items: center; justify-content: center; gap: 3px; }
+.activity-loader--matrix i { width: 3px; height: 13px; border-radius: 2px; background: currentColor; transform: scaleY(.28); transform-origin: center bottom; animation: ta-matrix .95s ease-in-out infinite; }
+.activity-loader--matrix i:nth-child(2) { animation-delay: .14s; }
+.activity-loader--matrix i:nth-child(3) { animation-delay: .28s; }
+.activity-loader--terminal { display: flex; flex-direction: row; gap: 2px; align-items: center; justify-content: center; }
+.activity-loader--terminal i { width: 6px; height: 6px; border-top: 1.7px solid currentColor; border-right: 1.7px solid currentColor; transform: rotate(45deg); animation: ta-terminal .9s ease-in-out infinite; }
+.activity-loader--terminal b { width: 5px; height: 2px; border-radius: 1px; background: currentColor; animation: ta-cursor .9s steps(2,end) infinite; }
+.activity-loader--permission i { position: absolute; inset: 2px 4px 1px; border: 1.5px solid currentColor; border-radius: 5px 5px 7px 7px; transform: scale(.92); animation: ta-shield 1.5s ease-in-out infinite; }
+.activity-loader--permission b { position: absolute; width: 2px; height: 5px; top: 6px; left: 8px; background: currentColor; border-radius: 2px; }
+.activity-loader--permission em { position: absolute; width: 2px; height: 2px; top: 12px; left: 8px; background: currentColor; border-radius: 50%; }
+.activity-loader--verify i { width: 15px; height: 15px; border: 1.5px solid currentColor; border-radius: 50%; opacity: .6; animation: ta-verify 1.3s ease-in-out infinite; }
+.activity-loader--verify b { position: absolute; width: 7px; height: 4px; border-left: 1.7px solid currentColor; border-bottom: 1.7px solid currentColor; transform: rotate(-45deg); top: 6px; left: 6px; animation: ta-check 1.3s ease-in-out infinite; }
+.activity-loader--thinking i, .activity-loader--thinking b, .activity-loader--thinking em { position: absolute; display: block; width: 7px; height: 7px; border: 1.5px solid currentColor; border-radius: 1.5px; animation: ta-think 1.8s ease-in-out infinite; }
+.activity-loader--thinking i { left: 1px; top: 1px; }
+.activity-loader--thinking b { right: 1px; top: 1px; animation-delay: .2s; }
+.activity-loader--thinking em { left: 5px; bottom: 1px; animation-delay: .4s; }
+@keyframes ta-ripple { 0%,100% { background: transparent; opacity: .35; } 35% { background: currentColor; opacity: 1; } 65% { background: transparent; opacity: .5; } }
+@keyframes ta-hex { 0%,20%,80%,100% { opacity: .12; transform: scale(.55); } 35%,65% { opacity: .95; transform: scale(1); } }
+@keyframes ta-matrix { 0%,100% { transform: scaleY(.25); opacity: .35; } 50% { transform: scaleY(1); opacity: 1; } }
+@keyframes ta-terminal { 0%,100% { opacity: .35; transform: translateX(-2px) rotate(45deg); } 50% { opacity: 1; transform: translateX(1px) rotate(45deg); } }
+@keyframes ta-cursor { 0%,49% { opacity: 1; } 50%,100% { opacity: .15; } }
+@keyframes ta-shield { 0%,100% { opacity: .55; transform: scale(.88); } 50% { opacity: 1; transform: scale(1); } }
+@keyframes ta-verify { 0%,100% { opacity: .45; transform: scale(.88); } 50% { opacity: 1; transform: scale(1.06); } }
+@keyframes ta-check { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+@keyframes ta-think { 0%,100% { transform: translate(0,0); opacity: .4; } 50% { transform: translate(2px,2px); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .activity-loader *, .activity-loader::before, .activity-loader::after { animation: none !important; transition: none !important; } .activity-loader--ripple span { background: currentColor; opacity: .55; } .activity-loader--honeycomb i { opacity: .7; transform: none; } .activity-loader--matrix i { transform: none; opacity: .8; } }
+
+
+
+
+/* Ordered live transcript + compact metadata rail refinements (Phase 14I-H). */
+.head-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
-.live-stage .dot { width: 7px; height: 7px; }
-.live-stage small { color: var(--text-3); font-size:12px; }
+.head-meta .meta { min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
+.head-meta .meta:first-child { display: flex; align-items: center; gap: 4px; }
+.head-meta .meta:first-child > .i { flex: none; }
+.head-meta .meta:first-child > span { display: block; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.head-meta .meta:last-child { display: block; text-overflow: ellipsis; }
+.activity-loader--question i { position: absolute; top: 2px; left: 1px; width: 16px; height: 12px; border: 1.5px solid currentColor; border-radius: 4px; animation: ta-question 1.5s ease-in-out infinite; }
+.activity-loader--question i::after { content: ''; position: absolute; left: 3px; bottom: -4px; width: 4px; height: 4px; border-left: 1.3px solid currentColor; transform: skewY(-35deg); background: var(--bg-1); }
+.activity-loader--question b, .activity-loader--question em { position: absolute; top: 7px; width: 2px; height: 2px; border-radius: 50%; background: currentColor; animation: ta-question-dots .85s ease-in-out infinite; }
+.activity-loader--question b { left: 6px; }
+.activity-loader--question em { left: 11px; animation-delay: .18s; }
+@keyframes ta-question { 0%,100% { opacity: .55; transform: translateY(1px); } 50% { opacity: 1; transform: translateY(-1px); } }
+@keyframes ta-question-dots { 0%,100% { opacity: .35; transform: translateY(0); } 50% { opacity: 1; transform: translateY(-1px); } }
+@media (prefers-reduced-motion: reduce) { .activity-loader--question * { animation: none !important; } .activity-loader--question i, .activity-loader--question b, .activity-loader--question em { opacity: .8; } }
+
+/* Phase 14I: session handoff and inline file-diff disclosure. */
+.session-loading { display:flex; min-height:42vh; flex-direction:column; align-items:center; justify-content:center; gap:12px; color:var(--text-2); text-align:center; }
+.session-loading strong { color:var(--text); font-size:14px; font-weight:600; }
+.session-loading > span:last-child { color:var(--text-3); font-size:12px; }
+.tool-diffs { margin:10px 12px 0; border:1px solid var(--line); border-radius:var(--r-m); overflow:hidden; }
+.tool-diffs-title { padding:7px 10px; color:var(--text-3); border-bottom:1px solid var(--line); font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; }
+.file-diff + .file-diff { border-top:1px solid var(--line); }
+.file-diff > summary { display:flex; align-items:center; gap:10px; min-height:38px; padding:7px 10px; cursor:pointer; list-style:none; }
+.file-diff > summary::-webkit-details-marker { display:none; }
+.file-diff > summary::after { content:'⌄'; margin-left:auto; color:var(--text-3); transition:transform .16s; }
+.file-diff[open] > summary::after { transform:rotate(180deg); }
+.file-diff-path { min-width:0; overflow:hidden; color:var(--text-2); font:11px var(--mono); text-overflow:ellipsis; white-space:nowrap; }
+.file-diff-count { display:flex; flex:none; gap:7px; font:10px var(--mono); }
+.file-diff-count b { color:var(--green); font-weight:500; }
+.file-diff-count i { color:var(--red); font-style:normal; }
+.file-diff pre { max-height:320px; overflow:auto; margin:0; padding:8px 0; border-top:1px solid var(--line); background:var(--bg); color:var(--text-2); font:11px/1.55 var(--mono); white-space:pre; }
+.diff-line { display:block; min-height:1.55em; padding:0 10px; }
+.diff-line-add { color:var(--green); background:color-mix(in srgb,var(--green) 8%,transparent); }
+.diff-line-del { color:var(--red); background:color-mix(in srgb,var(--red) 8%,transparent); }
+.diff-line-hunk { color:var(--blue); background:var(--bg-2); }
+.diff-line-meta { color:var(--text-3); }
+.diff-empty { display:block; padding:10px; color:var(--text-3); font-size:12px; }
+
+/* Phase 14I-H live disclosure interaction: preserve the supplied v4 stylesheet prefix. */
+.tool-head { cursor: pointer; }

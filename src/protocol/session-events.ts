@@ -87,6 +87,8 @@ export function legacyEventKind(event: Pick<StoredSessionEventLike, 'type' | 'da
     case 'task.notification':
     case 'task.notification.consumed':
       return 'session.task.notification'
+    case 'task.reconciliation':
+      return 'session.task.reconciled'
     case 'prompt.queue':
       return 'session.queue.updated'
     case 'mutation':

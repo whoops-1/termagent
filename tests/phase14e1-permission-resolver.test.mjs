@@ -286,7 +286,7 @@ test('14E.1 graceful runtime shutdown cancels an in-flight permission and restar
       permission: { action: 'edit', resources: args => [args.path] },
       execute: async () => { executions += 1; return { output: 'unexpected' } },
     })
-    const provider = f.runtime.getProvider()
+    const provider = f.runtime.getProvider().select("building").provider
     provider.stream = async function* (_messages, _tools, signal) {
       if (signal.aborted) throw new Error('provider request interrupted')
       yield { type: 'tool_call', call: { id: 'shutdown-tool-call', type: 'function', function: { name: 'phase14e1_shutdown_probe', arguments: JSON.stringify({ path: 'shutdown.ts' }) } } }

@@ -17,6 +17,23 @@ export class ProviderHttpError extends Error {
   }
 }
 
+
+/** A provider-native error delivered inside an otherwise successful streaming response. */
+export class ProviderStreamError extends Error {
+  readonly code = 'PROVIDER_STREAM'
+  readonly provider: string
+  readonly providerCode: string
+  readonly status?: number
+
+  constructor(provider: string, providerCode: string, message: string, status?: number) {
+    super(`${provider} stream error (${providerCode}): ${message}`)
+    this.name = 'ProviderStreamError'
+    this.provider = provider
+    this.providerCode = providerCode.trim() || 'unknown'
+    if (status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599) this.status = status
+  }
+}
+
 export class ProviderStreamIdleError extends Error {
   readonly code = 'PROVIDER_STREAM_IDLE'
   readonly idleTimeoutMs: number

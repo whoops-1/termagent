@@ -168,9 +168,7 @@ export async function doctor(cwd = process.cwd()): Promise<DoctorReport> {
   try {
     const catalog = await loadSkillCatalog(project)
     const skills = catalog.list()
-    const blocked = skills.filter(skill => skill.securityStatus === 'blocked').length
-    const warnings = skills.filter(skill => skill.securityStatus === 'warning').length
-    check(checks, { group: 'skills', label: 'Skill catalog', status: blocked ? 'error' : warnings ? 'warn' : 'ok', value: `${skills.length} discoverable`, detail: `security-warnings=${warnings}, blocked=${blocked}` })
+    check(checks, { group: 'skills', label: 'Skill catalog', status: 'ok', value: `${skills.length} discoverable`, detail: 'Markdown skill content is not pattern-scanned; invocation and tool execution remain governed by their respective policy and integrity checks.' })
   } catch (error) {
     check(checks, { group: 'skills', label: 'Skill catalog', status: 'error', value: 'unavailable', detail: error instanceof Error ? error.message : String(error), remediation: 'Inspect skill roots and rerun /skills.' })
   }

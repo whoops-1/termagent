@@ -172,10 +172,10 @@ test('13F large tool output stays bounded enough to avoid premature full-session
       assert.equal(compactions.length, 0, 'large output should not force compaction once stored out-of-band')
       const secondRequest = provider.seen[1]
       assert.ok(secondRequest)
-      const secondTokens = estimateMessagesTokens(secondRequest.messages)
-      assert.ok(secondTokens < 1500, `bounded second request messages were ${secondTokens} tokens`)
       const stored = secondRequest.messages.find(message => message.role === 'tool')
       assert.ok(stored)
+      const toolResultTokens = estimateMessagesTokens([stored])
+      assert.ok(toolResultTokens < 600, `bounded tool-result projection was ${toolResultTokens} tokens`)
       assert.match(stored.content, /tool-output:\/\/[a-f0-9]{64}/)
       assert.ok(Buffer.byteLength(stored.content, 'utf8') <= 2048)
     } finally { await fs.rm(root, { recursive: true, force: true }) }

@@ -35,19 +35,35 @@ test('external editor preserves Unicode edits', async () => {
   }
 })
 
-test('repository source contains no external project names', async () => {
+test('production source avoids upstream branding outside interoperability path identifiers', async () => {
   const forbidden = [
     ['O','p','e','n','C','o','d','e'].join(''),
     ['O','p','e','n','C','l','a','u','d','e'].join(''),
     ['o','p','e','n','c','o','d','e'].join(''),
     ['o','p','e','n','c','l','a','u','d','e'].join(''),
   ]
-  const { execFile } = await import('node:child_process')
-  const { promisify } = await import('node:util')
-  const run = promisify(execFile)
-  const result = await run('grep',['-RInE',forbidden.join('|'),'--exclude-dir=node_modules','--exclude-dir=dist','--exclude-dir=docs','--exclude=*.md','--exclude=*.zip','--exclude=TermAgent-1.2-UPDATED-ROADMAP.md','src','tests','package.json','tsconfig.json'],{cwd:process.cwd(),maxBuffer:4*1024*1024}).catch(e=>e)
-  if(result.code===0) assert.fail(`forbidden name found:\n${result.stdout}`)
-  assert.equal(result.code,1)
+  const { readdir, readFile } = await import('node:fs/promises')
+  const path = await import('node:path')
+  const sourceFiles = []
+  const visit = async dir => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name)
+      if (entry.isDirectory()) await visit(file)
+      else if (/\.(?:ts|js|mjs)$/.test(entry.name)) sourceFiles.push(file)
+    }
+  }
+  await visit(path.resolve('src'))
+  const hits = []
+  for (const file of sourceFiles) {
+    let content = await readFile(file, 'utf8')
+    // These literal directory names are required for native skill/command
+    // interoperability; they are compatibility paths, not user-facing brand mentions.
+    content = content.replace(/['"`]\.openclaude['"`]/g, '')
+      .replace(/['"`]\.opencode['"`]/g, '')
+      .replace(/['"`]opencode['"`]/g, '')
+    for (const name of forbidden) if (content.toLowerCase().includes(name.toLowerCase())) hits.push(`${path.relative(process.cwd(), file)}: ${name}`)
+  }
+  assert.deepEqual(hits, [])
 })
 
 test('queue writes remain complete under separate-process contention', async () => {

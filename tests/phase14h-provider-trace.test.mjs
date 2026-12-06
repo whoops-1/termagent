@@ -155,7 +155,7 @@ test('14H Agent.run captures the exact completed provider request without serial
       config: {
         provider: 'anthropic', model: 'claude-trace-test',
         baseUrl: 'https://api.example.test/v1?api_key=must-not-be-captured',
-        apiKey: 'sk-ant-test-secret-must-not-be-captured',
+        apiKey: 'synthetic-test-credential-must-not-be-captured',
         contextWindow: 32_000, maxOutputTokens: 2_048,
       },
       async *stream(messages, tools) {
@@ -184,7 +184,7 @@ test('14H Agent.run captures the exact completed provider request without serial
     assert.equal(capture.response.text, 'captured response')
     const serialized = JSON.stringify(capture)
     assert.doesNotMatch(serialized, /must-not-be-captured/)
-    assert.doesNotMatch(serialized, /sk-ant-test-secret/)
+    assert.doesNotMatch(serialized, /synthetic-test-credential/)
     assert.equal(capture.privacy.providerConfigurationCaptured, false)
     assert.equal(capture.privacy.promptOrResponseContentMayContainSecrets, true)
   } finally {

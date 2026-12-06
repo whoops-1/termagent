@@ -1,20 +1,278 @@
 # Changelog
-## 2026-10-04
 
-### Phase 14B — reconnect-safe session events
+## 1.19.0 — 2026-12-06
 
-- Added a runtime-owned session event wakeup bus backed by durable SessionStore sequence reads.
-- Replaced durable-event SSE polling with replay-then-tail semantics and explicit connection/heartbeat frames.
-- Added reconnect-safe cursor handling and an authoritative session snapshot endpoint.
+### Phase 16D — repository intelligence
 
-### Phase 14B — Event streaming
+- Added SHA-256 content-addressed source analysis and incremental dependency/reference graph invalidation, with clean-rebuild equivalence coverage.
+- Expanded structural language analysis and import resolution across Go, Rust, Java, C/C++, C#, Kotlin, PHP, Ruby and Swift, with Vue/Svelte script fallbacks.
+- Fused lexical, structural, already-observed LSP and freshness-checked previous-session evidence through the existing retrieval pipeline.
+- Added run-local pre-execution suppression for duplicate grep/glob/repository-map pages, including safe pagination, truncation retries and mutation invalidation. Existing read-state and no-progress guards remain authoritative for their own scopes.
 
-- Added a runtime-owned durable session event publisher/subscriber boundary.
-- Replaced durable-event SSE polling with replay-then-tail wakeups keyed by persisted sequence.
-- Added explicit ready/cursor semantics and a session snapshot reconciliation endpoint.
+### Phase 16A and 16B — diagnostics, LSP and web tools
+
+- Added capability-gated LSP navigation, trusted workspace configuration, lazy process ownership/recovery and the 34-entry built-in language-server catalog with Termux installation guidance.
+- Kept LSP diagnostic wait deadlines separate from diagnostic lifecycle, allowing late publications to reach the Agent at a safe provider-request boundary.
+- Added web search/fetch provider parity and `web_research` orchestration that consolidates local search/fetch calls under one explicit network permission request.
+- Preserved TermAgent's existing runtime owners, bounded output and network controls; no production dependencies were added.
+
+### Phase 16A.3 — LSP navigation
+
+Added capability-gated definition, reference, document-symbol and workspace-symbol operations on the existing LSP document coordinator, plus read-only Agent tools that are visible only when a trusted LSP coordinator is injected. Position inputs use validated 1-based UTF-16 coordinates; server-native result shapes and nested symbols are normalized with bounded outputs. Focused Phase 16A tests pass 47/47 and host clangd 17.0.0 verified all four queries. Trusted server configuration/runtime injection, retrieval fusion and physical Termux acceptance remain open.
+
+### Detailed Phase 16A/16B implementation records
+
+### Phase 16A.6 — durable LSP process recovery
+
+- Added private per-workspace runtime journals that persist only verified process identity metadata, never child-process handles, protocol streams, capabilities or executable configuration.
+- Added stale-owner recovery guarded by host/PID/process-start identity and Linux process-group/session/cwd verification; live runtime owners and mismatched/reused PIDs are never signalled.
+- Reuses the existing process lock and process-group termination utilities. Recovered runtimes register current trusted server definitions but remain lazy until a matching file is synchronized.
+- Added regression coverage for abrupt TermAgent owner death, graceful shutdown, concurrent live runtimes and PID-reuse protection. Physical Termux/Android acceptance remains open.
+
+### Phase 16A.5 — LSP semantic retrieval and evidence fusion
+
+- Added bounded, workspace/scope-filtered retrieval evidence from already-observed LSP symbols, navigation results and tracked diagnostics; retrieval does not start language servers.
+- Fused semantic declarations and recent navigation into existing repository candidate ranking and excerpt centering; matching cached diagnostics are attached as advisory context only.
+- Normalized LSP declaration, navigation and diagnostic detail into the existing EvidenceLedger and checkpoint context, with explicit distinctions between semantic candidates, file inspection and project verification.
+- Added canonical-root/symlink handling, out-of-workspace evidence rejection, document-change/close cache invalidation and compatibility coverage for lexical/structural fallback.
+
+### Phase 16A.4 — trusted LSP configuration and runtime integration
+
+- Added explicit user-level and trusted workspace-level LSP server definitions, strict validation, overlay/disable semantics and canonical workspace trust persisted atomically in a private user trust store.
+- Added `termagent lsp status|trust|untrust [--path <workspace>]`; untrusted project LSP config is ignored and never parsed or launched. Trusted server working directories are restricted to existing directories inside the canonical workspace.
+- Wired one lazily-started workspace LSP coordinator into standalone terminal and daemon/server Agent turns, exposing navigation tools when trusted definitions exist and synchronizing existing successful edit mutations. Runtime teardown closes all LSP processes.
+- No built-in server catalog, automatic installation, new runtime dependency or OS sandbox was added.
+
+### Phase 16B — public web search and fetch
+
+- Added `web_fetch` and configured `web_search` built-ins using the existing tool registry, cancellation and managed-output projection.
+- Added Exa, SearXNG and generic JSON search backends with domain allow/block filters, bounded normalized results, explicit provider selection and credential redaction.
+- Added a forced `network` permission action so outbound search/fetch requests ask even in auto mode; network deny blocks absent a matching explicit allow rule.
+- Added public-only URL validation, DNS all-answer checks, pinned-IP HTTP(S) requests, redirect revalidation, response/time/MIME bounds and untrusted page labeling.
+- No runtime dependencies or second web-result store were added. Search credentials are redacted from provider errors and echoed result fields; global network deny also hides web tools from child-agent catalogs unless explicitly allowed. See `docs/protocol/WEB-TOOLS.md`, the Phase 16B upstream research report and phase report.
+- Verification: **1,217/1,217 official tests across 139 files** plus **138/138 supplemental tests across 20 files**; build, dist verification, Web JS syntax, package dry-run, clean-extraction rebuild and source archive SHA-256 checks pass. Live provider/device acceptance remains open.
 
 
-## Unreleased
+### Phase 14J-D.32 — MCP Roots and legacy server-request routing
+
+- Added the legacy MCP Roots capability and `roots/list` handler; the single returned root is the active TermAgent workspace converted with `pathToFileURL`.
+- Added per-server `roots: false` opt-out, boolean validation, plugin configuration preservation, snapshot projection and typed API draft support. Roots default to enabled on legacy connections.
+- Routed server-originated JSON-RPC requests before pending response-ID lookup. Unsupported methods receive `-32601`; malformed roots parameters receive `-32602`.
+- Reused existing stdio and legacy Streamable HTTP session transports. HTTP responses carry protocol/session headers and use the existing OAuth token refresh path.
+- Kept Roots out of 2026-07-28 discovery until the newer `InputRequiredResult`/`inputRequests` flow is implemented. No new runtime dependency.
+- Verification: see D32 phase report for focused, package, supplemental and release-gate results.
+
+
+### Phase 14J-D.31 — MCP per-resource subscriptions
+
+- Added per-resource change subscriptions through the existing MCP connection. Modern 2026-07-28 servers receive URI filters through `subscriptions/listen`; legacy servers use `resources/subscribe` and `resources/unsubscribe`.
+- Validate the initial subscription acknowledgement, request/subscription ID correlation and the server-honored URI filter. Listener replacement waits for cancellation; only acknowledgements belonging to known cancelled listeners are ignored.
+- Persist desired URIs in the daemon-owned manager for the daemon lifetime and restore them after an MCP reconnect. Expose authenticated status, subscribe/unsubscribe and a 256-entry process-local metadata-only update feed with bounded cursors and gap indicators.
+- Added typed daemon SDK methods and regressions for modern stdio/Streamable HTTP, legacy stdio/HTTP, unsubscribe filtering, manager reconnect restoration and API authorization/validation. No new runtime dependencies.
+- Remaining MCP work: modern Roots input requests, sampling, elicitation, MCP Tasks, additional server-originated requests, typed structured content and binary/image/audio projections, deprecated standalone HTTP+SSE, dedicated Web View MCP/OAuth management and live external/device acceptance.
+- Verification: package test inventory **1,190/1,190 across 137 files**, supplemental nested suites **140/140 across 20 files**, combined **1,330/1,330**; build, dist verification, Web JS syntax, clean-extraction byte comparison and package dry-run pass. The 1,231-entry source archive passes ZIP and SHA-256 checks; see the D31 phase report and `PROGRESS.md`.
+
+### Phase 14J-D.30 — MCP resources and prompts
+
+- Added capability-gated, paginated MCP `resources/list`, optional `resources/templates/list`, `prompts/list`, `resources/read` and `prompts/get` operations over the existing D28/D29 connection manager.
+- Added read-only generated list/read tools through the existing ToolRegistry and PermissionGate. Remote server tools remain write/edit-risk regardless of remote annotations.
+- Projected prompts into namespaced `/mcp:<server>:<prompt>` commands in both standalone and daemon-attached terminals. Attached terminals retrieve prompt metadata and execute prompts through authenticated read-scoped daemon routes and the typed client SDK, without a second MCP connection.
+- Added modern subscription acknowledgement/ID validation, graceful-close handling, catalog refresh and bounded reconnect; preserved legacy stdio/HTTP notifications.
+- Bounded pagination, metadata and rendered output; sanitize external catalog data and terminal escapes, omit unsupported binary/image/audio content, and label resource/prompt output as untrusted. No new runtime dependencies.
+- Verification: official test inventory **1,185/1,185 across 136 files**; additional nested tests **140/140 across 20 files**; combined **1,325/1,325 across 156 files**. TypeScript build, distribution verification, all 8 Web View/prototype JavaScript syntax checks, clean-extraction byte comparison (**364/364 files**) and `npm pack --dry-run` (**381 files**) pass. No dependencies are declared. Live third-party and physical Termux/Android validation remain open.
+
+### Phase 14J-D.29 — MCP OAuth 2.1 and credential lifecycle
+
+- Added OAuth Authorization Code + PKCE S256 for remote Streamable HTTP MCP with RFC 9728 protected-resource and RFC 8414/OIDC authorization-server discovery, callback state/issuer validation, and RFC 8707 resource binding.
+- Added public pre-registered client, advertised CIMD and advertised DCR paths. Confidential client credentials are rejected; authorization servers must explicitly advertise S256 and public-client `none` token authentication.
+- Reused the existing provider OAuth/credential services for authorization-code exchange, token refresh locking/CAS and `invalid_grant` revocation. MCP configuration stores only non-secret metadata and an opaque credential reference; token values never enter API/list projections.
+- Added `/mcp auth <name>`, authenticated daemon OAuth attempt start/status/complete/cancel routes and typed client SDK methods. Discovery, registration and token exchange are bounded and cancellation-aware; stale attempts cannot publish credentials.
+- Added exact server/issuer credential binding, 401 refresh/retry, explicit insufficient-scope reporting and prior-scope-preserving reauthorization. No new dependencies or parallel credential/permission subsystems.
+- Verification: 1,178/1,178 root tests across 135 files plus 138/138 nested suites across 20 files (1,316/1,316 total); clean build, distribution verification, Web View syntax, clean-extraction byte comparison and `npm pack --dry-run` passed. Live external authorization-server interoperability, real-browser callback workflow and physical Termux/Android behavior remain open. The deprecated HTTP+SSE transport and dedicated Web View management UI remain unsupported.
+
+### Phase 14J-D.28 — MCP lifecycle, transport and permission upgrade
+
+- Replaced the minimal stdio-only MCP adapter with a daemon-owned connection manager and stdio/Streamable HTTP clients, including modern `2026-07-28` discovery and legacy initialize/session negotiation.
+- Added paginated tool discovery, catalog-change refresh, modern `subscriptions/listen`, bounded request/response streams, cancellation-safe disconnect/shutdown, and bounded exponential reconnect.
+- Added `/mcp` list/add/connect/disconnect/reconnect/remove operations plus authenticated daemon REST routes and typed client SDK methods.
+- Classified external MCP tools as write/edit risk by default; server annotations cannot grant local read-only authority. All calls continue through the existing ToolRegistry and PermissionGate.
+- Added owner-only MCP config persistence, secret-free list projections, transport-owned HTTP header protection and plugin-provenance enforcement. No dependencies or parallel permission/registry frameworks were added.
+- Corrected context accounting to recognize the current skill-descriptor heading and to honor provider output caps smaller than 256 tokens. Updated regression checks to measure bounded tool-result projection directly.
+- Verification: all 1,159 tests across 133 root test files passed; clean-extraction build, byte-identical distribution, `npm pack --dry-run`, archive integrity and SHA-256 passed. Live external MCP servers and physical Termux/Android testing remain outstanding.
+
+### Phase 14J-D.27 — Remove static Markdown skill-content scanning
+
+- Removed the `src/skills/security.ts` Markdown pattern scanner and every discovery, command-registration, loading, registry-install, registry-verification, doctor, and UI dependency on scanner findings.
+- Skill Markdown is treated as user-selected instruction content. TermAgent no longer blocks or hides skills because their text contains prompt phrases, shell examples, script tags, URLs, credential-path strings, or other pattern matches.
+- Preserved layered runtime controls: caller-aware `user-invocable`/`disable-model-invocation`, explicit registry trust approval, source/version/digest identity, local/remote revocation, bounded transport and file size, regular-file checks, realpath/path containment, and SHA-256 verification.
+- Preserved the D26 custom-command execution boundary: embedded shell interpolation requires an authorized runner and goes through the registered `bash` tool and `PermissionGate`; `@file` references remain bounded and workspace-contained.
+- Removed scanner-only descriptor metadata and status UI. Frontmatter parse warnings remain distinct and available.
+- Added regressions proving ordinary and suspicious-looking Markdown is discoverable, registerable, installable after trust approval, and loadable without bypassing digest, revocation, path, or tool permission checks. No dependency or replacement scanner was added.
+- Upstream basis: OpenCode and OpenClaude do not rely on a dedicated Markdown skill-content scanner; they enforce trust, identity, permission, path, and execution boundaries. See the D27 research and phase reports.
+
+### Phase 14J-D.26 — Upstream skill-security adaptation and permission-gated interpolation
+
+- Made skill scanning Markdown-context-aware: fenced documentation samples and inline-code markup placeholders no longer trigger the audit's false positives. Only selected example-oriented rules downgrade to warnings; critical prompt, Unicode, credential, exfiltration, destructive and safety-bypass rules remain blocking.
+- Removed direct `sh -lc` execution from custom-command interpolation. Embedded `!` commands now require an injected runner; the CLI routes them through the registered `bash` tool and existing `ToolRegistry`/`PermissionGate`/managed-shell path. Interpolation fails closed without an authorized runner.
+- Added realpath containment to `@file` references so workspace symlinks cannot expose files outside the workspace.
+- Added regressions for audit patterns, critical findings inside fences, permission denial/approval, missing runners and symlink escape.
+- Adapted upstream layered security controls; neither OpenClaude nor OpenCode contains a standalone Markdown skill-content scanner to copy verbatim. See the D26 phase and upstream adaptation reports.
+
+### Phase 14J-D.25 — Model-visible skill catalogue and lightweight discovery
+
+- Kept the complete eligible skill descriptor catalogue visible to the model after lexical discovery, with ranked candidates first instead of allowing lexical matches to hide differently worded skills.
+- Added curated `when_to_use` guidance to compact model-facing descriptions and instructed the model to load applicable skills by exact ID through the existing `skill` tool; full `SKILL.md` bodies remain deferred until invocation.
+- Improved lightweight matching with stronger weights for curated keywords/tags and use guidance, plus camelCase/PascalCase/digit token splitting and a small set of common developer-vocabulary aliases.
+- Preserved bounded descriptor and search-result budgets, security/permission filtering, deterministic ordering, and the dependency-free implementation. No embeddings or new runtime subsystem were added.
+- Added regressions for full-catalogue visibility, metadata-first ranking, identifier tokenization, descriptor ordering and budget truncation. See the D25 phase and upstream adaptation reports.
+
+### Phase 14J-D.24 — Skill discovery, cache correctness and frontmatter
+
+- Expanded skill matching with bidirectional domain synonym groups, metadata-aware scoring (`keywords`, `tags`, `category`, `when_to_use`), simple morphology and bounded typo tolerance; retained thresholding and bounded result caches without an embeddings dependency.
+- Replaced project-local catalog generation counters with process-wide monotonic revisions so clear/eviction cannot reuse old search-cache keys. Catalog scans now detect same-size rewrites with restored modification times through inode/change-time fingerprints and rebuild results when project or global skill roots change.
+- Made Markdown-fence security checks context-aware for documented execution examples. Only selected example-oriented rules can downgrade to warnings; prompt overrides, fake roles, credential exposure, exfiltration endpoints, destructive root deletion and safety-bypass findings remain blocking.
+- Added a dependency-free YAML frontmatter reader for nested mappings, sequences, inline flow collections, quoted/scalar values and folded/literal block strings. Unsupported anchors, aliases and custom tags produce warnings; existing command block-string formatting is preserved for compatibility.
+- Added D24 regressions for metadata matching, fuzzy discovery, frontmatter structures, same-size file rewrites, project/global cache invalidation and security example handling. See the D24 phase and upstream adaptation reports.
+
+### Phase 14J-D.23 — Skill command parity and discovery
+
+- Exposed eligible installed skills through the existing custom-command registry as direct `/<skill-name>` commands, including `/unslop <prompt>`; retained `/skill <id> [arguments]` as a compatibility route.
+- Added skill command descriptions and `argument-hint` metadata to slash completion and daemon command listings. Built-in and explicitly configured custom commands retain precedence over generated skill aliases.
+- Separated human invocation permission from model invocation: absent `user-invocable` defaults to true, explicit false disables human command registration, and `disable-model-invocation` blocks only model/tool loading.
+- Registered skill discovery/load tools in standalone and daemon runtimes, propagated explicit skill IDs to server-owned turns, and applied skill `allowed-tools` through the existing Agent allowlist.
+- Adapted project/global skill roots, project-over-global precedence, legacy Markdown command folders and directory-style `SKILL.md` commands. Added quoted argument parsing, `$ARGUMENTS`, indexed/positional/named placeholders and skill-directory context without shell execution or new dependencies.
+- Preserved the canonical loader's path containment, digest, revocation and security checks; blocked skill content is not advertised as a runnable alias.
+- Added D23 regression and end-to-end coverage. Discovery remains lexical, frontmatter remains a supported subset rather than full YAML, and existing security scanner false-positive policy is unchanged. See the D23 phase and upstream adaptation reports.
+
+### Phase 14J-D.22 — ESC overlay dismissal and active-turn interruption
+
+- Fixed single-owner stdin routing between `PromptEditor`, active-turn input and reasoning/tool inspectors; the UI no longer competes with the editor for terminal input.
+- Wired Ctrl+E/Ctrl+O inspector shortcuts into daemon-attached prompt editing and route overlay navigation/dismissal before hidden prompt editing.
+- Made a standalone ESC dismiss the topmost inspector first, then interrupt the active Agent turn on the next press; a bare ESC without an inspector interrupts an active turn.
+- Routed active-turn ESC ahead of Vim insert-mode handling while preserving idle Vim Escape behavior when no run is active.
+- Connected daemon-attached ESC cancellation to the existing session interrupt API through the turn AbortController; no parallel cancellation protocol or dependency was added.
+- Added raw-TTY and parser regressions for Ctrl+E/Ctrl+O, overlay dismissal, active-turn interruption, Vim handling, coalesced ESC input and exclusive stdin ownership. See the D22 phase and upstream research reports.
+
+
+### Phase 14J-D.21 — Long-run execution and targeted editing
+
+- Removed implicit total tool-round/step ceilings from interactive, autonomous and built-in specialist runs. Positive configured limits still work, including text-only finalization at the explicit boundary.
+- Disabled read-only, write-only and autonomous no-progress round-count stops by default. Increased identical-call and semantic exploration thresholds to 32; semantic nudge/constrain thresholds now begin at 8/16.
+- Made Build-mode exploration interventions context-aware: continue from current evidence and inspect only what blocks the next implementation/verification step instead of mapping the repository.
+- Removed the full-file-read precondition from `edit_file`; it now validates exact unique anchors against live file bytes under the existing mutation lock and retains optimistic concurrency protection. `write_file` keeps its full-read requirement for whole-file replacement.
+- Added long-run, no-progress, Build-guidance and 12,000-line targeted-edit regression coverage. See the D21 phase and upstream adaptation reports.
+
+### Phase 14J-D.20 — Formal acceptance audit
+
+- Connected D19's native Anthropic, Gemini/Vertex and OpenAI Chat Completions image/document serializers to normal Agent prompt execution by replacing the historical Bedrock-only admission guard with registered adapter capability checks.
+- Added an explicit `documentInput` protocol capability; rejects image input for models declared `vision: false` and rejects media before persistence when the selected adapter does not declare support.
+- Propagated image/document presence into immutable route planning, excluded media-incompatible fallback candidates and failed before provider invocation when no configured route can accept the requested media.
+- Marked attachment-bearing turns as non-text for the existing smart router so they select the strong model slot.
+- Restored the exact Web View v4 stylesheet prefix and corrected three test stubs to target the selected provider behind the stable router facade, resolving the four previously recorded repository test failures.
+- Added six D20 end-to-end/route regression tests. Complete Phase 14J verification passes 250/250; full root inventory passed 1,092/1,092 before the final route-filter regression was added, and the post-filter Phase 14J family was rerun successfully. See the D20 phase and upstream adaptation reports for verification boundaries.
+
+### Phase 14J-D.19 — Provider parity audit
+
+- Closed multimodal request-lowering gaps in the existing Anthropic Messages, Gemini/Vertex Generate Content and OpenAI-compatible Chat Completions adapters: image inputs, PDF inputs and text-like attachments now reach the provider in native protocol parts instead of being silently omitted.
+- Preserved Anthropic signed thinking and opaque redacted-thinking blocks across streaming and durable assistant-history replay; signature-only events are stored without publishing empty reasoning deltas to callers.
+- Added Gemini 2.5-compatible tool-result media placement and Gemini 3 nested function-response media handling.
+- Reject unsupported office-document formats and media in unsupported system/assistant message positions rather than silently discarding them. Existing Bedrock user/tool-result media lowering remains provider-native.
+- Audited OpenCode's separate OpenAI Responses protocol and the current gaps in generic audio/video attachments, provider-specific reasoning dialects and cache breakpoints; these remain explicit follow-up work rather than being misrepresented as supported by Chat Completions.
+- No new dependency or provider runtime was added. See the D19 phase and upstream research reports.
+
+### Phase 14J-D.16 — Google Vertex platform capabilities
+
+- Added project-scoped Model Garden publisher-model discovery for Google and Anthropic publishers, including bounded pagination, duplicate/cursor protection, callable model IDs, and descriptive version/launch-stage/action metadata. Catalogue discovery remains distinct from proof of project/location invocation access.
+- Added Google Vertex text embeddings through the publisher `:predict` API and Gemini Embedding 2 multimodal embeddings through `:embedContent`, with validated text, image, PDF, audio and video inputs and normalized finite vectors.
+- Added Imagen publisher `:predict` image generation, strict output-format/signature validation, bounded large responses, workspace-local 0600 image files, authenticated image retrieval, and Web View previews/enhanced prompts.
+- Added tuned-model and endpoint control-plane lifecycle operations: model inventory/get/delete including versioned model IDs; endpoint create/patch/delete/deploy/undeploy and deployed-model replica/autoscaling mutation; tuning-job create/list/get/cancel/rebase; and long-running operation polling.
+- Added Model Garden publisher-model details, EULA check/accept, model enablement, IAM policy inspection and test-permission calls. Read operations require `provider:read`; mutations require `provider:manage` and all resource paths are constrained to the selected project/location.
+- Added a Vertex tools panel in the Web View and typed daemon/client API routes. ADC tokens remain in memory; image bytes are stored in the active workspace rather than returned as base64.
+- Adapted the existing Gemini/Anthropic adapters, ADC resolver and provider-profile architecture; no Google SDK or new npm runtime dependency was added. See the D16 phase report and upstream adaptation research.
+
+
+### Phase 14J-D.15 — Google Vertex ADC and native transports
+
+- Added Google Vertex Gemini and Claude-on-Vertex provider descriptors that reuse TermAgent’s existing Gemini native and Anthropic Messages adapters with their provider-specific Vertex publisher endpoints.
+- Added Google Application Default Credentials through the fixed, shell-free `gcloud auth application-default print-access-token` command with bounded execution/output, waiter-aware cancellation, and a short-lived in-memory token cache. Tokens are never written to profiles, credential storage, daemon responses, or Web View metadata.
+- Added project/location profile metadata, regional and multi-region Vertex endpoint selection, and `x-goog-user-project` quota-project headers.
+- Added native Gemini `streamGenerateContent`/`countTokens` and Anthropic `streamRawPredict`/`count-tokens:rawPredict` routes, preserving the existing protocol parsers, tool calls, usage and cancellation behavior. Gemini signed reasoning and function-call thought signatures are now retained through durable history and replayed on follow-up requests.
+- Added Google ADC selection in the existing `/connect`, provider profile APIs and Web View profile form, with authenticated API coverage for project/location persistence and token non-disclosure. Invalid project/location metadata returns a client validation error. Model IDs are entered manually because publisher model access depends on the configured project and location; Vertex publisher model discovery is not implemented in this increment.
+- Adapted OpenCode’s shared Vertex ADC/project/location design and OpenClaude’s separate Gemini and Anthropic Vertex transports without adding a runtime package or parallel provider registry.
+
+
+### Phase 14J-D.14 — Amazon Bedrock capability completion
+
+- Added canonical image/document attachments through the Agent, durable session history, authenticated daemon prompt API and Web View composer, with MIME/base64/filename/dimension/count/per-file/aggregate validation and native Converse block lowering.
+- Preserved ordered signed/redacted Bedrock reasoning blocks in assistant history and replayed their signatures rather than flattening them into unsigned text.
+- Added SigV4-native Bedrock `CountTokens` with Converse-shaped messages/system/tools and safe fallback when unsupported; authentication and authorization errors remain visible.
+- Added Bedrock control-plane foundation-model and system/application inference-profile discovery, bounded pagination/JSON handling, cancellation and application-profile detail inspection.
+- Added AWS CLI profile-name enumeration and named-profile selection in `/connect`; enumeration does not resolve credentials or invoke profile helpers, and named identity participates in immutable route/cache identity.
+- Added exact AWS-matrix prompt-cache capability gates, model-aware cache locations, budgets and ordered 5-minute/1-hour checkpoint handling, plus model-family reasoning settings.
+- Updated D14/architecture/TODO/research documentation. Google Vertex ADC/native transport remains the next independent increment.
+
+
+### Phase 14J-D.13 — Azure OpenAI Microsoft Entra cloud identity
+
+- Added a trusted Azure OpenAI descriptor using the existing OpenAI-compatible Chat Completions adapter and current `/openai/v1` endpoint shape.
+- Added Azure CLI Entra token acquisition with fixed `az account get-access-token` argv and the Cognitive Services `.default` scope; tokens are bounded, expiry-validated, cached in memory only and refreshed before expiry.
+- Added single-flight refresh with waiter-aware cancellation; the final cancelled waiter terminates the CLI process group/child instead of leaving credential work running.
+- Kept Azure API-key and Entra auth distinct (`api-key` header versus Bearer token), with strict Azure resource endpoint validation and rejection of mixed credentials.
+- Added descriptor-declared cloud-identity selection in standalone/attached TUI and Web View profile workflows. Profile verification persists only the auth method, never the short-lived access token.
+- Adapted OpenCode's Azure CLI identity flow and OpenClaude's separation of ADC auth from provider transport; AWS Bedrock SigV4 and Google Vertex ADC remain deferred provider-specific work.
+
+
+### Phase 14J-D.12 — Public provider/model metadata catalogue
+
+- Added a read-only models.dev stable V1 metadata catalogue at a fixed HTTPS source, with bounded provider/model normalization, search and pagination.
+- Added conservative candidate adapter mappings based only on explicit SDK package and API shape metadata; unsupported/unknown catalog entries do not create executable providers or load npm packages.
+- Added owner-only persistent cache, atomic writes, ETag conditional refresh, SHA-256 digest, five-minute freshness and seven-day last-known-good fallback.
+- Added request/response bounds, 12-second overall timeout, UTF-8/JSON and content-type validation, redirect rejection and cancellation handling.
+- Added authenticated `provider:read` daemon routes, typed SDK methods, terminal `/models catalog`, standalone catalogue lookup and Web View browsing/search. The catalogue is informational and does not mutate provider profiles or selected models.
+- Adapted OpenCode's models.dev normalization/cache lifecycle and OpenClaude's descriptor/discovery separation without importing their dependency stack or creating a second provider registry.
+
+
+### Phase 14J-D.11 — Local and self-hosted model discovery
+
+- Added descriptor-declared Ollama, LM Studio and vLLM discovery through the existing OpenAI-compatible adapter; added a llama.cpp descriptor using the existing `/models` route.
+- Added Ollama model metadata enrichment through `/api/show`, completion filtering, bounded concurrency, digest-aware caching and safe model metadata projection.
+- Added LM Studio loaded-context and capability normalization, and vLLM health-gated discovery with conservative capability reporting.
+- Added loopback-only HTTP / remote HTTPS validation, redirect rejection, bounded response and discovery deadlines, cancellation-aware body reads and credential-isolated metadata caches.
+- Adapted OpenCode local-runtime discovery and OpenClaude endpoint/descriptor discovery patterns without adding a dependency or a parallel provider registry.
+
+### Phase 14J-D.10 — Provider-native model discovery
+
+- Added normalized native model listing to the existing OpenAI-compatible, Anthropic Messages and Gemini adapters.
+- Added bounded request/response handling, redirect rejection, cursor pagination, model metadata normalization and a scope-gated daemon discovery endpoint.
+- Added typed SDK/route support, TUI `/models discover`, and a Web View profile-panel discovery action. Discovery is read-only and never silently changes the selected model.
+- Added bounded daemon caching with credential-fingerprint isolation and last-known-good stale fallback.
+- Adapted OpenCode's `/connect` versus `/models` separation and models.dev caching principles, plus OpenClaude's bounded provider-discovery patterns. The public models.dev catalog remains separate future work.
+
+### Phase 14J-D.9 — TUI provider connect
+
+- Added `/connect` and `/provider connect` with keyboard-selectable provider-profile and descriptor-declared authentication-method pickers.
+- Reused the existing OAuth/PKCE, RFC 8628 device-code and trusted command-auth managers in both standalone and daemon-attached TUI modes. Standalone mode uses the local owner managers; daemon-attached mode uses the typed SDK and daemon-owned attempts.
+- Added authenticated owner-scope elevation for paired terminals, safe redirect submission/retry, attempt polling and cancellation. The standalone profile-write path validates router replacement and rolls back invalid config mutations.
+- Added D9 regression coverage and documented the OpenCode/OpenClaude upstream adaptation. No dependencies or parallel credential/authentication subsystem were introduced.
+
+### Phase 14J-D.8 — Provider command authentication
+
+- Added descriptor-declared trusted command authentication using a fixed argv vector and `shell: false`; no command string or shell expansion is accepted.
+- Added daemon-owned start/status/cancel attempts with bounded execution, 16 KiB strict-UTF-8 stdout validation, cancellation and daemon-shutdown cleanup.
+- Reused the existing provider credential store and profile/router attachment lifecycle; revalidated profile identity, descriptor and auth mode before persistence and attachment.
+- Added authenticated daemon routes, typed SDK methods and Web View Connect/Reconnect workflow. All command-auth routes require `provider:manage`; catalog and attempt views never return executable arguments or output.
+- Documented the full trust boundary: local commands inherit TermAgent's environment and OS privileges; POSIX terminates process groups while Windows currently guarantees direct-child termination.
+- Added command-auth unit and HTTP regression coverage. Native TUI `/connect command`, cloud identity and physical Termux/browser validation remain deferred.
+
+
+### Phase 14J-D.7 — OAuth Device Authorization Grant
+
+- Added provider-descriptor-declared OAuth Device Authorization Grant (RFC 8628) using the existing OAuth manager and D1/D5 credential lifecycle.
+- Added bounded device polling with `authorization_pending`, `slow_down`, denial and expiry handling; validates provider verification hosts and rechecks grant expiry after network response.
+- Added authenticated daemon start/status/cancel routes and typed SDK methods. All three require `provider:manage` because status exposes the short-lived user code.
+- Added Web View provider-profile Connect/Reconnect device authorization flow. The private device code and access/refresh tokens remain daemon-side.
+- Added unit and HTTP coverage for token persistence, profile identity revalidation, cancellation, expiry, URL trust, redaction, router reload and paired-device scope enforcement.
+- Device attempts remain process-local; pending flows must be restarted after daemon restart. Physical Termux/Android and rendered-browser validation remain open.
 
 ### Phase 14F.6 — Live activity and reconnection reliability
 
@@ -406,7 +664,40 @@ Phase gate: build, full test suite, package dry-run, source-hygiene scan, and ex
 - Unicode-safe terminal editing and output sizing.
 - Atomic persistence for draft, task, and session-related state.
 
-## Unreleased
+## Historical release notes
+
+## 2026-10-04
+
+### Phase 14B — reconnect-safe session events
+
+- Added a runtime-owned session event wakeup bus backed by durable SessionStore sequence reads.
+- Replaced durable-event SSE polling with replay-then-tail semantics and explicit connection/heartbeat frames.
+- Added reconnect-safe cursor handling and an authoritative session snapshot endpoint.
+
+### Phase 14B — Event streaming
+
+- Added a runtime-owned durable session event publisher/subscriber boundary.
+- Replaced durable-event SSE polling with replay-then-tail wakeups keyed by persisted sequence.
+- Added explicit ready/cursor semantics and a session snapshot reconciliation endpoint.
+
+## Earlier implementation notes
+
+### Phase 14J-D.30 — MCP resources and prompts
+
+- Added capability-gated, paginated MCP `resources/list`, optional `resources/templates/list`, `prompts/list`, `resources/read` and `prompts/get` operations over the existing D28/D29 connection manager.
+- Added read-only generated list/read tools through the existing ToolRegistry and PermissionGate. Remote server tools remain write/edit-risk regardless of remote annotations.
+- Projected prompts into namespaced `/mcp:<server>:<prompt>` commands in both standalone and daemon-attached terminals. Attached terminals retrieve prompt metadata and execute prompts through authenticated read-scoped daemon routes and the typed client SDK, without a second MCP connection.
+- Added modern subscription acknowledgement/ID validation, graceful-close handling, catalog refresh and bounded reconnect; preserved legacy stdio/HTTP notifications.
+- Bounded pagination, metadata and rendered output; sanitize external catalog data and terminal escapes, omit unsupported binary/image/audio content, and label resource/prompt output as untrusted. No new runtime dependencies.
+- Verification: official test inventory **1,185/1,185 across 136 files**; additional nested tests **140/140 across 20 files**; combined **1,325/1,325 across 156 files**. TypeScript build, distribution verification, all 8 Web View/prototype JavaScript syntax checks, clean-extraction byte comparison (**364/364 files**) and `npm pack --dry-run` (**381 files**) pass. No dependencies are declared. Live third-party and physical Termux/Android validation remain open.
+
+### Phase 14J-D.24 — Skill discovery, cache correctness and frontmatter
+
+- Expanded skill matching with bidirectional domain synonym groups, metadata-aware scoring (`keywords`, `tags`, `category`, `when_to_use`), simple morphology and bounded typo tolerance; retained thresholding and bounded result caches without an embeddings dependency.
+- Replaced project-local catalog generation counters with process-wide monotonic revisions so clear/eviction cannot reuse old search-cache keys. Catalog scans now detect same-size rewrites with restored modification times through inode/change-time fingerprints and rebuild results when project or global skill roots change.
+- Made Markdown-fence security checks context-aware for documented execution examples. Only selected example-oriented rules can downgrade to warnings; prompt overrides, fake roles, credential exposure, exfiltration endpoints, destructive root deletion and safety-bypass findings remain blocking.
+- Added a dependency-free YAML frontmatter reader for nested mappings, sequences, inline flow collections, quoted/scalar values and folded/literal block strings. Unsupported anchors, aliases and custom tags produce warnings; existing command block-string formatting is preserved for compatibility.
+- Added D24 regressions for metadata matching, fuzzy discovery, frontmatter structures, same-size file rewrites, project/global cache invalidation and security example handling. See the D24 phase and upstream adaptation reports.
 
 ### Phase 14E — Security, pairing, and remote access
 

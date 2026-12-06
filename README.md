@@ -81,14 +81,66 @@ conversation on disk.
 ### Model-neutral providers
 
 TermAgent supports OpenAI-compatible endpoints plus native provider adapters for
-OpenAI, Anthropic, and Gemini. Provider profiles can be switched during a session,
-and routing can separate planning, building, verification, and specialist work.
+OpenAI, Anthropic, Gemini, Google Vertex (Gemini and Claude), and Amazon Bedrock. Azure OpenAI Chat Completions can use an
+API key or Microsoft Entra identity from an existing Azure CLI sign-in (`az login`).
+Amazon Bedrock uses its native ConverseStream protocol and supports either a Bedrock
+Bearer API key or AWS SigV4 with credentials resolved through the AWS CLI. Temporary
+Entra/AWS/Google ADC credentials are used in memory and are not stored in provider profiles.
+Provider profiles can be switched during a session, and routing can separate planning,
+building, verification, and specialist work.
+
+For Azure OpenAI, create a provider profile with the resource endpoint
+`https://<resource>.openai.azure.com/openai/v1`, choose **Microsoft Entra ID (Azure CLI)**,
+and sign in with `az login`. The Azure deployment name is the profile model ID.
+
+For Google Vertex, install the Google Cloud CLI in the same environment that runs TermAgent and run
+`gcloud auth application-default login`. Create a profile using **Google Vertex AI · Gemini** or
+**Google Vertex AI · Claude**, then enter the Google Cloud project ID, Vertex location (for example,
+`global` or `us-central1`) and a model enabled for that project. TermAgent obtains short-lived ADC
+tokens through `gcloud auth application-default print-access-token`; tokens are cached only in
+memory. The selected project is also sent as `x-goog-user-project`, so the identity may need
+`serviceusage.services.use` on that project.
+
+Vertex model discovery uses the project-scoped Model Garden publisher catalogue. Use `/models discover`
+(or **Discover models** in the provider profile view) to inspect Google or Anthropic publisher models;
+version, launch-stage and Model Garden action metadata are descriptive. A catalogue entry does not
+guarantee that the selected project, location, billing account or IAM principal can invoke it.
+The Web View's **Google Vertex tools** panel also provides text embeddings, Gemini Embedding 2
+multimodal embeddings (image, PDF, video and audio), and Imagen image generation. Generated images
+are saved under `.termagent/generated/vertex/` in the workspace and served back through an
+authenticated image route rather than returned as base64 in the API response.
+
+The same panel exposes Vertex platform management: endpoint inventory/create/update/delete,
+model deployment/undeployment and deployed-model scaling changes; Model Registry model inventory;
+tuning-job create/list/get/cancel/rebase; long-running operation polling; Model Garden publisher
+model details, EULA status/acceptance and enablement; and IAM policy/permission inspection. Mutations
+require `provider:manage`; inventory and inspection require `provider:read`. Request bodies are
+validated and constrained to the configured project/location. Real Google Cloud IAM permissions,
+model availability, regional quota and billing still determine whether an operation succeeds.
+
+For Amazon Bedrock, use a regional Runtime endpoint such as
+`https://bedrock-runtime.us-east-1.amazonaws.com` and the Bedrock model or inference-profile
+ID. Choose **AWS IAM Identity Center / IAM via AWS CLI** for SigV4; AWS CLI v2 with the
+`configure export-credentials` subcommand must be installed on TermAgent's `PATH` and
+configured first (for IAM Identity Center, sign in with `aws sso login`). Set
+`AWS_PROFILE` before starting TermAgent to select a named profile. The adapter calls
+`aws configure export-credentials --format process` with fixed arguments and performs
+SigV4 signing locally. Alternatively, choose environment-variable authentication with
+`AWS_BEARER_TOKEN_BEDROCK`, or API-key authentication for a Bedrock API key. Bedrock
+ConverseStream supports text, tools, reasoning, image and document inputs, native token
+counting, and foundation-model/system/application-inference-profile discovery. The profile
+must use a Bedrock Runtime regional endpoint and a model or inference-profile ID enabled for
+that account and region.
 
 ### Repository-aware context
 
 The repository map combines file structure, symbols, imports, references,
-content retrieval, and bounded context budgets. Cached structural data is kept
-outside the project and remains dependency-light for Termux.
+content retrieval, and bounded context budgets. Its structural cache uses
+SHA-256 content identity and a persisted, incrementally invalidated dependency
+graph. Dependency-free language-aware fallbacks cover TypeScript/JavaScript,
+Python, Go, Rust, Java, C/C++, C#, Kotlin, PHP, Ruby and Swift, with Vue/Svelte
+script extraction; these are structural heuristics, not full AST/type analysis.
+Trusted LSP servers provide higher-fidelity semantic navigation when available. Retrieval ranks lexical hits, structural symbols, observed LSP results, fresh prior-session evidence and dependency neighbors together, while keeping stale/out-of-workspace evidence out and diagnostics advisory. The existing read-file cache skips unchanged covered ranges; a separate same-Agent-run preflight gate reuses completed grep/glob/repo-map pages, allows valid pagination, and invalidates after successful workspace-changing operations. It is not persisted across user turns. The cache stays outside the project and remains suitable for Termux.
 
 ### Persistent sessions
 
@@ -101,6 +153,52 @@ and prompt queues.
 The built-in tool surface includes file read/write/edit, grep, glob, shell,
 git, repository mapping, todo management, verification, tasks, questions,
 background work, sub-agents, and MCP.
+
+### Language Server Protocol
+
+TermAgent can connect to explicitly configured language servers for diagnostics,
+definitions, references, document symbols and workspace symbols. Add a server
+under `lsp` in `$HOME/.termagent/config.json` or a workspace's
+`.termagent/config.json`. User-level definitions are available immediately;
+project definitions stay inactive until the workspace is explicitly trusted:
+
+```sh
+termagent lsp list
+termagent lsp status
+termagent lsp trust
+termagent lsp untrust
+```
+
+Project trust is stored in the user's private TermAgent trust store. Registered
+servers start lazily when a matching source file is synchronized or queried;
+TermAgent does not auto-install language servers or execute project LSP
+project-defined commands before trust. The built-in catalog lists 34 OpenCode-documented
+server families; project-local Node binaries are only activated after trust. On Termux,
+`lsp list` shows verified `pkg` package hints where available without installing them. See [`docs/protocol/LSP-MANAGER.md`](docs/protocol/LSP-MANAGER.md)
+for configuration fields, trust semantics and process boundaries.
+
+### Web tools
+
+TermAgent includes `web_fetch` for public HTTP(S) pages and a zero-setup
+`web_search` keyless chain (Exa MCP, DuckDuckGo HTML and DuckDuckGo Lite).
+Search also supports dedicated Exa, Firecrawl, Parallel, Tavily, TinyFish,
+Brave, Jina, Ollama, You.com, Bing, Mojeek and Linkup adapters, plus explicit-only
+AnySearch/Keenable, self-hosted SearXNG and a generic JSON endpoint. Select one provider with `TERMAGENT_WEB_SEARCH_PROVIDER`, use
+`auto` for an explicit configured-provider fallback chain, or set it to
+`none` to disable search. Provider credentials are independent: TermAgent
+never borrows a model-provider key for search, and the permission prompt
+identifies the provider or chain that will receive the query.
+
+Both tools use the dedicated `network` permission and ask before outbound
+requests, including in `auto` mode. Network `deny` is a hard stop unless an
+explicit allow rule applies. `web_fetch` is restricted to public standard-port
+HTTP(S), pins validated DNS addresses, rechecks same-site redirects, supports
+Markdown/text/raw-HTML output, compressed textual responses and bounded
+paging/timeouts, and caps decoded responses at 2 MiB. It does not send cookies or browser credentials and does
+not fetch private/local hosts or binary downloads. Large page results use the
+existing managed tool-output storage. See
+[`docs/protocol/WEB-TOOLS.md`](docs/protocol/WEB-TOOLS.md) for provider setup,
+security boundaries and limits.
 
 ### Interactive TUI
 
@@ -191,6 +289,36 @@ Useful commands include:
 /skill-registry
 /doctor
 ```
+
+### MCP servers
+
+TermAgent can connect MCP servers over stdio or Streamable HTTP. Add a server from the terminal with `/mcp add <name> <json-config>`, or configure the `mcp` object in `.termagent/config.json`. For example:
+
+```json
+{
+  "mcp": {
+    "local-tools": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["./mcp-server.js"]
+    },
+    "remote-tools": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauth": {
+        "authorizationServer": "https://identity.example.com",
+        "scopes": ["files:read"]
+      }
+    }
+  }
+}
+```
+
+Use `/mcp list`, `/mcp connect <name>`, `/mcp disconnect <name>`, `/mcp reconnect <name>`, `/mcp remove <name>`, and `/mcp auth <name>` to manage servers. MCP OAuth uses Authorization Code + PKCE S256 for remote Streamable HTTP servers. The example uses an authorization server that advertises public Dynamic Client Registration; alternatively set `oauth.clientId` for a pre-registered public client, or `oauth.clientMetadataUrl` when the authorization server advertises Client ID Metadata Document support. A complete browser redirect URL is pasted back into the terminal; TermAgent does not currently start a local callback listener. Connected MCP tools use the normal write/edit permission policy.
+
+OAuth access and refresh tokens are stored in TermAgent's existing credential store and referenced from MCP config by an opaque `credentialRef`. Do not put client secrets or tokens in MCP configuration; the validator rejects those fields. Static `headers` remain supported when OAuth is not configured and are stored as plaintext in the owner-only config file. Token storage is also plaintext at rest under the existing owner-only credential-store permissions, not an encryption-backed vault. See `docs/protocol/MCP-OAUTH.md` for configuration options, scopes, daemon API and security behavior.
+
+When a connected server advertises resources or prompts, TermAgent exposes read-only helper tools to list/read resources and list/render prompts. Prompt entries are also available as namespaced slash commands such as `/mcp:remote-tools:summarize`; both standalone and daemon-attached terminals execute them through the daemon-owned MCP manager. Resource and prompt content is external untrusted data, bounded and sanitized before it is shown to the model. The authenticated daemon API exposes `GET /api/v1/mcp/prompts` and `POST /api/v1/mcp/prompts/get` with `provider:read` scope. Per-resource subscriptions use the 2026-07-28 `subscriptions/listen` filter or the legacy `resources/subscribe` and `resources/unsubscribe` requests, with desired subscriptions restored on reconnect. The daemon exposes status, subscribe/unsubscribe and a bounded metadata-only update feed through `provider:read`/`provider:manage` routes and typed SDK methods. Legacy `2025-11-25` connections advertise the active workspace as an MCP root and answer `roots/list` over stdio or Streamable HTTP; set `roots: false` per server to withhold the workspace path. The 2026-07-28 roots input-request flow is not yet advertised. Only legacy `roots/list` is handled as a server-originated request; other server requests receive `-32601`. Remote MCP server tools remain write/edit-risk operations regardless of server-supplied annotations. Sampling, elicitation, MCP Tasks, modern Roots input requests, typed structured-content results, the deprecated standalone HTTP+SSE transport and a dedicated Web View MCP/OAuth panel remain future work. See `docs/protocol/MCP-RESOURCES-PROMPTS.md`, `docs/protocol/MCP-RESOURCE-SUBSCRIPTIONS.md` and `docs/protocol/MCP-ROOTS.md`.
 
 Authoring guides and examples live under `docs/`.
 
@@ -319,26 +447,34 @@ For focused work, run the relevant test file directly:
 node --test tests/<focused-test>.test.mjs
 ```
 
-The repository contains phase reports, architecture notes, research records, and
-UI verification material for the larger implementation history.
+Implementation history, phase reports, upstream studies and verification captures are kept under `docs/` so the repository root stays focused on the project entry points.
 
 ## Documentation
 
-- `SETUP.md` — provider and local setup
-- `ARCHITECTURE.md` — runtime and UI boundaries
-- `RESEARCH.md` — TermAgent research and design rationale
-- `docs/DEVICE_TEST.md` — Termux/ARMv7 verification procedure
-- `docs/AUTHORING-PLUGINS.md` — plugin authoring
-- `docs/AUTHORING-SKILLS.md` — pure-skill authoring
+- `docs/SETUP.md` — local setup, providers and credential handling
+- `ARCHITECTURE.md` — runtime ownership and architectural boundaries
+- `docs/REPO-STRUCTURE.md` — repository organization and module ownership
+- `TODO.md` — selected roadmap and acceptance gates
+- `docs/CONFIGURATION.md` — configuration reference
+- `docs/DEVICE_TEST.md` — Termux/Android verification procedure
+- `docs/testing/PHASE_TEST_STANDARD.md` — focused, repository-wide and release verification standard
+- `docs/AUTHORING-PLUGINS.md` and `docs/AUTHORING-SKILLS.md` — extension authoring
+- `docs/protocol/` — public protocol and integration contracts
+- `docs/phases/` and `docs/research/` — implementation records and upstream analysis
 
 ## Project status
 
-The current 13N line is focused on hardening the terminal runtime, mobile process
-lifecycle, and release path before the planned multi-client Web View work.
+The selected Phase 16 host implementation now includes LSP process/configuration
+and navigation support (16A), web search/fetch and orchestration (16B), and the
+Phase 16D repository-intelligence work: content-addressed analysis, incremental
+graph invalidation, broader language coverage, retrieval evidence fusion and
+exploration-aware duplicate-search prevention.
 
-Phase 13N-J includes process lifecycle hardening plus Android/ARMv7 release
-engineering. The remaining rollout gate is physical execution on a real Termux
-ARMv7 device.
+The next selected capability is Phase 16E (memory and project knowledge). The
+remaining acceptance work includes the full repository test run, larger-repository
+performance/memory testing, live external web-provider checks, and repeatable
+physical Termux/Android validation. See `TODO.md` for exact gates; a host-focused
+pass is not a substitute for device acceptance.
 
 ## License
 

@@ -15,6 +15,7 @@ export type ToolSelectionOptions = {
   workflowPhase?:string
   allowedTools?:ReadonlySet<string>
   disallowedTools?:ReadonlySet<string>
+  lspAvailable?:boolean
   allowWrite?:boolean
   allowShell?:boolean
   budgetTokens?:number
@@ -117,8 +118,8 @@ export class ToolRegistry {
     for(const tool of definitions){
       if(options.allowedTools && !options.allowedTools.has(tool.name))continue
       if(options.disallowedTools?.has(tool.name))continue
-      if(tool.isEnabled && !tool.isEnabled({mode:options.mode,autonomous:options.autonomous,workflowPhase:options.workflowPhase,allowedTools:options.allowedTools,disallowedTools:options.disallowedTools}))continue
-      if(tool.isAvailable && !tool.isAvailable({mode:options.mode,autonomous:options.autonomous,workflowPhase:options.workflowPhase,allowedTools:options.allowedTools,disallowedTools:options.disallowedTools}))continue
+      if(tool.isEnabled && !tool.isEnabled({mode:options.mode,autonomous:options.autonomous,workflowPhase:options.workflowPhase,allowedTools:options.allowedTools,disallowedTools:options.disallowedTools,lspAvailable:options.lspAvailable}))continue
+      if(tool.isAvailable && !tool.isAvailable({mode:options.mode,autonomous:options.autonomous,workflowPhase:options.workflowPhase,allowedTools:options.allowedTools,disallowedTools:options.disallowedTools,lspAvailable:options.lspAvailable}))continue
       if(options.allowWrite===false && !tool.readOnly)continue
       if(options.allowShell===false && tool.risk==='shell')continue
       if(options.workflowAllowed && !options.workflowAllowed(tool))continue

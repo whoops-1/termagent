@@ -297,7 +297,6 @@ export class PluginManagerController {
     return [
       { label: 'Description', secondary: skill.description },
       { label: 'Source', secondary: skill.source },
-      ...(skill.securityStatus ? [{ label: 'Security', secondary: skill.securityStatus }] : []),
       ...(skill.pluginId ? [{ label: 'Plugin', secondary: skill.pluginId }] : []),
       ...(skill.version ? [{ label: 'Version', secondary: skill.version }] : []),
       ...(details ? [{ label: 'SHA-256', secondary: digestShort(details.sha256) }, { label: 'Path', secondary: details.path }, ...(details.warnings.length ? [{ label: 'Warnings', secondary: `${details.warnings.length} frontmatter warning(s)` }] : [])] : [{ label: 'Path', secondary: 'press Enter to load details' }]),
@@ -430,7 +429,10 @@ export class PluginManagerController {
       if (this.mode === 'skills' && this.selectedSkillDetails) {
         rows.push(line(`${BORDER}│${RESET}`))
         rows.push(line(`${BORDER}│${RESET}  ${BOLD}Frontmatter${RESET}`))
-        for (const [key, value] of Object.entries(this.selectedSkillDetails.frontmatter).slice(0, 5)) rows.push(line(`${BORDER}│${RESET}    ${clip(key, 16)}: ${clip(value, inner - 22)}`))
+        for (const [key, value] of Object.entries(this.selectedSkillDetails.frontmatter).slice(0, 5)) {
+          const displayValue = typeof value === 'string' ? value : JSON.stringify(value)
+          rows.push(line(`${BORDER}│${RESET}    ${clip(key, 16)}: ${clip(displayValue, inner - 22)}`))
+        }
       }
     }
 

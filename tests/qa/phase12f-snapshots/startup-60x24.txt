@@ -22,4 +22,3 @@ Build · mock provider
 │ Build · mock provider Tip: ↑↓ history · Ctrl+P commands…│ 
 ╰──────────────────────────────────────────────────────────╯
 esc      Ctrl+P commands   Ctrl+E reasoning   Ctrl+O details
-s

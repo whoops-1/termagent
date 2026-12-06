@@ -61,7 +61,8 @@ test('phase 5: OpenAI-compatible variants emit reasoning, limits, and extra requ
   global.fetch = async (_url, options) => {
     body = JSON.parse(options.body)
     const payload = 'data: ' + JSON.stringify({ choices: [{ delta: { content: 'ok' } }] }) + '\n\n' +
-      'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n'
+      'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n' +
+      'data: [DONE]\n\n'
     return new Response(payload, { status: 200, headers: { 'content-type': 'text/event-stream' } })
   }
   try {
@@ -154,6 +155,4 @@ test('tool loop guard hashes complete input and blocks only after threshold', as
   assert.equal(guard.check('write_file',{path:'a',content:'one'}).blocked,false)
   assert.equal(guard.check('write_file',{path:'a',content:'one'}).blocked,false)
   assert.equal(guard.check('write_file',{path:'a',content:'one'}).blocked,true)
-})
-true)
 })

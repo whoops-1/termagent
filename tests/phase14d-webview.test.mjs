@@ -89,7 +89,13 @@ test('14D serves the v4-based Web View shell and client modules without exposing
     const checks = [
       ['/', 'text/html', 'TermAgent · Web View'],
       ['/styles.css', 'text/css', '--bg'],
-      ['/app.js', 'javascript', 'TermAgentClient'],
+      ['/app.js', 'javascript', 'projectTransientToolCalls'],
+      ['/tool-transcript.js', 'javascript', 'upsertLiveToolCall'],
+      ['/activity-loaders.js', 'javascript', 'activityLoaderMarkup'],
+      ['/interaction-state.js', 'javascript', 'projectInteractionEvent'],
+      ['/session-panels.js', 'javascript', 'renderPlanMarkup'],
+      ['/tool-diffs.js', 'javascript', 'renderToolDiffMarkup'],
+      ['/live-render-scheduler.js', 'javascript', 'createFrameScheduler'],
       ['/web-assets/client/client.js', 'javascript', 'streamEvents'],
       ['/web-assets/protocol/api.js', 'javascript', 'checkpointRestore'],
     ]
@@ -99,6 +105,13 @@ test('14D serves the v4-based Web View shell and client modules without exposing
       assert.equal(response.status, 200, `${pathname} should be served`)
       assert.match(response.headers.get('content-type') || '', new RegExp(type, 'i'))
       assert.ok(body.includes(marker), `${pathname} should contain ${marker}`)
+      if (pathname === '/app.js') {
+        assert.match(body, /function recentProofs\(\)/, 'served browser app must include the verification helper called by renderFeed')
+        for (const name of ['renderPlan', 'renderActivity', 'renderEvidence', 'renderQueue', 'renderFiles']) assert.match(body, new RegExp(`function ${name}\\s*\\(`), `served browser app must define ${name}`)
+        assert.ok(body.includes("from './session-panels.js'"), 'served app must import the panel projection module')
+        assert.ok(body.includes("from './tool-diffs.js'"), 'served app must import the inline diff renderer')
+        assert.ok(body.includes("from './live-render-scheduler.js'"), 'served app must import the frame scheduler')
+      }
       assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
       assert.equal(response.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"), true)
     }

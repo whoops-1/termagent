@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { EventEmitter } from 'node:events'
 import assert from 'node:assert/strict'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -135,4 +136,143 @@ test('Ctrl+P command palette filters and submits without modifying the draft', a
   await editor.handleSequence('\x7f')
   assert.deepEqual(seen.at(-1).items, ['/checkpoint'])
   assert.equal(seen.at(-1).query, 'ch')
+})
+
+test('active-turn Escape interrupts before Vim insert-mode Escape handling', async () => {
+  const { PromptEditor } = await import('../dist/cli/input.js')
+  let interrupted = 0
+  const editor = new PromptEditor({
+    onChange: () => {},
+    onEscape: () => { interrupted++; return true },
+  })
+  editor.setVimMode(true)
+  await editor['handleSequence']?.('i')
+  assert.equal(editor.isVimNormal(), false, 'fixture starts in Vim insert mode')
+  await editor['handleSequence']?.('\x1b')
+  assert.equal(interrupted, 1, 'active turn receives Escape')
+  assert.equal(editor.isVimNormal(), false, 'handled Escape does not merely switch Vim mode')
+})
+
+test('idle Escape still returns Vim insert mode to normal mode when interrupt declines', async () => {
+  const { PromptEditor } = await import('../dist/cli/input.js')
+  let interrupted = 0
+  const editor = new PromptEditor({
+    onChange: () => {},
+    onEscape: () => { interrupted++; return false },
+  })
+  editor.setVimMode(true)
+  await editor['handleSequence']?.('i')
+  await editor['handleSequence']?.('\x1b')
+  assert.equal(interrupted, 1, 'the callback gets a chance to interrupt')
+  assert.equal(editor.isVimNormal(), true, 'declined interrupt preserves normal Vim Escape semantics')
+})
+
+
+test('raw TTY read routes Ctrl+E/Ctrl+O overlays and Escape before active-turn interruption', async () => {
+  const { PromptEditor } = await import('../dist/cli/input.js')
+  const input = new EventEmitter()
+  input.isTTY = true
+  input.setRawMode = () => input
+  input.resume = () => input
+  input.pause = () => input
+  input.setEncoding = () => input
+  const output = new EventEmitter()
+  output.isTTY = true
+  output.columns = 80
+  output.rows = 24
+  output.write = () => true
+  const stdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin')
+  const stdoutDescriptor = Object.getOwnPropertyDescriptor(process, 'stdout')
+  Object.defineProperty(process, 'stdin', { configurable: true, get: () => input })
+  Object.defineProperty(process, 'stdout', { configurable: true, get: () => output })
+  const events = []
+  let overlay = false
+  let interrupted = false
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const editor = new PromptEditor({
+    onChange: () => {},
+    onShortcut: async name => { events.push(name); overlay = name === 'thinking' || name === 'details' },
+    isOverlayActive: () => overlay,
+    isModalActive: () => overlay,
+    onOverlayKey: key => { events.push(`overlay:${key}`); if (key === 'escape') overlay = false },
+    onEscape: () => { events.push('interrupt'); interrupted = true; return true },
+  })
+  try {
+    const pendingRead = editor.read()
+
+    input.emit('data', '\x05') // Ctrl+E
+    await delay(10)
+    assert.equal(overlay, true)
+    assert.deepEqual(events, ['thinking'])
+
+    input.emit('data', '\x1b')
+    await delay(100)
+    assert.equal(overlay, false, 'Escape closes the reasoning overlay through the real TTY parser')
+    assert.equal(interrupted, false, 'closing the overlay does not cancel the run')
+
+    input.emit('data', '\x0f') // Ctrl+O
+    await delay(10)
+    assert.equal(overlay, true)
+    assert.deepEqual(events, ['thinking', 'overlay:escape', 'details'])
+
+    input.emit('data', '\x1b')
+    await delay(100)
+    assert.equal(overlay, false, 'Escape also closes tool details')
+    assert.equal(interrupted, false)
+
+    input.emit('data', '\x1b')
+    await delay(100)
+    assert.equal(interrupted, true, 'the next bare Escape reaches active-turn cancellation')
+
+    input.emit('data', '\x03')
+    const result = await pendingRead
+    assert.deepEqual(result, { type: 'cancel' })
+  } finally {
+    Object.defineProperty(process, 'stdin', stdinDescriptor)
+    Object.defineProperty(process, 'stdout', stdoutDescriptor)
+  }
+})
+
+test('structured provider palette keeps profile IDs separate from their display labels', async () => {
+  const { PromptEditor } = await import('../dist/cli/input.js')
+  const selected = []
+  const editor = new PromptEditor({ onChange: () => {} })
+  editor.openRowPalette([
+    { id: 'provider-profile:TWIGPINE', label: 'TWIGPINE :: qwen/qwen3-coder', value: 'TWIGPINE' },
+    { id: 'provider-profile:INCEPTIONLABS', label: 'INCEPTIONLABS :: mercury-coder', value: 'INCEPTIONLABS' },
+  ], 'palette', async value => { selected.push(value) })
+
+  await editor.handleSequence('\r')
+  assert.deepEqual(selected, ['TWIGPINE'])
+  assert.equal(editor.snapshot().value, '')
+})
+
+test('nested palette reads resolve as cancelled when Escape closes the picker', async () => {
+  const { PromptEditor } = await import('../dist/cli/input.js')
+  const input = new EventEmitter()
+  input.isTTY = true
+  input.setRawMode = () => input
+  input.resume = () => input
+  input.pause = () => input
+  input.setEncoding = () => input
+  const output = new EventEmitter()
+  output.isTTY = true
+  output.columns = 80
+  output.rows = 24
+  output.write = () => true
+  const stdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin')
+  const stdoutDescriptor = Object.getOwnPropertyDescriptor(process, 'stdout')
+  Object.defineProperty(process, 'stdin', { configurable: true, get: () => input })
+  Object.defineProperty(process, 'stdout', { configurable: true, get: () => output })
+  try {
+    const editor = new PromptEditor({ onChange: () => {} })
+    editor.openRowPalette([{ id: 'provider:test', label: 'Test profile', value: 'test' }])
+    const pending = editor.read({ cancelOnEscape: true })
+    input.emit('data', '\x1b')
+    const result = await pending
+    assert.deepEqual(result, { type: 'cancel' })
+  } finally {
+    Object.defineProperty(process, 'stdin', stdinDescriptor)
+    Object.defineProperty(process, 'stdout', stdoutDescriptor)
+  }
 })

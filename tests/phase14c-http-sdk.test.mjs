@@ -121,6 +121,7 @@ test('14C server exposes the stable runtime/session API through the dependency-f
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`)
         res.write(`data: ${JSON.stringify({ choices: [{ finish_reason: 'stop', delta: {} }] })}\n\n`)
+        res.write('data: [DONE]\n\n')
         res.end()
       })
     })

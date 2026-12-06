@@ -244,7 +244,7 @@ Phase 14E and 14F are both required for safe client parity. The permission fix i
 
 **Existing implementation:** `src/context/repository.ts` file inventory, JS/TS/Python analysis cache, import edges and PageRank-like rank; `src/context/symbols.ts` regex-based symbol/import/reference extraction; token-budgeted repo map.
 
-**Required changes:** content-hash file analysis cache; persisted graph with schema/version/workspace revision; incremental invalidate/re-resolve changed and dependent nodes; distinguish lexical references from parser/LSP-verified references; enrich language coverage with adapter/fallback; combine symbols, import/dependency graph, tests, recent session evidence and query relevance; maintain token budget and ARMv7 fallback.
+**Required changes:** [completed in 16D.1] content-hash file analysis cache; [completed in 16D.1] persisted graph with schema/version/workspace revision and incremental invalidation/re-resolution of changed and dependent nodes; still required: distinguish lexical references from parser/LSP-verified references; enrich language coverage with adapter/fallback; combine symbols, import/dependency graph, tests, recent session evidence and query relevance; maintain token budget and ARMv7 fallback. See `docs/phases/PHASE16D1-CONTENT-HASH-GRAPH-INVALIDATION-2026-12-06.md`.
 
 **Likely files:** `src/context/repository.ts`, `src/context/symbols.ts`, `src/context/retrieval.ts`, evidence/ledger types, new graph store/index modules, tests.
 
@@ -286,7 +286,7 @@ Phase 14E and 14F are both required for safe client parity. The permission fix i
 
 **Required changes:** after the daemon and client seams are proven, reorganize modules toward the documented repository structure, consolidate duplicate helpers, split oversized mixed-responsibility modules and align tests with domain ownership. Preserve compatibility facades until characterization tests prove removal safe. Do not move code merely for directory aesthetics and do not create a second agent loop.
 
-**Likely files:** `REPO-STRUCTURE.md`, `src/server/*`, `src/client/*`, `src/protocol/*`, `src/cli/*`, `src/agent/*`, `src/tasks/*`, domain test folders and import/export facades.
+**Likely files:** `docs/REPO-STRUCTURE.md`, `src/server/*`, `src/client/*`, `src/protocol/*`, `src/cli/*`, `src/agent/*`, `src/tasks/*`, domain test folders and import/export facades.
 
 **Dependencies:** completed Phase 14F and selected Phase 16 contracts; repository structure review.
 

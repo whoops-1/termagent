@@ -24,7 +24,10 @@ import {
 const JSON_BODY_LIMIT = 2 * 1024 * 1024
 const SSE_HEARTBEAT_MS = 15_000
 const SSE_REPLAY_PAGE = 100
-const SSE_DURABLE_POLL_MS = 1_000
+const SSE_DURABLE_POLL_MS = 200
+// Keep this below the default 45-second client idle watchdog so a stalled peer is
+// retired server-side before it independently gives up and reconnects.
+const SSE_WRITE_DRAIN_TIMEOUT_MS = 40_000
 const TASK_SSE_DURABLE_POLL_MS = 500
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url))
 const WEB_ASSETS = new Map<string, { file: string; type: string }>([
@@ -32,6 +35,12 @@ const WEB_ASSETS = new Map<string, { file: string; type: string }>([
   ['/index.html', { file: path.resolve(SERVER_DIR, '../../web/app/index.html'), type: 'text/html; charset=utf-8' }],
   ['/styles.css', { file: path.resolve(SERVER_DIR, '../../web/app/styles.css'), type: 'text/css; charset=utf-8' }],
   ['/app.js', { file: path.resolve(SERVER_DIR, '../../web/app/app.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/tool-transcript.js', { file: path.resolve(SERVER_DIR, '../../web/app/tool-transcript.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/activity-loaders.js', { file: path.resolve(SERVER_DIR, '../../web/app/activity-loaders.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/interaction-state.js', { file: path.resolve(SERVER_DIR, '../../web/app/interaction-state.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/session-panels.js', { file: path.resolve(SERVER_DIR, '../../web/app/session-panels.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/tool-diffs.js', { file: path.resolve(SERVER_DIR, '../../web/app/tool-diffs.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/live-render-scheduler.js', { file: path.resolve(SERVER_DIR, '../../web/app/live-render-scheduler.js'), type: 'text/javascript; charset=utf-8' }],
   ['/web-assets/client/client.js', { file: path.resolve(SERVER_DIR, '../client/client.js'), type: 'text/javascript; charset=utf-8' }],
   ['/web-assets/protocol/api.js', { file: path.resolve(SERVER_DIR, '../protocol/api.js'), type: 'text/javascript; charset=utf-8' }],
 ])
@@ -81,7 +90,7 @@ export type TermAgentHttpServer = Server & {
   }
 }
 
-const FULL_SCOPES = ['workspace:read', 'workspace:write', 'interaction:resolve', 'task:control', 'device:revoke:self'] as const
+const FULL_SCOPES = ['workspace:read', 'workspace:write', 'interaction:resolve', 'task:control', 'device:revoke:self', 'provider:read', 'provider:manage'] as const
 
 function safeHostHeader(value: string | undefined): string | undefined {
   if (!value || value.length > 255 || /[\s\/@\\,]/.test(value)) return undefined
@@ -183,32 +192,56 @@ function sse(res: ServerResponse, event: string, data: unknown) {
 }
 
 /** @internal Write one SSE frame and respect Node's writable backpressure signal. */
-export function writeSse(res: ServerResponse, event: string, data: unknown): Promise<boolean> {
+export function writeSse(
+  res: ServerResponse,
+  event: string,
+  data: unknown,
+  drainTimeoutMs = SSE_WRITE_DRAIN_TIMEOUT_MS,
+): Promise<boolean> {
   if (res.writableEnded || res.destroyed) return Promise.resolve(false)
   const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
   if (res.write(frame)) return Promise.resolve(true)
   return new Promise(resolve => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
     const cleanup = () => {
+      if (timer) clearTimeout(timer)
       res.off('drain', onDrain)
       res.off('close', onClose)
       res.off('error', onClose)
     }
-    const onDrain = () => { cleanup(); resolve(!res.writableEnded && !res.destroyed) }
-    const onClose = () => { cleanup(); resolve(false) }
+    const finish = (drained: boolean) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(drained && !res.writableEnded && !res.destroyed)
+    }
+    const onDrain = () => finish(true)
+    const onClose = () => finish(false)
+    const onTimeout = () => {
+      // A peer that never drains must not pin this request handler forever.
+      // Closing this response is safe: the next client connection resumes from
+      // its last durable cursor and reconciles the canonical snapshot.
+      finish(false)
+      if (!res.destroyed && !res.writableEnded) res.destroy()
+    }
     res.once('drain', onDrain)
     res.once('close', onClose)
     res.once('error', onClose)
+    if (Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
+      timer = setTimeout(onTimeout, drainTimeoutMs)
+    }
     if (res.destroyed || res.writableEnded) onClose()
   })
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBody(req: IncomingMessage, maxBytes = JSON_BODY_LIMIT): Promise<Record<string, unknown>> {
   const chunks: Uint8Array[] = []
   let size = 0
   for await (const chunk of req) {
     const buffer = Buffer.from(chunk as Uint8Array)
     size += buffer.length
-    if (size > JSON_BODY_LIMIT) throw new Error('Request body exceeds 2 MiB')
+    if (size > maxBytes) throw new Error(`Request body exceeds ${Math.floor(maxBytes / (1024 * 1024))} MiB`)
     chunks.push(buffer)
   }
   if (!chunks.length) return {}
@@ -225,13 +258,16 @@ function randomId(prefix: string) {
 
 function errorStatus(error: unknown) {
   const message = error instanceof Error ? error.message : String(error)
-  if (/^Session is busy:/.test(message)) return 409
+  if (/^Session is busy:|^Provider command authentication is already running/.test(message)) return 409
   if (/^Task scope conflict:|^Task .* is (already|no longer)|^Queued prompt .* (is currently|cannot|no longer)/.test(message)) return 409
-  if (/^Session not found$|^Task not found$/.test(message)) return 404
-  if (/Pairing temporarily rate limited/.test(message)) return 429
-  if (/Invalid or expired pairing code/.test(message)) return 401
+  if (/^Session not found$|^Task not found$|^Unknown provider credential:|^Unknown provider profile:|^Provider OAuth attempt not found|^Provider device-code attempt not found|^Provider command authentication attempt not found|^Provider model discovery profile|^Device not found or expired/.test(message)) return 404
+  if (/Pairing temporarily rate limited|Provider scope approval rate limited|^Too many provider command authentication attempts/.test(message)) return 429
+  if (/Invalid or expired pairing code|Invalid provider scope approval code|Provider scope approval is missing or expired/.test(message)) return 401
   if (/Device pairing limit reached/.test(message)) return 409
+  if (/^Provider model discovery request timed out$/.test(message)) return 504
+  if (/^Google Vertex request (?:timed out|could not reach the configured regional endpoint)|^Google Vertex response exceeded|^Provider model discovery (?:failed with HTTP \d{3}|could not reach the configured endpoint|endpoint returned a redirect, which is not allowed)|^Provider model catalog response|^Provider model discovery could not be completed/.test(message)) return 502
   if (/Request origin rejected|Insufficient device scope/.test(message)) return 403
+  if (/Provider credential requires|Provider API key must|Credential label must|Credential expiry must|Credential account reference is invalid|Invalid credential audit actor|Provider credential store is malformed|Credential account belongs to a different provider identity|Credential account is expired or revoked|Provider name must|Model is required|Base URL is required|Base URL must|Base URL cannot|Model must be|Base URL must be 2,048|Authentication method .* is not supported|Authentication method .* is not implemented|API-key authentication requires|Environment authentication requires|Unknown provider descriptor|Unknown provider adapter|OAuth authentication requires|OAuth mode cannot include|Connect an OAuth account before changing|OAuth provider profile has no connected account|Device-code provider profile has no connected account|Command-auth provider profile has no connected account|Provider descriptor .* commandAuth|Command authentication requires|Command-auth mode cannot include|command-auth mode cannot include|Provider profile must be saved with command authentication|Provider profile references unknown descriptor|Command-auth provider profile has no connected account|Provider descriptor .* OAuth|Provider descriptor .* device-code|device-code authentication requires|device-code mode cannot include|Connect a device-code account|Provider descriptor .* requires an OAuth|Provider adapter .* does not support provider-native model discovery|Google Cloud project ID|Google Vertex location|Google Vertex requires a project ID|Google Vertex requires|Google Vertex .* must|Google Vertex .* invalid|Publisher model|Embedding text|outputDimensionality|taskType|sampleCount|seed must|autoTruncate|aspectRatio|personGeneration|safetySetting|addWatermark|enhancePrompt|endpointId|deployedModelId|Publisher model must belong|repeated pagination token|valid resource in the configured Vertex project|configured Vertex location|deployedModel.model|Endpoint displayName|trainingDatasetUri|validationDatasetUri|baseModel|operation must belong|IAM resource|permissions must|model ID is invalid|Image prompt|Deterministic seed|image format|image bytes|prediction count|Tuning job requires|Unknown generated|Provider model discovery requires|Provider model discovery base URL|redirect URL|authorization redirect|different sign-in|ambiguous authorization result|valid authorization code|no longer pending/.test(message)) return 400
   if (/invalid-protocol|expected-sequence-mismatch|expected-revision-mismatch|Request body exceeds|Invalid JSON|JSON body|Invalid durable event cursor|Cursor .* ahead/.test(message)) return 400
   return 500
 }
@@ -445,6 +481,10 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
       if (livePairingMetadata) { livePairingMetadata.pairingCode = info.code; livePairingMetadata.pairingExpiresAt = info.expiresAt }
       console.log(`TermAgent new one-time pairing code: ${info.code} (expires in ${Math.max(1, Math.ceil((info.expiresAt - Date.now()) / 1000))}s)`)
     },
+    onProviderScopeApproval: info => {
+      const seconds = Math.max(1, Math.ceil((info.expiresAt - Date.now()) / 1000))
+      console.log(`\nTermAgent owner approval required: grant ${info.scope} to ${JSON.stringify(info.deviceName)} (${info.deviceId}). Code: ${info.code} — expires in ${seconds}s. Enter this code only in the requesting paired device.\n`)
+    },
   }) : undefined
   const limiter = new FixedWindowRateLimiter()
   let actualPort = opts.port
@@ -535,6 +575,29 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
         return json(res, 200, { revoked })
       }
 
+      if (method === 'POST' && url.pathname === '/api/v1/device/provider-manage/request') {
+        if (auth.authType !== 'device' || !deviceAuth || !requireScope(auth, 'provider:read')) return json(res, 404, { error: 'Device scope approval unavailable' })
+        try {
+          const result = await deviceAuth.requestProviderManageApproval(auth.deviceId)
+          return json(res, 202, result)
+        } catch (error) {
+          const status = errorStatus(error)
+          return json(res, status, { error: status === 429 ? 'Provider scope approval rate limited' : status === 404 ? 'Device not found or expired' : 'Could not request provider scope approval' })
+        }
+      }
+      if (method === 'POST' && url.pathname === '/api/v1/device/provider-manage/approve') {
+        if (auth.authType !== 'device' || !deviceAuth || !requireScope(auth, 'provider:read')) return json(res, 404, { error: 'Device scope approval unavailable' })
+        const body = await readBody(req)
+        if (typeof body.code !== 'string') return json(res, 400, { error: 'Approval code is required' })
+        try {
+          const device = await deviceAuth.approveProviderManage(auth.deviceId, body.code)
+          return json(res, 200, { device })
+        } catch (error) {
+          const status = errorStatus(error)
+          return json(res, status, { error: status === 404 ? 'Device not found or expired' : status === 429 ? 'Provider scope approval rate limited' : 'Invalid or expired provider scope approval code' })
+        }
+      }
+
       const requireDeviceCurrent = async () => {
         if (auth?.authType !== 'device' || !deviceAuth || !auth.bearerToken) return true
         const current = await deviceAuth.authenticate(auth.bearerToken)
@@ -549,6 +612,419 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
         const body = await readBody(req)
         return json(res, 201, await api.createSession(typeof body.cwd === 'string' ? body.cwd : undefined, typeof body.model === 'string' ? body.model : undefined))
       }
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'credentials') {
+        const tail = parts.slice(4)
+        const actor = auth.authType === 'device'
+          ? { type: 'device' as const, id: auth.deviceId }
+          : auth.authType === 'legacy-token' ? { type: 'legacy-token' as const } : { type: 'local' as const }
+        if (method === 'GET') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          if (tail.length === 0) {
+            const providerId = url.searchParams.get('providerId') || undefined
+            return json(res, 200, await api.providerCredentials(providerId))
+          }
+          if (tail.length === 1 && tail[0] === 'audit') {
+            const afterRaw = url.searchParams.get('after')
+            const limitRaw = url.searchParams.get('limit')
+            const after = afterRaw === null ? undefined : Number(afterRaw)
+            const limit = limitRaw === null ? undefined : Number(limitRaw)
+            if ((after !== undefined && (!Number.isSafeInteger(after) || after < 0)) || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 500))) {
+              return json(res, 400, { error: 'Invalid credential audit cursor or limit' })
+            }
+            return json(res, 200, await api.providerCredentialAudit({ after, limit }))
+          }
+          if (tail.length === 1 && tail[0]) return json(res, 200, await api.providerCredential(decodeURIComponent(tail[0])))
+        }
+        if (method !== 'GET' && !requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+        if (method === 'POST' && tail.length === 0) {
+          const body = await readBody(req)
+          if (typeof body.providerId !== 'string' || typeof body.value !== 'string') return json(res, 400, { error: 'providerId and value are required' })
+          if (body.label !== undefined && typeof body.label !== 'string') return json(res, 400, { error: 'label must be a string' })
+          const expiresAt = body.expiresAt
+          if (expiresAt !== undefined && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt))) return json(res, 400, { error: 'expiresAt must be a safe integer timestamp' })
+          const account = await api.createProviderCredential({
+            providerId: body.providerId,
+            value: body.value,
+            ...(body.label === undefined ? {} : { label: body.label }),
+            ...(expiresAt === undefined ? {} : { expiresAt }),
+          }, actor)
+          return json(res, 201, account)
+        }
+        if (tail.length === 1 && tail[0]) {
+          const id = decodeURIComponent(tail[0])
+          if (method === 'PATCH') {
+            const body = await readBody(req)
+            const updates: { label?: string; expiresAt?: number | null } = {}
+            if (body.label !== undefined) {
+              if (typeof body.label !== 'string') return json(res, 400, { error: 'label must be a string' })
+              updates.label = body.label
+            }
+            if (body.expiresAt !== undefined) {
+              const expiresAt = body.expiresAt
+              if (expiresAt !== null && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt))) return json(res, 400, { error: 'expiresAt must be a safe integer timestamp or null' })
+              updates.expiresAt = expiresAt as number | null
+            }
+            return json(res, 200, await api.updateProviderCredential(id, updates, actor))
+          }
+        }
+        if (tail.length === 2 && tail[0] && tail[1] === 'revoke' && method === 'POST') {
+          return json(res, 200, await api.revokeProviderCredential(decodeURIComponent(tail[0]), actor))
+        }
+        if (tail.length === 1 && tail[0] && method === 'DELETE') {
+          return json(res, 200, await api.removeProviderCredential(decodeURIComponent(tail[0]), actor))
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'oauth') {
+        const tail = parts.slice(4)
+        if (method === 'GET' && tail.length === 1 && tail[0]) {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          return json(res, 200, await api.providerOAuthStatus(decodeURIComponent(tail[0])))
+        }
+        if (method !== 'GET' && !requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+        const actor = auth.authType === 'device'
+          ? { type: 'device' as const, id: auth.deviceId }
+          : auth.authType === 'legacy-token' ? { type: 'legacy-token' as const } : { type: 'local' as const }
+        if (method === 'POST' && tail.length === 0) {
+          const body = await readBody(req)
+          if (typeof body.profileName !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.profileName)) {
+            return json(res, 400, { error: 'A valid profileName is required' })
+          }
+          return json(res, 201, await api.startProviderOAuth(body.profileName))
+        }
+        if (method === 'POST' && tail.length === 2 && tail[0] && tail[1] === 'complete') {
+          const body = await readBody(req)
+          if (typeof body.redirectUrl !== 'string' || body.redirectUrl.length < 1 || body.redirectUrl.length > 8192) {
+            return json(res, 400, { error: 'redirectUrl must be a complete URL no longer than 8,192 characters' })
+          }
+          // Never log callback URLs: they contain one-time authorization codes and state.
+          return json(res, 200, await api.completeProviderOAuth(decodeURIComponent(tail[0]), body.redirectUrl, actor))
+        }
+        if (method === 'DELETE' && tail.length === 1 && tail[0]) {
+          return json(res, 200, await api.cancelProviderOAuth(decodeURIComponent(tail[0])))
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'device-code') {
+        const tail = parts.slice(4)
+        // Status includes the short-lived user_code, so reading a device grant is a provider-management action.
+        if (!requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+        if (method === 'GET' && tail.length === 1 && tail[0]) {
+          return json(res, 200, await api.providerDeviceCodeStatus(decodeURIComponent(tail[0])))
+        }
+        const actor = auth.authType === 'device'
+          ? { type: 'device' as const, id: auth.deviceId }
+          : auth.authType === 'legacy-token' ? { type: 'legacy-token' as const } : { type: 'local' as const }
+        if (method === 'POST' && tail.length === 0) {
+          const body = await readBody(req)
+          if (typeof body.profileName !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.profileName)) {
+            return json(res, 400, { error: 'A valid profileName is required' })
+          }
+          return json(res, 201, await api.startProviderDeviceCode(body.profileName, actor))
+        }
+        if (method === 'DELETE' && tail.length === 1 && tail[0]) {
+          return json(res, 200, await api.cancelProviderDeviceCode(decodeURIComponent(tail[0])))
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'command-auth') {
+        const tail = parts.slice(4)
+        // Command auth starts a trusted local executable and exposes attempt status only to provider managers.
+        if (!requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+        const actor = auth.authType === 'device'
+          ? { type: 'device' as const, id: auth.deviceId }
+          : auth.authType === 'legacy-token' ? { type: 'legacy-token' as const } : { type: 'local' as const }
+        if (method === 'POST' && tail.length === 0) {
+          const body = await readBody(req)
+          if (typeof body.profileName !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(body.profileName)) {
+            return json(res, 400, { error: 'A valid profileName is required' })
+          }
+          return json(res, 201, await api.startProviderCommandAuth(body.profileName, actor))
+        }
+        if (method === 'GET' && tail.length === 1 && tail[0]) {
+          return json(res, 200, await api.providerCommandAuthStatus(decodeURIComponent(tail[0])))
+        }
+        if (method === 'DELETE' && tail.length === 1 && tail[0]) {
+          return json(res, 200, await api.cancelProviderCommandAuth(decodeURIComponent(tail[0])))
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'catalog') {
+        if (method !== 'GET') return json(res, 405, { error: 'Method not allowed' })
+        if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+        const tail = parts.slice(4)
+        if (!(tail.length === 0 || (tail.length === 2 && tail[1] === 'models'))) return json(res, 404, { error: 'Not found' })
+        const providerId = tail.length === 2 ? decodeURIComponent(tail[0] || '') : undefined
+        const controller = new AbortController()
+        const abortRequest = () => controller.abort(new Error('Client disconnected'))
+        const abortResponse = () => { if (!res.writableEnded) abortRequest() }
+        req.once('aborted', abortRequest)
+        res.once('close', abortResponse)
+        try {
+          return json(res, 200, await api.publicProviderCatalog({
+            ...(typeof url.searchParams.get('q') === 'string' && url.searchParams.get('q') ? { query: url.searchParams.get('q')! } : {}),
+            ...(providerId ? { providerId } : {}),
+            offset: Number(url.searchParams.get('offset') || 0),
+            limit: Number(url.searchParams.get('limit') || 30),
+            refresh: url.searchParams.get('refresh') === '1',
+            signal: controller.signal,
+          }))
+        } finally {
+          req.off('aborted', abortRequest)
+          res.off('close', abortResponse)
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'aws' && parts[4] === 'profiles' && method === 'GET') {
+        if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+        const controller = new AbortController()
+        const abortRequest = () => controller.abort(new Error('Client disconnected'))
+        const abortResponse = () => { if (!res.writableEnded) abortRequest() }
+        req.once('aborted', abortRequest)
+        res.once('close', abortResponse)
+        try { return json(res, 200, await api.awsProfiles(controller.signal)) }
+        finally { req.off('aborted', abortRequest); res.off('close', abortResponse) }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'providers' && parts[3] === 'profiles') {
+        const tail = parts.slice(4)
+        if (method === 'GET' && tail.length === 4 && tail[0] && tail[1] === 'vertex' && tail[2] === 'images') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          const profileName = decodeURIComponent(tail[0])
+          const filename = decodeURIComponent(tail[3])
+          const image = await api.googleVertexReadImage(profileName, filename)
+          res.statusCode = 200
+          res.setHeader('Content-Type', image.mimeType)
+          res.setHeader('Content-Length', image.bytes.byteLength)
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('X-Content-Type-Options', 'nosniff')
+          res.end(image.bytes)
+          return
+        }
+        if (method === 'POST' && tail.length === 3 && tail[0] && tail[1] === 'vertex') {
+          const profileName = decodeURIComponent(tail[0])
+          const action = tail[2]
+          const controller = new AbortController()
+          const abortRequest = () => controller.abort(new Error('Client disconnected'))
+          const abortResponse = () => { if (!res.writableEnded) abortRequest() }
+          req.once('aborted', abortRequest)
+          res.once('close', abortResponse)
+          try {
+            const body = await readBody(req, action === 'embeddings' ? 18 * 1024 * 1024 : JSON_BODY_LIMIT)
+            if (action === 'embeddings') {
+              if (!requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+              const allowed = new Set(['texts', 'model', 'taskType', 'outputDimensionality', 'autoTruncate', 'media'])
+              if (Object.keys(body).some(key => !allowed.has(key))) return json(res, 400, { error: 'Unknown Vertex embeddings field' })
+              if (!Array.isArray(body.texts) || body.texts.some(item => typeof item !== 'string')) return json(res, 400, { error: 'texts must be an array of strings' })
+              if (body.model !== undefined && typeof body.model !== 'string') return json(res, 400, { error: 'model must be a string' })
+              if (body.taskType !== undefined && typeof body.taskType !== 'string') return json(res, 400, { error: 'taskType must be a string' })
+              if (body.outputDimensionality !== undefined && typeof body.outputDimensionality !== 'number') return json(res, 400, { error: 'outputDimensionality must be a number' })
+              if (body.autoTruncate !== undefined && typeof body.autoTruncate !== 'boolean') return json(res, 400, { error: 'autoTruncate must be a boolean' })
+              if (body.media !== undefined && (!Array.isArray(body.media) || body.media.some(item => !item || typeof item !== 'object' || Array.isArray(item) || typeof item.mimeType !== 'string' || typeof item.data !== 'string'))) return json(res, 400, { error: 'media must be an array of { mimeType, data } objects' })
+              return json(res, 200, await api.googleVertexEmbeddings(profileName, body as any, controller.signal))
+            }
+            if (action === 'images') {
+              if (!requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+              const allowed = new Set(['prompt', 'model', 'sampleCount', 'aspectRatio', 'seed', 'addWatermark', 'enhancePrompt', 'personGeneration', 'safetySetting'])
+              if (Object.keys(body).some(key => !allowed.has(key))) return json(res, 400, { error: 'Unknown Vertex image-generation field' })
+              if (typeof body.prompt !== 'string') return json(res, 400, { error: 'prompt must be a string' })
+              if (body.model !== undefined && typeof body.model !== 'string') return json(res, 400, { error: 'model must be a string' })
+              return json(res, 200, await api.googleVertexGenerateImages(profileName, body as any, controller.signal))
+            }
+            if (action === 'control') {
+              const operation = body.operation
+              if (typeof operation !== 'string') return json(res, 400, { error: 'operation is required' })
+              const readOperations = new Set(['endpoints.list', 'endpoints.get', 'models.list', 'models.get', 'tuningJobs.list', 'tuningJobs.get', 'operations.get', 'modelGarden.model.get', 'modelGarden.eula.check', 'iam.getPolicy', 'iam.testPermissions'])
+              if (!requireScope(auth, readOperations.has(operation) ? 'provider:read' : 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+              const allowedOperations = new Set(['endpoints.list', 'endpoints.get', 'endpoints.create', 'endpoints.patch', 'endpoints.delete', 'endpoints.deploy', 'endpoints.undeploy', 'endpoints.mutateDeployedModel', 'models.list', 'models.get', 'models.delete', 'tuningJobs.list', 'tuningJobs.get', 'tuningJobs.create', 'tuningJobs.cancel', 'tuningJobs.rebase', 'operations.get', 'modelGarden.model.get', 'modelGarden.eula.check', 'modelGarden.eula.accept', 'modelGarden.enable', 'iam.getPolicy', 'iam.testPermissions'])
+              if (!allowedOperations.has(operation)) return json(res, 400, { error: 'Unsupported Google Vertex control-plane operation' })
+              const allowed = new Set(['operation', 'resourceId', 'operationName', 'publisherModel', 'resource', 'permissions', 'pageSize', 'pageToken', 'apiVersion', 'requestedPolicyVersion', 'payload'])
+              if (Object.keys(body).some(key => !allowed.has(key))) return json(res, 400, { error: 'Unknown Google Vertex control-plane field' })
+              if (body.resourceId !== undefined && typeof body.resourceId !== 'string') return json(res, 400, { error: 'resourceId must be a string' })
+              if (body.operationName !== undefined && typeof body.operationName !== 'string') return json(res, 400, { error: 'operationName must be a string' })
+              if (body.publisherModel !== undefined && typeof body.publisherModel !== 'string') return json(res, 400, { error: 'publisherModel must be a string' })
+              if (body.resource !== undefined && typeof body.resource !== 'string') return json(res, 400, { error: 'resource must be a string' })
+              if (body.permissions !== undefined && (!Array.isArray(body.permissions) || body.permissions.some(item => typeof item !== 'string'))) return json(res, 400, { error: 'permissions must be an array of strings' })
+              if (body.payload !== undefined && (!body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload))) return json(res, 400, { error: 'payload must be an object' })
+              if (body.pageSize !== undefined && (typeof body.pageSize !== 'number' || !Number.isSafeInteger(body.pageSize) || body.pageSize < 1 || body.pageSize > 1000)) return json(res, 400, { error: 'pageSize must be between 1 and 1000' })
+              if (body.pageToken !== undefined && typeof body.pageToken !== 'string') return json(res, 400, { error: 'pageToken must be a string' })
+              if (body.apiVersion !== undefined && !['v1', 'v1beta1'].includes(String(body.apiVersion))) return json(res, 400, { error: 'apiVersion must be v1 or v1beta1' })
+              if (body.requestedPolicyVersion !== undefined && (typeof body.requestedPolicyVersion !== 'number' || !Number.isSafeInteger(body.requestedPolicyVersion) || body.requestedPolicyVersion < 1 || body.requestedPolicyVersion > 3)) return json(res, 400, { error: 'requestedPolicyVersion must be between 1 and 3' })
+              return json(res, 200, await api.googleVertexControl(profileName, operation, body, controller.signal))
+            }
+            return json(res, 404, { error: 'Unknown Google Vertex operation' })
+          } finally {
+            req.off('aborted', abortRequest)
+            res.off('close', abortResponse)
+          }
+        }
+        if (method === 'GET') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          if (tail.length === 0) return json(res, 200, await api.providerProfiles())
+          if (tail.length === 2 && tail[0] && tail[1] === 'models') {
+            const controller = new AbortController()
+            const abortRequest = () => controller.abort(new Error('Client disconnected'))
+            const abortResponse = () => { if (!res.writableEnded) abortRequest() }
+            req.once('aborted', abortRequest)
+            res.once('close', abortResponse)
+            try {
+              return json(res, 200, await api.discoverProviderModels(
+                decodeURIComponent(tail[0]),
+                controller.signal,
+                url.searchParams.get('refresh') === '1',
+              ))
+            } finally {
+              req.off('aborted', abortRequest)
+              res.off('close', abortResponse)
+            }
+          }
+        }
+        if (method !== 'GET' && !requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+        const actor = auth.authType === 'device'
+          ? { type: 'device' as const, id: auth.deviceId }
+          : auth.authType === 'legacy-token' ? { type: 'legacy-token' as const } : { type: 'local' as const }
+
+        if (method === 'POST' && tail.length === 0) {
+          const body = await readBody(req)
+          const forbidden = ['apiKey', 'headers', 'extra', 'credentialRef', 'accountId']
+          if (forbidden.some(key => Object.prototype.hasOwnProperty.call(body, key))) {
+            return json(res, 400, { error: 'Profile writes accept metadata only. Create or select a credential account separately.' })
+          }
+          const allowed = new Set(['name', 'provider', 'model', 'baseUrl', 'apiKeyEnv', 'authMethod', 'descriptorId', 'adapterId', 'providerId', 'vendorId', 'gatewayId', 'awsProfile', 'vertexProject', 'vertexLocation', 'existingName'])
+          if (Object.keys(body).some(key => !allowed.has(key))) return json(res, 400, { error: 'Unknown provider profile field' })
+          for (const key of ['name', 'provider', 'model', 'baseUrl']) {
+            if (typeof body[key] !== 'string' || !(body[key] as string).trim()) return json(res, 400, { error: `${key} is required` })
+          }
+          for (const key of ['apiKeyEnv', 'authMethod', 'descriptorId', 'adapterId', 'providerId', 'vendorId', 'gatewayId', 'existingName']) {
+            if (body[key] !== undefined && typeof body[key] !== 'string') return json(res, 400, { error: `${key} must be a string` })
+          }
+          if (body.awsProfile !== undefined && body.awsProfile !== null && typeof body.awsProfile !== 'string') return json(res, 400, { error: 'awsProfile must be a string or null' })
+          if (body.vertexProject !== undefined && body.vertexProject !== null && typeof body.vertexProject !== 'string') return json(res, 400, { error: 'vertexProject must be a string or null' })
+          if (body.vertexLocation !== undefined && body.vertexLocation !== null && typeof body.vertexLocation !== 'string') return json(res, 400, { error: 'vertexLocation must be a string or null' })
+          const draft = {
+            name: body.name as string,
+            provider: body.provider as string,
+            model: body.model as string,
+            baseUrl: body.baseUrl as string,
+            ...(typeof body.apiKeyEnv === 'string' ? { apiKeyEnv: body.apiKeyEnv } : {}),
+            ...(typeof body.authMethod === 'string' ? { authMethod: body.authMethod as any } : {}),
+            ...(typeof body.descriptorId === 'string' ? { descriptorId: body.descriptorId } : {}),
+            ...(typeof body.adapterId === 'string' ? { adapterId: body.adapterId } : {}),
+            ...(typeof body.providerId === 'string' ? { providerId: body.providerId } : {}),
+            ...(typeof body.vendorId === 'string' ? { vendorId: body.vendorId } : {}),
+            ...(typeof body.gatewayId === 'string' ? { gatewayId: body.gatewayId } : {}),
+            ...(body.awsProfile === null ? { awsProfile: null } : typeof body.awsProfile === 'string' ? { awsProfile: body.awsProfile } : {}),
+            ...(body.vertexProject === null ? { vertexProject: null } : typeof body.vertexProject === 'string' ? { vertexProject: body.vertexProject } : {}),
+            ...(body.vertexLocation === null ? { vertexLocation: null } : typeof body.vertexLocation === 'string' ? { vertexLocation: body.vertexLocation } : {}),
+          }
+          const result = await api.saveProviderProfile(draft, typeof body.existingName === 'string' ? body.existingName : undefined)
+          return json(res, 200, result)
+        }
+
+        if (tail.length === 1 && tail[0] && method === 'DELETE') {
+          return json(res, 200, await api.removeProviderProfile(decodeURIComponent(tail[0])))
+        }
+        if (tail.length === 2 && tail[0] && tail[1] === 'activate' && method === 'POST') {
+          return json(res, 200, await api.activateProviderProfile(decodeURIComponent(tail[0]), actor))
+        }
+        if (tail.length === 4 && tail[0] && tail[1] === 'credentials' && tail[2] && tail[3] === 'attach' && method === 'POST') {
+          return json(res, 200, await api.attachProviderCredential(decodeURIComponent(tail[0]), decodeURIComponent(tail[2]), actor))
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'mcp') {
+        if (parts.length === 5 && parts[3] === 'resources' && parts[4] === 'subscriptions' && method === 'GET') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          return json(res, 200, await api.mcpResourceSubscriptions())
+        }
+        if (parts.length === 5 && parts[3] === 'resources' && parts[4] === 'updates' && method === 'GET') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          const rawAfter = url.searchParams.get('after')
+          const rawLimit = url.searchParams.get('limit')
+          const after = rawAfter === null ? 0 : Number(rawAfter)
+          const limit = rawLimit === null ? 100 : Number(rawLimit)
+          if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 256) {
+            return json(res, 400, { error: 'MCP resource update cursor or limit is invalid' })
+          }
+          return json(res, 200, await api.mcpResourceUpdates(after, limit))
+        }
+        if (parts.length === 4 && parts[3] === 'prompts' && method === 'GET') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          return json(res, 200, await api.mcpPromptCommands())
+        }
+        if (parts.length === 5 && parts[3] === 'prompts' && parts[4] === 'get' && method === 'POST') {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          try {
+            const body = await readBody(req)
+            if (typeof body.server !== 'string' || !body.server || typeof body.promptName !== 'string' || !body.promptName || !body.arguments || typeof body.arguments !== 'object' || Array.isArray(body.arguments)) return json(res, 400, { error: 'MCP server, prompt name and string arguments are required' })
+            const args = body.arguments as Record<string, unknown>
+            if (Object.keys(args).length > 128 || Object.entries(args).some(([key, value]) => !key || key.length > 256 || typeof value !== 'string' || value.length > 8_192)) return json(res, 400, { error: 'MCP prompt arguments exceed their size limits' })
+            return json(res, 200, await api.getMCPPrompt(body.server, body.promptName, args as Record<string, string>))
+          } catch (error) {
+            return json(res, errorStatus(error), { error: (error as Error).message || 'MCP prompt execution failed' })
+          }
+        }
+        if (method === 'GET' && parts.length === 3) {
+          if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+          return json(res, 200, await api.mcpServers())
+        }
+        if (method !== 'GET' && !requireScope(auth, 'provider:manage')) return json(res, 403, { error: 'Insufficient device scope' })
+        try {
+          if (parts.length === 6 && parts[3] && parts[4] === 'resources' && (parts[5] === 'subscribe' || parts[5] === 'unsubscribe') && method === 'POST') {
+            const body = await readBody(req)
+            const uri = body.uri
+            if (typeof uri !== 'string' || !uri.trim() || uri.length > 4_096 || /[\u0000-\u0020\u007f]/.test(uri)) {
+              return json(res, 400, { error: 'A valid MCP resource URI (maximum 4096 characters) is required' })
+            }
+            const server = decodeURIComponent(parts[3])
+            const result = parts[5] === 'subscribe'
+              ? await api.subscribeMCPResource(server, uri)
+              : await api.unsubscribeMCPResource(server, uri)
+            return json(res, 200, result)
+          }
+          if (method === 'POST' && parts.length === 3) {
+            const body = await readBody(req)
+            if (typeof body.name !== 'string' || !body.config || typeof body.config !== 'object' || Array.isArray(body.config)) return json(res, 400, { error: 'MCP server name and configuration are required' })
+            return json(res, 201, await api.addMCPServer(body.name, body.config as any))
+          }
+          if (parts.length === 4 && parts[3]) {
+            const name = decodeURIComponent(parts[3])
+            if (method === 'DELETE') return json(res, 200, await api.removeMCPServer(name))
+            if (method === 'POST') return json(res, 200, await api.connectMCPServer(name))
+          }
+          if (parts.length === 5 && parts[3] && parts[4] === 'oauth' && method === 'POST') {
+            const name = decodeURIComponent(parts[3])
+            return json(res, 201, await api.startMCPOAuth(name))
+          }
+          if (parts.length === 6 && parts[3] && parts[4] === 'oauth' && parts[5]) {
+            const name = decodeURIComponent(parts[3])
+            const attemptId = decodeURIComponent(parts[5])
+            if (method === 'GET') {
+              if (!requireScope(auth, 'provider:read')) return json(res, 403, { error: 'Insufficient device scope' })
+              return json(res, 200, await api.mcpOAuthStatus(name, attemptId))
+            }
+            if (method === 'DELETE') return json(res, 200, await api.cancelMCPOAuth(name, attemptId))
+          }
+          if (parts.length === 7 && parts[3] && parts[4] === 'oauth' && parts[5] && parts[6] === 'complete' && method === 'POST') {
+            const body = await readBody(req)
+            if (typeof body.redirectUrl !== 'string' || !body.redirectUrl.trim() || body.redirectUrl.length > 10_000) {
+              return json(res, 400, { error: 'A valid complete OAuth redirect URL is required' })
+            }
+            return json(res, 200, await api.completeMCPOAuth(decodeURIComponent(parts[3]), decodeURIComponent(parts[5]), body.redirectUrl))
+          }
+          if (parts.length === 5 && parts[3] && method === 'POST') {
+            const name = decodeURIComponent(parts[3])
+            if (parts[4] === 'connect') return json(res, 200, await api.connectMCPServer(name))
+            if (parts[4] === 'disconnect') return json(res, 200, await api.disconnectMCPServer(name))
+            if (parts[4] === 'reconnect') return json(res, 200, await api.reconnectMCPServer(name))
+          }
+          return json(res, 404, { error: 'MCP route not found' })
+        } catch (error) {
+          const status = error instanceof Error && /already exists|invalid|requires|unsupported|cannot be|must /i.test(error.message) ? 400 : errorStatus(error)
+          return json(res, status, { error: (error as Error).message || 'MCP operation failed' })
+        }
+      }
+
       if (method === 'GET' && url.pathname === '/api/v1/tools') return json(res, 200, await api.tools())
       if (method === 'GET' && url.pathname === '/api/v1/models') return json(res, 200, await api.models())
       if (method === 'GET' && url.pathname === '/api/v1/agents') return json(res, 200, await api.agents())
@@ -669,14 +1145,14 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
         }
 
         if (method === 'POST' && tail[0] === 'prompt') {
-          const body = await readBody(req)
+          const body = await readBody(req, 12 * 1024 * 1024)
           const prompt = String(body.prompt || '').trim()
           if (!prompt) return json(res, 400, { error: 'prompt is required' })
           if (body.stream === false) {
             const controller = new AbortController()
             const authPoll = auth.authType === 'device' ? setInterval(() => { void requireDeviceCurrent().then(ok => { if (!ok) controller.abort(new Error('Device authorization expired or revoked')) }).catch(() => controller.abort()) }, 5_000) : undefined
             try {
-              const result = await api.prompt(id, prompt, { mode: typeof body.mode === 'string' ? body.mode : undefined, autonomous: Boolean(body.autonomous), agent: typeof body.agent === 'string' ? body.agent : undefined, signal: controller.signal })
+              const result = await api.prompt(id, prompt, { mode: typeof body.mode === 'string' ? body.mode : undefined, autonomous: Boolean(body.autonomous), agent: typeof body.agent === 'string' ? body.agent : undefined, skill: typeof body.skill === 'string' ? body.skill : undefined, images: Array.isArray(body.images) ? body.images as any : undefined, documents: Array.isArray(body.documents) ? body.documents as any : undefined, signal: controller.signal })
               return json(res, 200, result)
             } finally { if (authPoll) clearInterval(authPoll) }
           }
@@ -693,6 +1169,9 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
               mode: typeof body.mode === 'string' ? body.mode : undefined,
               autonomous: Boolean(body.autonomous),
               agent: typeof body.agent === 'string' ? body.agent : undefined,
+              skill: typeof body.skill === 'string' ? body.skill : undefined,
+              images: Array.isArray(body.images) ? body.images as any : undefined,
+              documents: Array.isArray(body.documents) ? body.documents as any : undefined,
               signal: controller.signal,
               onReasoning: delta => { if (!closed) sse(res, 'reasoning', { delta }) },
               onText: delta => { if (!closed) sse(res, 'text', { delta }) },

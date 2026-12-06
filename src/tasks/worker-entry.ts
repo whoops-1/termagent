@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { closeSync, readFileSync } from 'node:fs'
 import { TaskManager } from './manager.js'
 import { runTaskWorker } from './worker.js'
 const id=process.argv[2]
@@ -14,4 +15,11 @@ const fail=async(e:any)=>{
 }
 process.on('uncaughtException',(e:any)=>{void fail(e)})
 process.on('unhandledRejection',(e:any)=>{void fail(e)})
-runTaskWorker(id).then(()=>process.exit(0)).catch(e=>{void fail(e)})
+function readProviderCredentialHandoff(){
+  const descriptor=process.env.TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD
+  delete process.env.TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD
+  if(descriptor!=='3')return undefined
+  try{const value=readFileSync(3,'utf8');return value||undefined}
+  finally{try{closeSync(3)}catch{}}
+}
+Promise.resolve().then(()=>readProviderCredentialHandoff()).then(credential=>runTaskWorker(id,undefined,credential)).then(()=>process.exit(0)).catch(e=>{void fail(e)})

@@ -148,14 +148,14 @@ test('13J agent places compact skill descriptors in base context without loading
     const agent=new Agent(provider,registry,store,0,12000,0,undefined,skills)
     const out=await agent.run({sessionId:session.id,messages:[],cwd:root,instructions:'test',prompt:'hello'})
     assert.equal(out,'ok')
-    assert.match(provider.seen,/Relevant skills \(descriptors only\):/)
+    assert.match(provider.seen,/Available skills \(likely matches first; descriptors only\):/)
     assert.match(provider.seen,/testing/)
     assert.match(provider.seen,/Run verification and tests/)
     assert.doesNotMatch(provider.seen,/<skill_content/)
   } finally { await fs.rm(root,{recursive:true,force:true}) }
 })
 
-test('13J skill load remains security/digest checked while native alias is available', async()=>{
+test('13J skill load remains digest checked while native alias is available', async()=>{
   const root=await tmp();
   try {
     await writeSkill(root,'secure','---\ndescription: Safe skill\n---\n# Safe\nSAFE\n')

@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { ensureDir, expandHome, within } from '../util/fs.js'
-import { scanSkillContent, type SkillSecurityFinding, type SkillSecurityStatus } from './security.js'
+import { parseFrontmatterDocument } from './frontmatter.js'
 
 export type SkillTrustTier = 'official' | 'verified' | 'community' | 'deprecated'
 
@@ -88,8 +88,6 @@ export type SkillRegistrySecurityState = {
 export type RemoteSkillArtifact = {
   content: string
   sha256: string
-  securityStatus: SkillSecurityStatus
-  securityFindings: SkillSecurityFinding[]
   bytes: number
   url: string
 }
@@ -160,16 +158,9 @@ function validateTrust(value: unknown): SkillTrustTier {
 }
 
 function readFrontmatterScalar(content: string, key: string): string | undefined {
-  const normalized = content.replace(/\r\n/g, '\n')
-  if (!normalized.startsWith('---\n')) return undefined
-  const end = normalized.indexOf('\n---', 4)
-  if (end === -1) return undefined
-  const block = normalized.slice(4, end)
-  const line = block.split('\n').find(value => value.trimStart().startsWith(`${key}:`))
-  if (!line) return undefined
-  const raw = line.slice(line.indexOf(':') + 1).trim()
-  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) return raw.slice(1, -1)
-  return raw
+  const value = parseFrontmatterDocument(content).meta[key]
+  if (value === undefined || value === null || typeof value === 'object') return undefined
+  return String(value)
 }
 
 function assertSkillIdentity(content: string, entry: SkillRegistryEntry): void {
@@ -357,8 +348,7 @@ export function createSkillRegistryProvider(): SkillRegistryProvider {
     async fetchSkill(url: string) {
       const content = await fetchRemoteText(url, 'skill fetch failed', MAX_SKILL_BYTES)
       const bytes = Buffer.byteLength(content, 'utf8')
-      const security = scanSkillContent(content)
-      return { content, sha256: digest(content), securityStatus: security.status, securityFindings: security.findings, bytes, url }
+      return { content, sha256: digest(content), bytes, url }
     },
   }
 }
@@ -711,10 +701,8 @@ async function loadCachedSkillArtifact(registryId: string, entry: SkillRegistryE
     if (stat.size > MAX_SKILL_BYTES) return null
     const content = await fs.readFile(file, 'utf8')
     if (digest(content) !== entry.sha256) return null
-    const security = scanSkillContent(content)
-    if (security.status === 'blocked') return null
     assertSkillIdentity(content, entry)
-    return { content, sha256: digest(content), securityStatus: security.status, securityFindings: security.findings, bytes: Buffer.byteLength(content, 'utf8'), url: entry.source }
+    return { content, sha256: digest(content), bytes: Buffer.byteLength(content, 'utf8'), url: entry.source }
   } catch {
     return null
   }
@@ -782,7 +770,6 @@ export async function installSkillFromRegistry(registryIdInput: string, skillIdI
 
   let artifact = await loadCachedSkillArtifact(registryId, entry)
   if (!artifact) artifact = await provider.fetchSkill(entry.source)
-  if (artifact.securityStatus === 'blocked') throw new Error(`Skill '${skillId}' is blocked by content security policy (${artifact.securityFindings.map(f => `${f.code} line ${f.line}`).join(', ')})`)
   if (artifact.bytes > MAX_SKILL_BYTES) throw new Error(`Skill '${skillId}' is too large to install`)
   if (artifact.sha256 !== entry.sha256) throw new Error(`Digest mismatch for ${skillId}: registry=${entry.sha256}, fetched=${artifact.sha256}`)
   assertSkillIdentity(artifact.content, entry)
@@ -876,8 +863,6 @@ export async function verifyInstalledRegistrySkill(skillIdInput: string): Promis
     const stat = await fs.stat(realPath)
     if (!stat.isFile()) throw new Error('skill path is not a regular file')
     const content = await fs.readFile(realPath, 'utf8')
-    const security = scanSkillContent(content)
-    if (security.status === 'blocked') throw new Error(`skill content is blocked by security policy (${security.findings.map(f => f.code).join(', ')})`)
     const actual = digest(content)
     if (actual !== record.sha256) throw new Error(`digest mismatch: expected ${record.sha256}, got ${actual}`)
     record.status = 'installed'

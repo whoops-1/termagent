@@ -17,7 +17,7 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 
 const SNAPSHOT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const SNAPSHOT_LOCKS = new Map<string, Promise<void>>()
 
-type SnapshotOptions = { root: string; storeRoot?: string }
+type SnapshotOptions = { root: string; storeRoot?: string; excludePaths?: string[] }
 
 async function runGit(repo: string, cwd: string, index: string, args: string[], stdin?: string) {
   const env = { ...process.env, GIT_DIR: repo, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: index }
@@ -47,7 +47,7 @@ async function ignoredPaths(repo:string,cwd:string,index:string,files:string[]) 
   })
 }
 
-async function walkTree(root: string, dir = root, files: string[] = [], dirs: string[] = []) {
+async function walkTree(root: string, dir = root, files: string[] = [], dirs: string[] = [], excludePaths: ReadonlySet<string> = new Set()) {
   let entries: any[]
   try { entries = await fs.readdir(dir, { withFileTypes: true }) } catch (error) {
     if ((error as { code?: string }).code === 'ENOENT') return { files, dirs }
@@ -58,9 +58,10 @@ async function walkTree(root: string, dir = root, files: string[] = [], dirs: st
     if (ent.isDirectory() && IGNORED_DIRS.has(ent.name)) continue
     const full = path.join(dir, ent.name)
     const relative = path.relative(root, full).split(path.sep).join('/')
+    if ([...excludePaths].some(excluded => relative === excluded || relative.startsWith(`${excluded}.`) || relative.startsWith(`${excluded}/`))) continue
     if (ent.isDirectory()) {
       dirs.push(relative)
-      await walkTree(root, full, files, dirs)
+      await walkTree(root, full, files, dirs, excludePaths)
     } else if (ent.isFile() || ent.isSymbolicLink()) {
       files.push(relative)
     }
@@ -68,12 +69,12 @@ async function walkTree(root: string, dir = root, files: string[] = [], dirs: st
   return { files, dirs }
 }
 
-async function walkFiles(root: string) {
-  return (await walkTree(root)).files
+async function walkFiles(root: string, excludePaths: ReadonlySet<string> = new Set()) {
+  return (await walkTree(root, root, [], [], excludePaths)).files
 }
 
-async function walkDirs(root: string) {
-  return (await walkTree(root)).dirs
+async function walkDirs(root: string, excludePaths: ReadonlySet<string> = new Set()) {
+  return (await walkTree(root, root, [], [], excludePaths)).dirs
 }
 
 function snapshotParentsFirst(target:Set<string>, parent:string) {
@@ -105,11 +106,13 @@ export class SnapshotStore {
   readonly repo: string
   private initialized = false
   private lastCleanupAt = 0
+  private readonly excludedPaths: ReadonlySet<string>
 
   constructor(private options: SnapshotOptions) {
     const sessionRoot = options.storeRoot || path.join(process.env.HOME || options.root, '.termagent', 'snapshots')
     this.root = path.resolve(sessionRoot)
     this.repo = path.join(this.root, 'git')
+    this.excludedPaths = new Set((options.excludePaths ?? []).map(value => value.split(path.sep).join('/')).filter(Boolean))
   }
 
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -226,7 +229,7 @@ export class SnapshotStore {
         // Build the candidate set ourselves, resolve .gitignore against that exact
         // set, and stage only allowed paths via a NUL-delimited pathspec file. This
         // keeps snapshot cleanup safe for unusual filenames.
-        const files = await walkFiles(this.options.root)
+        const files = await walkFiles(this.options.root, this.excludedPaths)
         const ignored = await ignoredPaths(this.repo, this.options.root, index, files)
         const allow = files.filter(file => !ignored.has(file))
         if (allow.length) {
@@ -302,8 +305,8 @@ export class SnapshotStore {
         await runGit(this.repo, this.options.root, index, ['read-tree', snapshotId])
         const output = await runGit(this.repo, this.options.root, index, ['ls-files', '-z'])
         const target = new Set(output ? output.split('\0').filter(Boolean) : [])
-        const current = await walkFiles(this.options.root)
-        const directories = await walkDirs(this.options.root)
+        const current = await walkFiles(this.options.root, this.excludedPaths)
+        const directories = await walkDirs(this.options.root, this.excludedPaths)
         const currentEntries = [...current, ...directories]
         const candidates = currentEntries.filter(file => !target.has(file))
         const ignored = await ignoredPaths(this.repo,this.options.root,index,candidates)

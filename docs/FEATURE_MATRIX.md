@@ -29,6 +29,6 @@ This document tracks the public capability surface and its implementation state.
 | API | Session event streaming | Stable | the corresponding TermAgent subsystem |
 | API | Dependency-free client SDK | Stable | the corresponding TermAgent subsystem |
 | Extensibility | Plugins | Stable | the corresponding TermAgent subsystem |
-| Extensibility | MCP tools | Stable | the corresponding TermAgent subsystem |
+| Extensibility | MCP tools (stdio + Streamable HTTP; managed lifecycle) | Host implementation; external interoperability validation pending | `src/mcp/` + `ToolRegistry` + `PermissionGate` |
 | Extensibility | Skills | Stable | the corresponding TermAgent subsystem |
 | Portability | ARMv7 / Termux target | Supported | Node standard library runtime |

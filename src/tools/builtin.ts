@@ -6,6 +6,8 @@ import { createReadStream } from 'node:fs'
 import { within } from '../util/fs.js'
 import { DEFAULT_DIRECTORY_PAGE, DEFAULT_GLOB_RESULTS, DEFAULT_SEARCH_RESULTS, globFiles, listDirectoryPage, searchText } from './filesystem-search.js'
 import type { ToolDefinition } from './types.js'
+import { createWebTools } from './web.js'
+import { createLspNavigationTools } from '../lsp/tools.js'
 import { FileReadStateCache, mergeReadRanges } from './file-state.js'
 import { TaskManager } from '../tasks/manager.js'
 import { startManagedShell, looksInteractiveLikely } from '../tasks/shell-command.js'
@@ -313,7 +315,7 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
   const edit: ToolDefinition = {
     name:'edit_file',
     risk:'write',
-    description:'Replace an exact text occurrence in a freshly read file. Default behavior requires exactly one match; set all=true to replace every exact match.',
+    description:'Replace an exact text occurrence in the current file. A complete prior read is not required: the tool checks the live file content and requires exactly one oldText match by default. Set all=true to replace every exact match.',
     schema:{type:'object',properties:{path:{type:'string'},oldText:{type:'string'},newText:{type:'string'},all:{type:'boolean'}},required:['path','oldText','newText']},
     async execute(a,c){
       const p=safePath(c.cwd,a.path,c.scopePaths)
@@ -324,36 +326,28 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
       if (oldText===newText) throw new Error('No changes to apply: oldText and newText are identical.')
 
       return await withFileMutationLock(p, async () => {
+        // edit_file is a targeted replacement, not a whole-file overwrite.
+        // Read the live bytes under the mutation lock and require an exact,
+        // unique anchor; the model does not need to read every line first.
+        // writeIfUnchanged below still protects against concurrent writers.
         const current=await readMutationBytes(p)
-        const stats=await fs.stat(p)
         const state=c.readFileState
-        if (!state || !state.hasCompleteRead(p)) {
-          throw new Error('File has not been fully read yet. Read the existing file completely before editing it.')
-        }
-        if (!state.hasFreshFullRead(p,{mtimeMs:stats.mtimeMs,size:stats.size})) {
-          throw new Error('File has been modified since it was read. Read it again before attempting to edit it.')
-        }
-        const stateMeta=state.mutationState(p)
-        if (!stateMeta?.contentHash || current.hash !== stateMeta.contentHash) {
-          throw new Error('File has been modified since it was read. Read it again before attempting to edit it.')
-        }
-
         const source=decodeUtf8Text(current.bytes)
         const oldNormalized=normalizeLineEndings(oldText)
         const newNormalized=normalizeLineEndings(newText)
         const oldForMatch=convertLineEndings(oldNormalized,source.lineEnding)
         const newForWrite=convertLineEndings(newNormalized,source.lineEnding)
         const count=countOccurrences(source.text,oldForMatch)
-        if (count===0) throw new Error('Could not find oldText in the file. It must match exactly, including whitespace and indentation.')
-        if (!replaceAll && count!==1) throw new Error(`Found ${count} matches of oldText. Provide more surrounding context or set all=true to replace all occurrences.`)
+        if (count===0) throw new Error(`Could not find oldText in the current contents of ${path.relative(c.cwd,p)||path.basename(p)}. Do not guess alternate whitespace or retry cosmetic variants. Re-read the relevant lines with read_file (or inspect a focused shell range), copy an exact anchor from the current file, and retry.`)
+        if (!replaceAll && count!==1) throw new Error(`Found ${count} exact matches of oldText in ${path.relative(c.cwd,p)||path.basename(p)}. Narrow the anchor using surrounding lines from a fresh read_file or set all=true only when every occurrence should change.`)
 
         const next=replaceAll ? source.text.split(oldForMatch).join(newForWrite) : source.text.replace(oldForMatch,newForWrite)
         const finalBytes=encodeText(next,source.bom)
-        const after=await writeIfUnchanged(p,stateMeta.contentHash,finalBytes)
+        const after=await writeIfUnchanged(p,current.hash,finalBytes)
         const diff=await renderTextDiff(path.relative(c.cwd,p)||path.basename(p),source.text,next,{maxBytes:24000})
         const finalStat=await fs.stat(p)
-        state.seedFullContent(p,{mtimeMs:finalStat.mtimeMs,size:after.size,totalLines:countTextLines(next),contentHash:after.hash,bom:source.bom,lineEnding:source.lineEnding},next,false)
-        return {title:p,output:`edited ${count} occurrence(s)`,metadata:{diff:diff.text,fileDiff:{path:path.relative(c.cwd,p)||path.basename(p),additions:diff.additions,deletions:diff.deletions},mutation:{path:p,operation:'edit',existed:true,replacements:count,beforeHash:stateMeta.contentHash,afterHash:after.hash,beforeBytes:current.size,afterBytes:after.size,lineEnding:source.lineEnding,bomPreserved:source.bom,replaceAll:replaceAll,writeGuard:'write-if-unchanged'}}}
+        state?.seedFullContent(p,{mtimeMs:finalStat.mtimeMs,size:after.size,totalLines:countTextLines(next),contentHash:after.hash,bom:source.bom,lineEnding:source.lineEnding},next,false)
+        return {title:p,output:`edited ${count} occurrence(s)`,metadata:{diff:diff.text,fileDiff:{path:path.relative(c.cwd,p)||path.basename(p),additions:diff.additions,deletions:diff.deletions},mutation:{path:p,operation:'edit',existed:true,replacements:count,beforeHash:current.hash,afterHash:after.hash,beforeBytes:current.size,afterBytes:after.size,lineEnding:source.lineEnding,bomPreserved:source.bom,replaceAll:replaceAll,writeGuard:'write-if-unchanged'}}}
       })
     }
   }
@@ -368,8 +362,9 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
       const rows=result.matches.map(m=>`${path.relative(c.cwd,m.path)||path.basename(m.path)}:${m.line}:${m.text}`)
       let output=rows.length ? rows.join('\n') : 'No matches'
       if (result.truncated) output += `\n\n[Results truncated. Use offset to continue.]`
-      if (Buffer.byteLength(output,'utf8')>opts.maxOutput) output=Buffer.from(output,'utf8').subarray(0,opts.maxOutput).toString('utf8')+'\n\n[Output truncated.]'
-      return {title:String(a.pattern),output,metadata:{search:{pattern:String(a.pattern),path:base,discoveredFiles:result.matches.map(match=>match.path),symbols:[],include,engine:result.engine,matches:result.matches.length,totalMatches:result.totalMatches,offset:Number(a.offset)||0,limit:Number(a.maxResults)||DEFAULT_SEARCH_RESULTS,truncated:result.truncated,nextOffset:result.truncated?(Number(a.offset)||0)+result.matches.length:undefined}}}
+      const outputTruncated=Buffer.byteLength(output,'utf8')>opts.maxOutput
+      if (outputTruncated) output=Buffer.from(output,'utf8').subarray(0,opts.maxOutput).toString('utf8')+'\n\n[Output truncated.]'
+      return {title:String(a.pattern),output,metadata:{search:{pattern:String(a.pattern),path:base,discoveredFiles:result.matches.map(match=>match.path),symbols:[],include,engine:result.engine,matches:result.matches.length,totalMatches:result.totalMatches,offset:Number(a.offset)||0,limit:Number(a.maxResults)||DEFAULT_SEARCH_RESULTS,truncated:result.truncated,nextOffset:result.truncated?(Number(a.offset)||0)+result.matches.length:undefined,outputTruncated}}}
     }
   }
   const glob: ToolDefinition = {
@@ -382,8 +377,9 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
       const files=result.files.map(file=>path.relative(c.cwd,file)||path.basename(file))
       let output=files.length ? files.join('\n') : 'No matches'
       if (result.truncated) output += `\n\n[Results truncated. Use offset to continue.]`
-      if (Buffer.byteLength(output,'utf8')>opts.maxOutput) output=Buffer.from(output,'utf8').subarray(0,opts.maxOutput).toString('utf8')+'\n\n[Output truncated.]'
-      return {title:String(a.pattern),output,metadata:{glob:{pattern:String(a.pattern),path:base,discoveredFiles:result.files,engine:result.engine,files:result.files.length,totalFiles:result.totalFiles,offset:Number(a.offset)||0,limit:Number(a.maxResults)||DEFAULT_GLOB_RESULTS,truncated:result.truncated,nextOffset:result.truncated?(Number(a.offset)||0)+result.files.length:undefined}}}
+      const outputTruncated=Buffer.byteLength(output,'utf8')>opts.maxOutput
+      if (outputTruncated) output=Buffer.from(output,'utf8').subarray(0,opts.maxOutput).toString('utf8')+'\n\n[Output truncated.]'
+      return {title:String(a.pattern),output,metadata:{glob:{pattern:String(a.pattern),path:base,discoveredFiles:result.files,engine:result.engine,files:result.files.length,totalFiles:result.totalFiles,offset:Number(a.offset)||0,limit:Number(a.maxResults)||DEFAULT_GLOB_RESULTS,truncated:result.truncated,nextOffset:result.truncated?(Number(a.offset)||0)+result.files.length:undefined,outputTruncated}}}
     }
   }
   const taskManager = new TaskManager()
@@ -398,7 +394,7 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
       if(!command) throw new Error('bash command must not be empty')
       const explicitBackground=Boolean(a.run_in_background)
       const timeout=Number.isFinite(Number(a.timeout))&&Number(a.timeout)>=0 ? Math.floor(Number(a.timeout)) : opts.timeout
-      const handle=await startManagedShell(taskManager,{shell:process.env.SHELL||'sh',command,cwd:c.cwd,timeout:explicitBackground?0:timeout,maxPreviewBytes:opts.maxOutput,outputLimitBytes:64*1024*1024,autoBackgroundMs:explicitBackground?undefined:(Number.isFinite(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS)) ? Math.max(1,Math.floor(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS))) : 15_000),abort:c.abort,detached:true,parentSessionId:c.sessionID,scopePaths:c.scopePaths,background:explicitBackground})
+      const handle=await startManagedShell(taskManager,{shell:process.env.SHELL||'sh',command,cwd:c.cwd,timeout:explicitBackground?0:timeout,maxPreviewBytes:opts.maxOutput,outputLimitBytes:64*1024*1024,autoBackgroundMs:explicitBackground?undefined:(Number.isFinite(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS)) ? Math.max(1,Math.floor(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS))) : 15_000),abort:c.abort,detached:true,parentSessionId:c.sessionID,parentTaskId:c.taskId,parentTurnId:c.turnId,scopePaths:c.scopePaths,background:explicitBackground})
       if(explicitBackground){
         await handle.background()
         const current=await taskManager.get(handle.task.id)
@@ -428,7 +424,7 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
       const analysis=analyzeGitArgs(args)
       if(analysis.destructive) throw new Error(`Potentially destructive git command blocked: ${analysis.summary}. Arguments: ${args.join(' ')}`)
       const command=['git',...args].map(x=>shellQuote(String(x))).join(' ')
-      const handle=await startManagedShell(taskManager,{shell:process.env.SHELL||'sh',command,cwd:c.cwd,timeout:opts.timeout,maxPreviewBytes:opts.maxOutput,outputLimitBytes:64*1024*1024,autoBackgroundMs:(Number.isFinite(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS)) ? Math.max(1,Math.floor(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS))) : 15_000),abort:c.abort,detached:true,parentSessionId:c.sessionID,scopePaths:c.scopePaths})
+      const handle=await startManagedShell(taskManager,{shell:process.env.SHELL||'sh',command,cwd:c.cwd,timeout:opts.timeout,maxPreviewBytes:opts.maxOutput,outputLimitBytes:64*1024*1024,autoBackgroundMs:(Number.isFinite(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS)) ? Math.max(1,Math.floor(Number(process.env.TERMAGENT_SHELL_AUTO_BACKGROUND_MS))) : 15_000),abort:c.abort,detached:true,parentSessionId:c.sessionID,parentTaskId:c.taskId,parentTurnId:c.turnId,scopePaths:c.scopePaths})
       const result=await handle.result
       return {title:`git ${analysis.operation}`,output:`${result.backgrounded?`Git command moved to background as task ${handle.task.id}.`:`git ${analysis.operation} ${result.termination}.`}${result.outputPreview?`\n${shellPreview(result.outputPreview)}`:''}`,metadata:{git:{...analysis,taskId:handle.task.id,status:result.termination,exitCode:result.code,signal:result.signal,outputPath:result.outputPath,outputBytes:result.outputBytes,outputTruncated:result.outputTruncated,background:result.backgrounded}}}
     }
@@ -446,9 +442,11 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
       const maxPaths=Math.min(800,Math.max(32,Math.ceil(tokens/24)))
       const output= formatRepositoryMap(map,maxPaths,tokens,{focusFiles:Array.isArray(a.focusFiles)?a.focusFiles.map(String):[],focusSymbols:Array.isArray(a.focusSymbols)?a.focusSymbols.map(String):[]})
       const maxOutputBytes=Math.min(256*1024,Math.max(opts.maxOutput,tokens*5))
-      return {title:'Repository map',output:output.slice(0,maxOutputBytes),metadata:{repositoryMap:{files:map.files.map(file=>path.resolve(c.cwd,file.path)),symbols:map.files.flatMap(file=>file.symbols.map(symbol=>symbol.name)).slice(0,512),contextWindow,mapTokens:tokens,truncated:Buffer.byteLength(output,'utf8')>maxOutputBytes}}}
+      const outputTruncated=Buffer.byteLength(output,'utf8')>maxOutputBytes
+      return {title:'Repository map',output:output.slice(0,maxOutputBytes),metadata:{repositoryMap:{files:map.files.map(file=>path.resolve(c.cwd,file.path)),symbols:map.files.flatMap(file=>file.symbols.map(symbol=>symbol.name)).slice(0,512),contextWindow,mapTokens:tokens,truncated:outputTruncated,outputTruncated}}}
     }
   }
   const applyPatch = applyPatchTool()
-  return [read,write,edit,applyPatch,grep,glob,bash,git,repoMap]
+  const webTools = createWebTools()
+  return [read,write,edit,applyPatch,grep,glob,bash,git,repoMap,...webTools,...createLspNavigationTools()]
 }

@@ -544,12 +544,3 @@ code { font-family: var(--mono); font-size: .87em; padding: .14em .42em; border-
   .dot[data-s="running"]::after, .caret { animation: none; }
   .spin { animation: none; }
 }
-: "head" "main"; }
-  .is-focus .inspector { display: none; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; transition-delay: 0s !important; }
-  .dot[data-s="running"]::after, .caret { animation: none; }
-  .spin { animation: none; }
-}

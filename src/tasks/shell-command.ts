@@ -33,6 +33,8 @@ export interface ManagedShellOptions {
   abort?:AbortSignal
   detached?:boolean
   parentSessionId?:string
+  parentTaskId?:string
+  parentTurnId?:string
   scopePaths?:string[]
   background?:boolean
   coordinated?:boolean
@@ -131,7 +133,7 @@ export interface ManagedShellHandle {
 }
 
 export async function startManagedShell(manager:TaskManager,options:ManagedShellOptions,existingTask?:TaskRecord):Promise<ManagedShellHandle> {
-  const task=existingTask || await manager.createShell(options.command,options.cwd,options.parentSessionId,options.scopePaths,{background:options.background,coordinated:options.coordinated,timeoutMs:options.timeout})
+  const task=existingTask || await manager.createShell(options.command,options.cwd,options.parentSessionId,options.scopePaths,{background:options.background,coordinated:options.coordinated,timeoutMs:options.timeout,parentTaskId:options.parentTaskId,parentTurnId:options.parentTurnId})
   const shellMayLeaveBackgroundChildren = hasShellBackgroundOperator(options.command)
   if (task.timeoutMs !== options.timeout) { await manager.update(task.id,{timeoutMs:options.timeout}) }
   const outputPath=task.outputPath || manager.outputPath(task.id)

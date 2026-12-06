@@ -72,7 +72,7 @@ export function explorationActionSignature(action: ToolLoopAction): string {
   return crypto.createHash('sha256').update(canonical).digest('hex')
 }
 
-const MAX_SEMANTIC_INTERVENTION_THRESHOLD = 12
+const MAX_SEMANTIC_INTERVENTION_THRESHOLD = 32
 
 export class ToolLoopGuard {
   private lastSignature: string | undefined
@@ -92,24 +92,24 @@ export class ToolLoopGuard {
   private readonly readOnlyRoundThreshold: number
 
   constructor(options: ToolLoopGuardOptions = {}) {
-    this.repeatThreshold = Math.max(2, Number.isSafeInteger(options.repeatThreshold) ? Number(options.repeatThreshold) : 3)
+    this.repeatThreshold = Math.max(2, Number.isSafeInteger(options.repeatThreshold) ? Number(options.repeatThreshold) : 32)
     this.writeOnlyRoundThreshold = Math.max(
       2,
-      Number.isSafeInteger(options.writeOnlyRoundThreshold) ? Number(options.writeOnlyRoundThreshold) : 3,
+      Number.isSafeInteger(options.writeOnlyRoundThreshold) ? Number(options.writeOnlyRoundThreshold) : Number.MAX_SAFE_INTEGER,
     )
     this.semanticRepeatThreshold = Math.min(
       MAX_SEMANTIC_INTERVENTION_THRESHOLD,
-      Math.max(2, Number.isSafeInteger(options.semanticRepeatThreshold) ? Number(options.semanticRepeatThreshold) : 3),
+      Math.max(2, Number.isSafeInteger(options.semanticRepeatThreshold) ? Number(options.semanticRepeatThreshold) : 32),
     )
     this.semanticNudgeThreshold = Math.min(
       this.semanticRepeatThreshold,
-      Math.max(1, Number.isSafeInteger(options.semanticNudgeThreshold) ? Number(options.semanticNudgeThreshold) : 1),
+      Math.max(1, Number.isSafeInteger(options.semanticNudgeThreshold) ? Number(options.semanticNudgeThreshold) : 8),
     )
     this.semanticConstrainThreshold = Math.min(
       this.semanticRepeatThreshold,
-      Math.max(this.semanticNudgeThreshold, Number.isSafeInteger(options.semanticConstrainThreshold) ? Number(options.semanticConstrainThreshold) : 2),
+      Math.max(this.semanticNudgeThreshold, Number.isSafeInteger(options.semanticConstrainThreshold) ? Number(options.semanticConstrainThreshold) : 16),
     )
-    this.readOnlyRoundThreshold = Math.max(2, Number.isSafeInteger(options.readOnlyRoundThreshold) ? Number(options.readOnlyRoundThreshold) : 32)
+    this.readOnlyRoundThreshold = Math.max(2, Number.isSafeInteger(options.readOnlyRoundThreshold) ? Number(options.readOnlyRoundThreshold) : Number.MAX_SAFE_INTEGER)
   }
 
   check(toolName: string, input: unknown, scope?: ToolExecutionScope): ToolLoopCheck {

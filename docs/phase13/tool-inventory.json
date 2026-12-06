@@ -230,17 +230,22 @@
       "name": "task_status",
       "source": "src/tools/background.ts",
       "schema": {
-        "id": "string|required"
+        "id": "string|optional; selects one task",
+        "all_children": "boolean|optional; enumerate direct children in the current parent scope",
+        "include_previous_turns": "boolean|optional; default false; only with all_children",
+        "block": "boolean|optional; concurrently wait for selected child tasks",
+        "timeout": "number 0-120000 ms|optional; default 30000",
+        "limit": "integer 1-100|optional; default 40 for all_children"
       },
-      "output": "curated durable task state with lifecycle/termination metadata, parent/child linkage, result/error, and output reference",
+      "output": "single durable task projection, or a bounded direct-child status/result summary with queued/running/completed/failed/cancelled/timed_out states",
       "permission": "PermissionGate via risk=read",
       "cancellation": "n/a",
-      "concurrency": "read-only durable task lookup",
-      "persistence": "reads durable TaskManager state without loading raw output",
+      "concurrency": "read-only task lookup; optional concurrent bounded child waits; timeout never cancels workers",
+      "persistence": "reads existing TaskManager records; non-empty child reconciliation is appended to the parent SessionStore as task.reconciliation / session.task.reconciled",
       "contextCost": "bounded task status plus deliberate output retrieval rather than full durable output injection",
       "severity": "medium",
-      "gap": "No raw output is returned unless task_output is explicitly requested.",
-      "designNotes": "TaskOutputTool; task_status/process-query mechanisms"
+      "gap": "Hard runtime completion barrier and semantic paraphrase/no-progress detection remain open. Exact/formatting-normalized child duplicate admission and changed-cause retry gating now live in TaskManager. Full task logs remain available only through explicit task_output.",
+      "designNotes": "OpenClaude TaskOutputTool bounded wait contract; OpenCode resumable child-session identity and background completion reporting"
     },
     {
       "id": "task.task_cancel",
@@ -269,16 +274,17 @@
         "prompt": "string|required",
         "description": "string|optional",
         "task_id": "string|optional",
-        "scope_paths": "string[]|optional"
+        "scope_paths": "string[]|optional",
+        "retry_reason": "string 12-500|optional; explain a materially changed cause before retrying equivalent terminal work"
       },
       "output": "durable task id + worker pid; compact completion notification to parent",
       "permission": "child policy derived from parent gate; recursive task/meta tools narrowed by default",
       "cancellation": "TaskManager cancel",
-      "concurrency": "durable task lifecycle",
+      "concurrency": "durable TaskManager launch admission; equivalent active tasks rejected; equivalent terminal retries require a new changed-cause explanation",
       "persistence": "TaskRecord + child SessionStore session + task event log + output file",
       "contextCost": "launch acknowledgement plus compact completion notification; child transcript remains outside parent context",
       "severity": "medium",
-      "gap": "Detailed child transcript is available only through explicit child-session/task-output retrieval.",
+      "gap": "Detailed child transcript is available only through explicit child-session/task-output retrieval; semantic paraphrase/no-progress detection and hard parent completion gating remain open.",
       "designNotes": "AgentTool/forked agent + task output; task + background job"
     },
     {
@@ -289,16 +295,19 @@
       "schema": {
         "tasks": "2-4 objects|required",
         "prompt": "string|required per task",
-        "paths": "string[]|required per task"
+        "paths": "string[]|required per task",
+        "wait_for_completion": "boolean|optional; default false",
+        "timeout_ms": "number 0-120000|optional; default 30000",
+        "retry_reason": "string 12-500|optional per task; explain a materially changed cause before retrying equivalent terminal work"
       },
-      "output": "list of durable task ids with explicit non-overlapping scopes",
+      "output": "non-blocking launch acknowledgement by default; optional aggregate child outcomes with bounded result previews and output references",
       "permission": "PermissionGate via risk=shell",
       "cancellation": "per-task task_cancel",
-      "concurrency": "explicit 2-4 cap + non-overlap path checks + session lock",
+      "concurrency": "explicit 2-4 cap + declared non-overlap path checks + parent session lock + TaskManager fingerprint duplicate admission; failed batch cancels earlier started children",
       "persistence": "TaskManager records + worker output",
       "contextCost": "small launch result",
       "severity": "intentional",
-      "gap": "Parallel wrapper remains a TermAgent-specific bounded launcher; result retrieval converges on task_status/task_output.",
+      "gap": "Aggregate waiting covers one parallel launch batch; exact/normalized duplicates are rejected and failed batches roll back started children. Semantic paraphrase detection and parent decision/finalization gating remain open.",
       "designNotes": "parallel agent/fork support; multiple task tool calls + background jobs"
     },
     {
@@ -312,12 +321,13 @@
         "task_id": "string|optional",
         "background": "boolean|optional",
         "scope_paths": "string[]|optional",
-        "context": "string|optional"
+        "context": "string|optional",
+        "retry_reason": "string 12-500|optional; explain a materially changed cause before launching equivalent terminal work again"
       },
       "output": "compact task result with durable task/child-session metadata; background returns immediately",
       "permission": "child policy derived from parent gate and persisted into the child task",
       "cancellation": "foreground wait propagates parent abort to the child task; detached background work remains independently cancellable through task_cancel",
-      "concurrency": "worker-owned child session; background tasks may run concurrently subject to scope conflict rules",
+      "concurrency": "worker-owned child session; TaskManager rejects equivalent active work and gates terminal retries; task_id resumes the existing child session",
       "persistence": "durable TaskRecord + child SessionStore + task event log + output file",
       "contextCost": "foreground returns bounded child result; background returns launch acknowledgement and later compact parent notification",
       "severity": "high",
@@ -414,7 +424,7 @@
         "name": "string|required"
       },
       "output": "bounded SKILL.md body + base directory + sampled resource references + digest metadata",
-      "permission": "risk=read + skill security/revocation checks",
+      "permission": "risk=read + skill invocation, path, digest and revocation checks",
       "cancellation": "not explicitly cancellable",
       "concurrency": "read-only",
       "persistence": "skill.load event plus machine-state loadedSkills identity/digest",
@@ -432,7 +442,7 @@
         "name": "string|required"
       },
       "output": "bounded SKILL.md body + base directory + sampled resource references + digest metadata",
-      "permission": "risk=read + skill security/revocation checks",
+      "permission": "risk=read + skill invocation, path, digest and revocation checks",
       "cancellation": "not explicitly cancellable",
       "concurrency": "read-only",
       "persistence": "skill.load event plus machine-state loadedSkills identity/digest",
@@ -485,11 +495,11 @@
       "output": "flattened text from MCP content blocks + metadata",
       "permission": "canonical permission action/resource policy through shared registry gate",
       "cancellation": "context AbortSignal reaches registry, while MCP JSON-RPC transport remains responsible for transport-level cancellation",
-      "concurrency": "normalized from read-only default; registry exposes concurrency metadata",
+      "concurrency": "external MCP operations are conservatively classified as write/unsafe; registry exposes concurrency metadata",
       "persistence": "tool.call lifecycle retains kind= mcp and server provenance",
       "contextCost": "stable definitions cached; selected MCP schemas are budget-bounded with other tools",
       "severity": "high",
-      "gap": "MCP client transport remains intentionally lightweight and does not yet expose reference structured content blocks as a first-class result type.",
+      "gap": "D28 adds stdio and Streamable HTTP, modern/legacy negotiation, bounded request handling, tool-list pagination/refresh and lifecycle management. Structured content remains flattened for the existing tool output contract; OAuth, legacy HTTP+SSE transport, resources/prompts and broader protocol extensions remain deferred.",
       "designNotes": "MCP tool client/registry; MCP catalog + tool registry"
     },
     {
@@ -747,20 +757,68 @@
       "designNotes": "runtime component; V2 edit/file-mutation code explicitly leaves LSP diagnostics integration as future work; no core lsp tool exists at selected ref"
     },
     {
+      "id": "builtin.web_fetch",
+      "kind": "builtin-tool",
+      "name": "web_fetch",
+      "source": "Phase 16B built-in implementation",
+      "schema": "see src/tools/web.ts and docs/protocol/WEB-TOOLS.md",
+      "output": "bounded and sanitized textual/Markdown result plus structured metadata",
+      "permission": "network; forced explicit approval; deny mode blocks without matching allow rule",
+      "cancellation": "AbortSignal and bounded request timeout",
+      "concurrency": "read-only network tool; concurrency safe",
+      "persistence": "existing ToolOutputStore retains oversized output",
+      "contextCost": "fetch maximum 2 MiB; oversized output is projected as a bounded reference",
+      "severity": "implemented; live provider and physical device acceptance open",
+      "gap": "public HTTP(S) only; no private networks, cookies, proxy, JS rendering or binary downloads",
+      "designNotes": "reuses builtinTools, ToolRegistry, PermissionGate and ToolOutputStore; see docs/protocol/WEB-TOOLS.md"
+    },
+    {
+      "id": "builtin.web_search",
+      "kind": "builtin-tool",
+      "name": "web_search",
+      "source": "Phase 16B built-in implementation",
+      "schema": "see src/tools/web.ts; registered only when Exa, SearXNG or generic JSON provider is configured",
+      "output": "maximum 10 normalized title/URL/snippet/score hits; source metadata retained",
+      "permission": "network; forced explicit approval; deny mode blocks without matching allow rule",
+      "cancellation": "AbortSignal and bounded request timeout",
+      "concurrency": "read-only network tool; concurrency safe",
+      "persistence": "existing ToolOutputStore retains oversized output",
+      "contextCost": "maximum 10 hits, 256 KiB provider response and bounded source snippets",
+      "severity": "implemented; live provider and physical device acceptance open",
+      "gap": "search requires a configured backend and explicit network approval; no silent paid-provider activation",
+      "designNotes": "reuses builtinTools, ToolRegistry, PermissionGate and ToolOutputStore; see docs/protocol/WEB-TOOLS.md"
+    },
+    {
+      "id": "builtin.web_research",
+      "kind": "builtin-tool",
+      "name": "web_research",
+      "source": "Phase 16B.2 composite built-in implementation",
+      "schema": "query, optional domain filters/result limit, and 1\u201310 explicit fetch URLs; see src/tools/web.ts and docs/protocol/WEB-TOOLS.md",
+      "output": "combined normalized search hits and bounded fetched page content with per-page metadata",
+      "permission": "single forced network approval listing the search destination and every requested URL",
+      "cancellation": "shared AbortSignal with per-request bounded timeout",
+      "concurrency": "read-only network composite; fetches within one call execute concurrently",
+      "persistence": "existing ToolOutputStore retains oversized composite output",
+      "contextCost": "search limited to 10 hits; each fetched page uses existing bounded bytes and character paging",
+      "severity": "host implementation complete; live provider/device acceptance open",
+      "gap": "requires configured search provider; fetches retain public HTTP(S)-only restrictions",
+      "designNotes": "composes existing web_search normalization and web_fetch SSRF-safe fetch path under one ToolRegistry call and one network permission request"
+    },
+    {
       "id": "capability.web",
       "kind": "capability-evaluation",
       "name": "webfetch/websearch",
       "source": "internal capability review",
-      "schema": "bounded web fetch/search request schemas",
-      "output": "not enabled by default",
-      "permission": "not applicable",
-      "cancellation": "not applicable",
-      "concurrency": "not applicable",
-      "persistence": "not applicable",
-      "contextCost": "intentionally excluded from base builtin context",
-      "severity": "intentional",
-      "gap": "Network-heavy tools are not introduced into TermAgent builtins. External/MCP/plugin providers may supply network tools explicitly; default Termux path remains offline-friendly.",
-      "designNotes": "WebSearchTool/WebFetchTool patterns; runtime component/tool/webfetch.ts + runtime component/tool/websearch.ts"
+      "schema": "web_fetch(url, max_bytes?, format?) and configured web_search(query, limit?, allowed_domains?, blocked_domains?)",
+      "output": "bounded textual/Markdown page and normalized search hits; oversized fetch output uses existing ToolOutputStore context references",
+      "permission": "network action; forced explicit approval even in auto mode; deny mode blocks absent a matching explicit allow rule",
+      "cancellation": "AbortSignal propagated to DNS/search/fetch requests and bounded timeouts",
+      "concurrency": "read-only network tools marked concurrency safe",
+      "persistence": "no new web store; oversized results use existing ToolOutputStore",
+      "contextCost": "search capped at 10 results; fetch capped at 2 MiB and uses existing managed-output projection",
+      "severity": "implemented; external/device acceptance open",
+      "gap": "No authenticated/private fetch, proxy forwarding, JavaScript rendering, or binary/PDF/image download in Phase 16B. Search providers: Exa, SearXNG and generic JSON endpoint.",
+      "designNotes": "src/tools/web.ts, registered by src/tools/builtin.ts; reuses ToolRegistry, PermissionGate and ToolOutputStore; see docs/protocol/WEB-TOOLS.md and Phase 16B upstream research."
     },
     {
       "id": "capability.notebook",

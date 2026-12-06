@@ -56,10 +56,29 @@ export function explorationInterventionMessage(
   actions: readonly ToolLoopAction[],
   snapshot: ExplorationStateSnapshot,
   count: number,
+  context: { mode?: string; workflowPhase?: string } = {},
 ): string {
   const tracked = actions.filter(action => EXPLORATION_TOOLS.has(action.toolName))
   const subjects = tracked.slice(0, 4).map(action => actionDescription(action))
   const subjectText = subjects.length ? subjects.join('; ') : 'the previous exploration action'
+  const implementationInProgress = context.mode === 'build' && context.workflowPhase !== 'planning'
+
+  if (intervention === 'nudge' && implementationInProgress) {
+    return [
+      'BUILD-MODE STRATEGY NUDGE:',
+      `Inspection round ${count} added no new evidence (${subjectText}).`,
+      'Do not broaden discovery or map the repository. Continue from the current conversation, prior tool results, shell output, and known files.',
+      'Proceed with the next concrete implementation or verification step. Read or search only the specific uncertainty that blocks that step.',
+    ].join('\n')
+  }
+
+  if (intervention === 'constrain' && implementationInProgress) {
+    return [
+      'BUILD-MODE INSPECTION CONSTRAINT:',
+      `This repeated inspection added no new evidence and is constrained: ${subjectText}.`,
+      'Reuse the evidence already collected and continue the implementation or verification. Do not start broad repository discovery; inspect a different, narrowly scoped range only when necessary.',
+    ].join('\n')
+  }
 
   if (intervention === 'nudge') {
     return [

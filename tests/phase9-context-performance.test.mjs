@@ -9,6 +9,7 @@ import {
   allocateContextSections,
   boundToolSchemas,
   estimateMessagesTokens,
+  accountContext,
   estimateTokens,
   truncateAroundTokenBudget,
 } from '../dist/context/budget.js'
@@ -268,7 +269,8 @@ test('phase 9: discovered skill descriptors are counted inside the provider requ
       const budget = createContextBudget({ maxContextTokens: 3500, maxOutputTokens: 500 })
       assert.ok(requestTokens <= budget.usableTokens, `request ${requestTokens} > usable ${budget.usableTokens}`)
       const system = request.messages.find(m => m.role === 'system')?.content || ''
-      assert.match(system, /Relevant skills \(descriptors only\)/)
+      assert.match(system, /Available skills \(likely matches first; descriptors only\)/)
+      assert.ok(accountContext(request.messages, request.tools).skillDescriptors > 0)
       assert.match(system, /deployment-\d+/)
       assert.doesNotMatch(system, /Deploy the application and verify the release result\./)
     })

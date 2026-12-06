@@ -1,21 +1,27 @@
 import process from 'node:process'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { promises as fs } from 'node:fs'
 import readline from 'node:readline/promises'
 import { loadConfig, resolveProviderConfig, saveUIPreferences } from '../config/config.js'
 import { loadInstructions } from '../context/instructions.js'
 import { migrateLegacyState } from '../migration.js'
 import { buildRepositoryMap, formatRepositoryMap, invalidateRepositoryCache } from '../context/repository.js'
-import { retrieveContext } from '../context/retrieval.js'
+import { retrieveContext, retrievalSessionEvidenceFromMachineState } from '../context/retrieval.js'
 import { compactMessages } from '../agent/compaction.js'
 import { accountContext, createContextBudget, deriveRepositoryContextBudget, estimateMessagesTokens } from '../context/budget.js'
 import { contextLimitsFor, repositoryBudgetFor } from '../context/runtime-budget.js'
 import { projectionHash } from '../context/state.js'
-import { createProvider } from '../providers/registry.js'
+import { createProvider, getProviderDescriptor, listProviderAdapters, listProviderDescriptorCatalog } from '../providers/registry.js'
+import { getPublicProviderCatalog } from '../providers/public-catalog.js'
 import { aggregateProviderUsageEvents, latestProviderUsageFromEvents, type ProviderUsageReport } from '../providers/types.js'
-import { ProviderRouter } from '../providers/router.js'
-import { resolveProviderTarget } from '../providers/selection.js'
-import { listProviderProfiles, removeProviderProfile, saveProviderProfile, setActiveProviderProfile, useEnvironmentProvider, type ProviderProfileDraft } from '../providers/manager.js'
+import { createProviderRouteAuthority } from '../providers/authority.js'
+import { listAwsCliProfiles } from '../providers/aws-bedrock-identity.js'
+import { requireProviderTarget, resolveProviderTargetConfig } from '../providers/selection.js'
+import { activateProviderCredentialAccount, getProviderConfigPath, listProviderProfiles, removeProviderProfile, saveProviderProfile, setActiveProviderProfile, useEnvironmentProvider, type ProviderProfileDraft } from '../providers/manager.js'
+import { createProviderCredentialService, type ProviderCredentialActor } from '../providers/credentials.js'
+import { createProviderOAuthManager } from '../providers/oauth.js'
+import { createProviderCommandAuthManager } from '../providers/command-auth.js'
 import { SessionStore } from '../session/store.js'
 import { PermissionGate } from '../tools/permissions.js'
 import { ToolRegistry } from '../tools/registry.js'
@@ -25,7 +31,7 @@ import { questionTool } from '../tools/question.js'
 import { backgroundTool, taskStatusTool, taskCancelTool, backgroundAgentTool } from '../tools/background.js'
 import { TaskManager } from '../tasks/manager.js'
 import { loadPlugins } from '../plugins/loader.js'
-import { connectMCP } from '../mcp/client.js'
+import { MCPManager } from '../mcp/manager.js'
 import { renderGitDiff } from '../diff/render.js'
 import { searchHistory, formatHistory, userPromptHistory } from './history.js'
 import { editExternally, exportConversation, markdownConversation } from './external-editor.js'
@@ -33,7 +39,11 @@ import { PromptQueueStore } from './prompt-queue.js'
 import { SessionPromptQueue, type QueuedPrompt } from '../session/prompt-queue.js'
 import { formatTaskDetail, formatTaskList } from '../tasks/format.js'
 import { Agent } from '../agent/agent.js'
-import { loadSkill } from '../skills/invoker.js'
+import { createWorkspaceLspRuntime } from '../lsp/runtime.js'
+import { loadSkill, renderSkillInvocationContent } from '../skills/invoker.js'
+import { parseSkillArguments } from '../skills/arguments.js'
+import { skillTools } from '../tools/skills.js'
+import { loadSkillCommands, RESERVED_SKILL_COMMAND_NAMES } from '../skills/commands.js'
 import { doctor } from '../doctor.js'
 import { verifyTool } from '../tools/verify.js'
 import { agentModeTool } from '../tools/agent-mode.js'
@@ -51,7 +61,9 @@ import { PluginHookManager } from '../plugins/hooks.js'
 import { reconcilePluginStateOnStartup } from '../plugins/reconcile.js'
 import { autoUpdatePluginsInBackground } from '../plugins/updates.js'
 import { interpolateCommandTemplate } from '../agent/interpolation.js'
-import { PromptEditor, defaultCompletionItems, defaultCompletions, type EditorShortcut } from './input.js'
+import { PromptEditor, defaultCompletionItems, defaultCompletions, type CompletionItem, type EditorShortcut } from './input.js'
+import { connectProviderProfile, listProviderConnectProfiles, providerConnectMethodLabel, resolveProviderConnectMethod, type ProviderConnectMethod } from './provider-connect.js'
+import type { ProviderProfileCatalog, ProviderProfileWrite } from '../protocol/api.js'
 import { TerminalUI } from './ui.js'
 import { listThemes, loadThemeCatalog, THEMES } from '../design-system/theme.js'
 import { renderEffectPickerRows } from '../design-system/effects.js'
@@ -75,6 +87,7 @@ export async function start(cwd=process.cwd(),resume?:string){
  const existingServer=await waitForExistingServerOwner(cwd)
  if(existingServer) return await startDaemonClient(cwd,resume,existingServer)
  let daemonOwner
+ let lspRuntime: Awaited<ReturnType<typeof createWorkspaceLspRuntime>> | undefined
  try{
    daemonOwner=await acquireDaemonOwner(cwd,{mode:'terminal'})
  }catch(error){
@@ -84,35 +97,31 @@ export async function start(cwd=process.cwd(),resume?:string){
  }
  try {
  try { await migrateLegacyState(cwd) } catch (migrationError) { console.warn(`startup migration: ${(migrationError as Error).message}`) }
- const cfg=await loadConfig(cwd); const themeCatalog=await loadThemeCatalog(cwd); const store=new SessionStore(); const tasks=new TaskManager(); await tasks.recover(); const activeTaskSessions=new Set((await tasks.list()).filter(task=>task.status==='running'&&task.pid&&typeof task.cwd==='string'&&path.resolve(task.cwd)===path.resolve(cwd)).flatMap(task=>[task.childSessionId,task.sessionId].filter((id):id is string=>Boolean(id)))); await store.recoverOrphanedRuntimeState(cwd,daemonOwner.id,activeTaskSessions); let session:any; let messages:any[]=[]; let initialTodo:any[]=[]; let initialUsage:ProviderUsageReport|undefined
+ let cfg=await loadConfig(cwd); const themeCatalog=await loadThemeCatalog(cwd); const store=new SessionStore(); const tasks=new TaskManager(); tasks.setSessionStore(store); await tasks.recover(); const activeTaskSessions=new Set((await tasks.list()).filter(task=>task.status==='running'&&task.pid&&typeof task.cwd==='string'&&path.resolve(task.cwd)===path.resolve(cwd)).flatMap(task=>[task.childSessionId,task.sessionId].filter((id):id is string=>Boolean(id)))); await store.recoverOrphanedRuntimeState(cwd,daemonOwner.id,activeTaskSessions); let session:any; let messages:any[]=[]; let initialTodo:any[]=[]; let initialUsage:ProviderUsageReport|undefined
  if(resume){const loaded=await store.load(resume);session=loaded.meta;messages=loaded.messages;initialUsage=latestProviderUsageFromEvents(loaded.events);const latest=[...loaded.events].reverse().find((e:any)=>e.type==='todo');if(Array.isArray(latest?.data?.items))initialTodo=activeTodoItems(latest.data.items)}else session=await store.create(cwd,cfg.model)
  const gate=new PermissionGate(cfg.approvals, process.stdin, process.stdout, cfg.permissionRules || []); const registry=new ToolRegistry(gate)
  builtinTools({timeout:cfg.shellTimeoutMs,maxOutput:cfg.maxOutputBytes,toolOutputMaxLines:cfg.toolOutputMaxLines,toolOutputMaxBytes:cfg.toolOutputMaxBytes,toolOutputRetentionDays:cfg.toolOutputRetentionDays}).forEach(t=>registry.add(t)); registry.add(questionTool(store))
+ // A trusted provider plugin may define the OAuth descriptor needed while
+ // hydrating existing credential references, so load it before resolving the route.
+ await loadPlugins(cwd,registry,cfg.plugins||[],{trustedProviderPlugins:cfg.trustedProviderPlugins||[]})
+ cfg=await loadConfig(cwd)
+ lspRuntime=await createWorkspaceLspRuntime(cwd)
  let providerCfg:any=resolveProviderConfig(cfg); let provider:any=createProvider(providerCfg)
  let uiRef:TerminalUI|null=null
  registry.add(backgroundTool(tasks)); registry.add(taskStatusTool(tasks)); registry.add(taskCancelTool(tasks)); registry.add(verifyTool(cfg.shellTimeoutMs,cfg.maxOutputBytes,tasks))
  let agentMode='build'; let selectedCustom:any=undefined; const todoState:any[]=[...initialTodo]
  const clearCompletedTodoState=()=>{if(todoState.length && !todoState.some((item:any)=>item.status!=='done')){todoState.splice(0,todoState.length);uiRef?.setTodos(todoState)}}
  registry.add(agentModeTool(()=>agentMode,(m)=>{agentMode=m})); registry.add(todoTool(todoState,async items=>store.appendTodo(session.id,items),items=>uiRef?.setTodos(items)))
- const buildProvider=()=>{
-   const base=createProvider(providerCfg)
-   const fallbackProviders=(cfg.fallbackProviders||[]).map(name=>createProvider(resolveProviderConfig(cfg,name) as any))
-   const roleProviders:any={}
-   for(const [role,name] of Object.entries(cfg.routing||{})){if(typeof name==='string'&&name){const target=resolveProviderTarget(cfg,name);if(target)roleProviders[role]=[target]}}
-   const smart=cfg.smartRouting
-   if(smart?.enabled){
-     const simple=resolveProviderTarget(cfg,smart.simpleModel); const strong=resolveProviderTarget(cfg,smart.strongModel)
-     if(simple)roleProviders.simple=[simple]
-     if(strong)roleProviders.strong=[strong]
-   }
-   if(fallbackProviders.length||Object.keys(roleProviders).length||smart?.enabled) return new ProviderRouter([base,...fallbackProviders],(from,to,reason)=>uiRef?.system(`provider route: ${from} → ${to} (${reason.slice(0,160)})`,'warn'),roleProviders,smart)
-   return base
- }
+ const buildProvider=()=>createProviderRouteAuthority(
+   cfg,
+   createProvider(providerCfg),
+   (from,to,reason)=>uiRef?.system(`provider route: ${from} → ${to} (${reason.slice(0,160)})`,'warn'),
+ )
  provider=buildProvider()
  const applyProviderTarget=(target:string)=>{
-   const next=resolveProviderTarget(cfg,target)
+   const next=resolveProviderTargetConfig(cfg,target)
    if(!next) throw new Error(`Unknown configured model/provider: ${target}`)
-   providerCfg=resolveProviderConfig(cfg,target) as any
+   providerCfg=next as any
    provider=buildProvider()
    registry.add(backgroundAgentTool(tasks,provider,provider.config,registry))
    registry.add(parallelAgentTool(tasks,provider,provider.config||providerCfg,registry))
@@ -121,7 +130,103 @@ export async function start(cwd=process.cwd(),resume?:string){
    return provider
  }
  registry.add(backgroundAgentTool(tasks,provider,provider.config,registry)); registry.add(parallelAgentTool(tasks,provider,provider.config||providerCfg,registry)); registry.add(taskTool(provider,store,registry,tasks,provider.config))
- await loadPlugins(cwd,registry,cfg.plugins||[])
+ const reloadStandaloneProviderConfiguration=async()=>{
+   const nextCfg=await loadConfig(cwd)
+   const nextProviderCfg=resolveProviderConfig(nextCfg)
+   const nextProvider=createProviderRouteAuthority(
+     nextCfg,
+     createProvider(nextProviderCfg),
+     (from,to,reason)=>uiRef?.system(`provider route: ${from} → ${to} (${reason.slice(0,160)})`,'warn'),
+   )
+   cfg=nextCfg
+   providerCfg=nextProviderCfg
+   provider=nextProvider
+   registry.add(backgroundAgentTool(tasks,provider,provider.config,registry))
+   registry.add(parallelAgentTool(tasks,provider,provider.config||providerCfg,registry))
+   registry.add(taskTool(provider,store,registry,tasks,provider.config))
+   uiRef?.setModel(`${providerCfg.model}${providerCfg.variant?` [${providerCfg.variant}]`:''}`,providerCfg.provider||cfg.provider)
+ }
+ // The standalone TUI is the daemon owner, so it uses the same credential,
+ // OAuth, device-code and command-auth managers directly instead of going
+ // through an HTTP loopback or creating a second credential implementation.
+ const localCredentials=createProviderCredentialService()
+ const localActor:ProviderCredentialActor={type:'local'}
+ const localProviderOAuth=createProviderOAuthManager({
+   credentials:localCredentials,
+   getProfile:name=>cfg.providers?.[name],
+   onDeviceCodeComplete:async(profileName,account,actor)=>{
+     const owner=actor||localActor
+     try{
+       await activateProviderCredentialAccount(cwd,profileName,account.id,{actor:owner,recordAudit:false})
+       await localCredentials.recordActivation(account.id,owner)
+       await reloadStandaloneProviderConfiguration()
+     }catch(connectError){
+       await localCredentials.remove(account.id,owner).catch(()=>false)
+       throw connectError
+     }
+   },
+ })
+ const localProviderCommandAuth=createProviderCommandAuthManager({
+   credentials:localCredentials,
+   getProfile:name=>cfg.providers?.[name],
+   cwd,
+   onComplete:async(profileName,account,actor,descriptorId)=>{
+     try{
+       await activateProviderCredentialAccount(cwd,profileName,account.id,{actor,recordAudit:false,authMethod:'command',expectedDescriptorId:descriptorId})
+       await localCredentials.recordActivation(account.id,actor)
+       await reloadStandaloneProviderConfiguration()
+     }catch(connectError){
+       await localCredentials.remove(account.id,actor).catch(()=>false)
+       throw connectError
+     }
+   },
+ })
+ const localProviderCatalog=async():Promise<ProviderProfileCatalog>=>({
+   ...(await listProviderProfiles(cwd,cfg)),
+   adapters:listProviderAdapters(),
+   descriptors:listProviderDescriptorCatalog(),
+ })
+ const localProviderConnectClient={
+   async listAwsProfiles(){return {profiles:await listAwsCliProfiles()}},
+   async saveProviderProfile(input:ProviderProfileWrite,existingName?:string){
+     const configPath=await getProviderConfigPath(cwd)
+     let previous:Uint8Array|undefined
+     try{previous=await fs.readFile(configPath)}catch(readError){if(!readError||typeof readError!=='object'||(readError as {code?:string}).code!=='ENOENT')throw readError}
+     try{
+       await saveProviderProfile(cwd,input,existingName)
+       await reloadStandaloneProviderConfiguration()
+     }catch(saveError){
+       if(previous){await fs.writeFile(configPath,previous,{mode:0o600});if(process.platform!=='win32')await fs.chmod(configPath,0o600).catch(()=>undefined)}
+       else await fs.rm(configPath,{force:true}).catch(()=>undefined)
+       await reloadStandaloneProviderConfiguration().catch(()=>undefined)
+       throw saveError
+     }
+     return localProviderCatalog()
+   },
+   startProviderOAuth:(profileName:string)=>localProviderOAuth.start(profileName),
+   getProviderOAuthAttempt:(id:string)=>localProviderOAuth.status(id),
+   async completeProviderOAuth(id:string,redirectUrl:string){
+     const completed=await localProviderOAuth.complete(id,redirectUrl,localActor)
+     try{
+       await activateProviderCredentialAccount(cwd,completed.profileName,completed.account.id,{actor:localActor,recordAudit:false})
+       await localCredentials.recordActivation(completed.account.id,localActor)
+       await reloadStandaloneProviderConfiguration()
+       return {account:completed.account,...(await localProviderCatalog())}
+     }catch(connectError){
+       await localCredentials.remove(completed.account.id,localActor).catch(()=>false)
+       throw connectError
+     }
+   },
+   cancelProviderOAuth:(id:string)=>localProviderOAuth.cancel(id),
+   startProviderDeviceCode:(profileName:string)=>localProviderOAuth.startDeviceCode(profileName,localActor),
+   getProviderDeviceCodeAttempt:(id:string)=>localProviderOAuth.statusDeviceCode(id),
+   cancelProviderDeviceCode:(id:string)=>localProviderOAuth.cancelDeviceCode(id),
+   startProviderCommandAuth:(profileName:string)=>localProviderCommandAuth.start(profileName,localActor),
+   getProviderCommandAuthAttempt:(id:string)=>localProviderCommandAuth.status(id),
+   cancelProviderCommandAuth:(id:string)=>localProviderCommandAuth.cancel(id),
+   async requestProviderManageApproval(){throw new Error('The standalone terminal already owns provider-management access.')},
+   async approveProviderManageApproval(){throw new Error('Provider-management pairing approval is not used by the standalone terminal.')},
+ }
  try {
    const marketplaceReconcile = await reconcileMarketplaces()
    const pluginReconcile = await reconcilePluginStateOnStartup()
@@ -134,8 +239,10 @@ export async function start(cwd=process.cwd(),resume?:string){
  } catch (reconcileError) {
    console.warn(`startup plugin reconciliation failed: ${(reconcileError as Error).message}`)
  }
- const pluginComponents=await loadInstalledPluginComponents(); pluginComponents.errors.forEach(e=>output(`[plugin:${e.plugin}:${e.component}] ${e.error}`,'warn')); const hookManager=new PluginHookManager(pluginComponents.hooks,gate,(status)=>uiRef?.setStatus(status)); const mcp=await connectMCP({...cfg.mcp,...pluginComponents.mcpServers},cwd); mcp.tools.forEach(t=>registry.add(t))
- const instructions=await loadInstructions(cwd); const customAgents=[...(await loadCustomAgents(cwd)),...pluginComponents.agents]; const customCommands=[...(await loadCustomCommands(cwd)),...pluginComponents.commands]
+ const pluginComponents=await loadInstalledPluginComponents(); pluginComponents.errors.forEach(e=>output(`[plugin:${e.plugin}:${e.component}] ${e.error}`,'warn')); const hookManager=new PluginHookManager(pluginComponents.hooks,gate,(status)=>uiRef?.setStatus(status)); const mcp=new MCPManager({servers:{...cfg.mcp,...pluginComponents.mcpServers},cwd,registry,credentials:localCredentials}); await mcp.startAll()
+ const standaloneSkillBudget=contextLimitsFor(provider,cfg,'subagent')
+ skillTools(async(sessionID,event)=>{await store.append(sessionID,{type:`skill.${event.action}` as any,ts:Date.now(),data:event})},{maxBodyTokens:Math.min(48_000,Math.max(2_048,Math.floor(standaloneSkillBudget.contextWindow*0.14)))}).forEach(tool=>registry.add(tool))
+ const instructions=await loadInstructions(cwd); const customAgents=[...(await loadCustomAgents(cwd)),...pluginComponents.agents]; const baseCommands=[...(await loadCustomCommands(cwd)),...pluginComponents.commands]; const skillCommands=await loadSkillCommands(cwd,[...RESERVED_SKILL_COMMAND_NAMES,...baseCommands.map(command=>command.name)]); const customCommands=[...baseCommands,...skillCommands,...mcp.promptCommands([...baseCommands,...skillCommands].map(command=>command.name))]
  let repositoryMap=await buildRepositoryMap(cwd)
  const interactive=Boolean(process.stdin.isTTY&&process.stdout.isTTY)
  const promptStore=new PromptQueueStore(cwd)
@@ -161,7 +268,16 @@ export async function start(cwd=process.cwd(),resume?:string){
  // Upgrades are deliberately background-only: the current session keeps the
  // already-loaded component set and picks up installed versions after restart.
  autoUpdatePluginsInBackground({onProgress:(message)=>uiRef?.setStatus(message)})
- const commands=['help','model','models','variants','provider','agent','agents','commands','theme','effect','banner','animations','plugins','marketplace','marketplace-auto-update','skill','skill-registry','plan','build','explore','sessions','resume','fork','skills','doctor','permissions','context','compact','thinking','details','undo','redo','diff','repomap','history','editor','export','stash','queue','vim','tasks','task-log','checkpoints','checkpoint','restore','cancel','auto','clear','quit','exit']
+ const commands=[...new Set(['help','model','models','variants','provider','agent','agents','commands','theme','effect','banner','animations','plugins','marketplace','marketplace-auto-update','skill','skill-registry','plan','build','explore','sessions','resume','fork','skills','doctor','permissions','context','compact','thinking','details','undo','redo','diff','repomap','history','editor','export','stash','queue','vim','tasks','task-log','checkpoints','checkpoint','restore','cancel','auto','clear','quit','exit',...customCommands.map(command=>command.name)])]
+ let mcpCommandNames=new Set(customCommands.filter(command=>command.source==='mcp').map(command=>command.name))
+ mcp.onPromptCatalogChanged(()=>{
+   const fixed=customCommands.filter(command=>command.source!=='mcp')
+   const next=mcp.promptCommands(fixed.map(command=>command.name))
+   customCommands.splice(0,customCommands.length,...fixed,...next)
+   for(const name of mcpCommandNames){const index=commands.indexOf(name);if(index>=0)commands.splice(index,1)}
+   for(const command of next){if(!commands.includes(command.name))commands.push(command.name)}
+   mcpCommandNames=new Set(next.map(command=>command.name))
+ })
  const builtinAgentModes=['build','plan','explore'] as const
  let processingQueue=false
  const usageTelemetry:{latest?:ProviderUsageReport}={latest:initialUsage}
@@ -245,7 +361,10 @@ export async function start(cwd=process.cwd(),resume?:string){
  const historyFromMessages=messages.filter(m=>m.role==='user' && typeof m.content==='string').map(m=>m.content as string)
  const editor=new PromptEditor({
   prompt:'',secondaryPrompt:'',history:historyFromMessages,
-  completions:defaultCompletionItems(commands,customAgents.map(a=>a.name),cwd),
+  completions:defaultCompletionItems([
+    ...commands.filter(name => !customCommands.some(command => command.name === name)),
+    ...customCommands.map(command => ({ name: command.name, description: command.description, argumentHint: command.argumentHint })),
+  ],customAgents.map(a=>a.name),cwd),
   onChange:(value,cursor)=>ui?.setInput(value,cursor),
   onCompletion:(state, reason)=>{
     ui?.setCompletion(state)
@@ -267,6 +386,9 @@ export async function start(cwd=process.cwd(),resume?:string){
   onMouse:(event)=>{void ui?.handleMouse(event)},
   onShortcut:agentShortcut,
   keybinds: cfg.keybinds as any,
+  onEscape:()=>ui?.interruptActiveTurn() ?? false,
+  onOverlayKey:async key=>{ await ui?.handleInputOverlayKey(key) },
+  isOverlayActive:()=>Boolean(ui?.isInputOverlayActive()),
   onReadStateChange:(active)=>ui?.setEditorReading(active),
   isModalActive:()=>Boolean(ui?.isProviderManagerActive() || ui?.isPluginManagerActive() || ui?.isPermissionActive() || ui?.isQuestionActive() || ui?.isInspectorActive())
  })
@@ -367,9 +489,17 @@ export async function start(cwd=process.cwd(),resume?:string){
    ui?.clearConversation(); ui?.hydrate(messages); ui?.setContextUsage(estimateMessagesTokens(messages), contextLimitsFor(provider,cfg).contextWindow, true); await syncQueue(); output(`resumed ${id}`)
  }
  const requestQuestion=async(questions:any[],signal?:AbortSignal)=>ui?ui.requestQuestion(questions,signal):questions.map(()=>[])
- const selectRequestProvider=(custom:any)=>custom?.model ? (resolveProviderTarget(cfg,custom.model) || provider) : provider
+ const selectRequestProvider=(custom:any,userText:string,mode:string,explicitTarget?:string,autonomous=false)=>{
+   const enforcedAutonomous=Boolean(autonomous)&&Boolean(registry.get('todo'))&&Boolean(registry.get('verify_project'))
+   const role=enforcedAutonomous?'planning':mode==='plan'?'planning':mode==='build'?'building':mode
+   const target=explicitTarget||custom?.model
+   const explicitProvider=target
+     ? requireProviderTarget(cfg,String(target),explicitTarget?'custom command model':`custom agent ${String(custom?.name||'').trim()||'(unnamed)'}`)
+     : undefined
+   return provider.createExecution({role,userText,turnNumber:messages.length+1,explicitProvider})
+ }
  const turnCommands=new Set(['auto','skill'])
- const blockedWhileTurn=new Set(['resume','restore','fork','branch','checkpoint','compact','clear','undo','redo','provider','quit','exit'])
+ const blockedWhileTurn=new Set(['resume','restore','fork','branch','checkpoint','compact','clear','undo','redo','provider','connect','quit','exit'])
  const commandName=(input:string)=>input.slice(1).trim().split(/\s+/,1)[0]?.toLowerCase() || ''
  const isTurnInput=(input:string)=>{
    if(!input.trim()) return false
@@ -387,9 +517,97 @@ export async function start(cwd=process.cwd(),resume?:string){
  const syncQueue=async()=>{ ui?.setQueue(await runtimeQueue.list(session.id)); }
  await runtimeQueue.recoverStaleExecuting(session.id)
  await syncQueue()
+ const runStandaloneProviderConnect=async(args:string[])=>{
+   if(!interactive || !ui){output('Provider sign-in requires an interactive terminal. Run /connect in the TermAgent TUI.','warn');return}
+   const choices=listProviderConnectProfiles(await localProviderCatalog())
+   if(!choices.length){output('No saved provider profile has a supported interactive authentication method (OAuth, device code, trusted command, or supported cloud identity). Configure a provider profile and trusted descriptor first, then run /connect.','warn');return}
+   const choose=async(message:string,rows:CompletionItem[]):Promise<string|undefined>=>{
+     output(message)
+     editor.openRowPalette(rows,'palette')
+     const selected=await editor.read({cancelOnEscape:true})
+     if(selected.type!=='submit'){
+       editor.closeCommandPalette()
+       return undefined
+     }
+     return selected.value
+   }
+   let selectedProfile=args[0]?choices.find(choice=>choice.profile.name===args[0]):undefined
+   if(args[0]&&!selectedProfile)throw new Error(`No connectable provider profile named "${args[0]}" was found.`)
+   if(!selectedProfile){
+     const profileName=await choose('Choose a provider profile to connect:',choices.map(choice=>({
+       id:`provider:${choice.profile.name}`,
+       label:choice.profile.name,
+       value:choice.profile.name,
+       detail:`${choice.descriptorLabel} · ${choice.methods.join(', ')}`,
+       badge:choice.profile.authMethod&&choice.methods.includes(choice.profile.authMethod as ProviderConnectMethod)?'configured':'auth setup',
+     })))
+     if(!profileName)return
+     selectedProfile=choices.find(choice=>choice.profile.name===profileName)
+   }
+   if(!selectedProfile)return
+   if(args.length>2)throw new Error('Usage: /connect [profile] [oauth|device-code|command|cloud-identity]')
+   const explicitMethod=args[1]
+   let selectedMethod=explicitMethod&&selectedProfile.methods.includes(explicitMethod as ProviderConnectMethod)
+     ? explicitMethod as ProviderConnectMethod
+     : undefined
+   if(explicitMethod&&!selectedMethod)throw new Error(`Authentication method "${explicitMethod}" is not available for ${selectedProfile.profile.name}. Available: ${selectedProfile.methods.join(', ')}.`)
+   if(!selectedMethod&&selectedProfile.methods.length===1)selectedMethod=selectedProfile.methods[0]
+   if(!selectedMethod){
+     const methodValue=await choose(`Choose an authentication method for ${selectedProfile.profile.name}:`,selectedProfile.methods.map(method=>({
+       id:`auth:${method}`,
+       label:providerConnectMethodLabel(method),
+       value:method,
+       badge:selectedProfile!.profile.authMethod===method?'configured':undefined,
+     })))
+     const validMethod=resolveProviderConnectMethod(methodValue,selectedProfile.methods)
+     if(!validMethod){editor.closeCommandPalette();output('No valid authentication method was selected. Choose one of the listed methods.','warn');return}
+     selectedMethod=validMethod
+   }
+   const controller=new AbortController()
+   const onSigint=()=>controller.abort(new Error('Interrupted by user'))
+   process.on('SIGINT',onSigint)
+   try{
+     await connectProviderProfile({
+       client:localProviderConnectClient,
+       profile:selectedProfile.profile,
+       method:selectedMethod,
+       io:{
+         ask:async message=>{output(message);const answer=await editor.read();return answer.type==='submit'?answer.value:undefined},
+         write:output,
+         setStatus:message=>ui?.setStatus(message),
+         clearStatus:()=>ui?.clearStatus(),
+         choose: (message, items) => choose(message, items.map(item => ({ id: item.id, label: item.label, value: item.value, detail: item.detail }))),
+         signal:controller.signal,
+       },
+     })
+   }finally{process.off('SIGINT',onSigint)}
+ }
+ const executeExplicitSkill = async (skillId: string, taskArgs: string) => {
+   let loaded
+   try {
+     loaded = await loadSkill(cwd, skillId, { requireUserInvocable: true })
+   } catch (error) {
+     await store.append(session.id, { type: 'skill.skip', ts: Date.now(), data: { action: 'skip', id: skillId.replace(/^\//, ''), source: 'slash', reason: error instanceof Error ? error.message : String(error) } } as any)
+     throw error
+   }
+   const task = taskArgs.trim() || `Apply skill ${loaded.descriptor.id} to the current task and project.`
+   const content = await renderSkillInvocationContent(loaded, taskArgs)
+   await store.append(session.id, { type: 'skill.load', ts: Date.now(), data: { action: 'load', id: loaded.descriptor.id, source: 'slash', sha256: loaded.sha256 } } as any)
+   clearCompletedTodoState()
+   ui?.setStatus('working…')
+   const requestProvider = selectRequestProvider(selectedCustom, task, agentMode)
+   const requestRole = agentMode === 'plan' ? 'planning' : agentMode === 'build' ? 'building' : 'default'
+   const skillRepoBudget = repositoryBudgetFor(requestProvider, cfg, requestRole, repositoryMap.files.length, task, messages.length + 1)
+   await providerRun(requestProvider, registry, store, session, messages, cwd, instructions, formatRepositoryMap(repositoryMap, skillRepoBudget.mapPaths, skillRepoBudget.mapTokens), task, cfg, '(automatic skill discovery suppressed for explicit skill invocation)', false, agentMode, selectedCustom, ui, requestQuestion, { id: loaded.descriptor.id, content, sha256: loaded.sha256 }, loaded.descriptor.allowedTools, hookManager, usageTelemetry, tasks, lspRuntime?.documents)
+   repositoryMap = await buildRepositoryMap(cwd)
+ }
  const handleInput = async (raw:string,fromQueue=false):Promise<boolean> => {
    const input=raw.trimEnd(); if(!input.trim()) return false
    try {
+    const loadRetrievalSessionEvidence=async()=>{
+      const checkpoint=await store.latestContextCheckpoint(session.id)
+      return retrievalSessionEvidenceFromMachineState(checkpoint?.machineState)
+    }
     if(editingQueuedId && fromQueue===false && !input.startsWith('/queue ')){
       await runtimeQueue.edit(session.id, editingQueuedId, input)
       editingQueuedId=undefined
@@ -400,7 +618,59 @@ export async function start(cwd=process.cwd(),resume?:string){
     if(input==='/quit'||input==='/exit') return true
     ui?.setInput('', 0)
     ui?.addUser(input)
-    if(input==='/help'){output('/help  /theme  /effect  /banner  /animations  /model  /models  /provider <name>  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /clear  /quit');return false}
+    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /clear  /quit');return false}
+    if(input==='/mcp' || input.startsWith('/mcp ')){
+      const args=input.slice(4).trim().split(/\s+/).filter(Boolean)
+      const action=(args.shift()||'list').toLowerCase()
+      const name=args.shift()
+      if(action==='list'){
+        const servers=mcp.list()
+        output(servers.length?servers.map(server=>`${server.name} · ${server.transport} · ${server.state} · ${server.toolCount} tool(s) · ${server.resourceCount||0} resource(s) · ${server.promptCount||0} prompt(s)${server.plugin?' · plugin':''}${server.error?` · ${server.error}`:''}`).join('\n'):'No MCP servers configured')
+        return false
+      }
+      if(action==='add'){
+        if(!name||!args.length)throw new Error('Usage: /mcp add <name> <json-config>')
+        const config=JSON.parse(args.join(' '))
+        const server=await mcp.add(name,config)
+        output(`${server.name}: ${server.state} · ${server.toolCount} tool(s)${server.error?` · ${server.error}`:''}`)
+        return false
+      }
+      if(!name)throw new Error(`Usage: /mcp ${action} <name>`)
+      if(action==='auth'){
+        const attempt=await mcp.startOAuth(name)
+        output(`Open this authorization URL in your browser:\n${attempt.authorizationUrl}`)
+        output(`After approval, paste the complete redirect URL here. The callback URI is ${attempt.redirectUri}. Do not paste access tokens or passwords.`)
+        let completed=false
+        for(let tryNumber=0;tryNumber<3&&!completed;tryNumber++){
+          const answer=await editor.read()
+          if(answer.type!=='submit'||!answer.value.trim()){
+            mcp.cancelOAuth(name,attempt.id)
+            output(`MCP OAuth sign-in for ${name} was cancelled.`,'warn')
+            return false
+          }
+          try{
+            const result=await mcp.completeOAuth(name,attempt.id,answer.value.trim())
+            output(`${result.server.name}: OAuth configured · ${result.server.state} · ${result.server.toolCount} tool(s)${result.server.error?` · ${result.server.error}`:''}`)
+            completed=true
+          }catch(error){
+            if(tryNumber===2)throw error
+            output(`OAuth redirect was not accepted: ${(error as Error).message}. Paste the complete redirect URL again.`,'warn')
+          }
+        }
+        return false
+      }
+      if(action==='connect'||action==='reconnect'||action==='disconnect'){
+        const server=action==='connect'?await mcp.connect(name):action==='reconnect'?await mcp.reconnect(name):await mcp.disconnect(name)
+        output(`${server.name}: ${server.state} · ${server.toolCount} tool(s)${server.error?` · ${server.error}`:''}`)
+        return false
+      }
+      if(action==='remove'){
+        const result=await mcp.remove(name)
+        output(result.removed?`Removed MCP server ${name}`:`MCP server ${name} was not configured`)
+        return false
+      }
+      throw new Error('Usage: /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]')
+    }
     if(input==='/agent'){output(`${agentMode} · ${agentMode==='build'?'full development access':agentMode==='plan'?'read-only planning':'read-only exploration'}`);return false}
     if(input==='/theme' || input.startsWith('/theme ')){
       const requested = input.slice('/theme'.length).trim().toLowerCase()
@@ -450,10 +720,57 @@ available: showcase, split, signal, minimal`);return false}
     }
     if(input==='/history'||input.startsWith('/history ')){const q=input.slice(8).trim();output(formatHistory(searchHistory(messages,q,40)));return false}
     if(input==='/variants'){const variants=(providerCfg as any).variants||{};output(Object.keys(variants).length ? [`active: ${String((providerCfg as any).variant||'default')}`, ...Object.entries(variants).map(([n,v]:any[])=>`${n}${v?.reasoningEffort?` · reasoning=${v.reasoningEffort}`:''}`)].join('\n') : 'no model variants configured');return false}
+    if(input==='/models discover' || input.startsWith('/models discover ')){
+      const args=input.slice('/models discover'.length).trim().split(/\s+/).filter(Boolean)
+      const refresh=args.includes('--refresh')
+      const target=args.find(value=>value!=='--refresh') || cfg.provider
+      const profile=cfg.providers?.[target]
+      if(args.length && !profile && target!==cfg.provider) throw new Error(`Unknown configured provider profile: ${target}`)
+      const discoveryConfig=profile ? resolveProviderConfig(cfg,target) : providerCfg
+      const adapter=createProvider(discoveryConfig)
+      const descriptor=listProviderAdapters().find(item=>item.id===adapter.adapterId)
+      if(descriptor?.capabilities.modelDiscovery!=='supported' || typeof adapter.listModels!=='function'){
+        throw new Error(`Provider adapter "${adapter.adapterId}" does not support provider-native model discovery`)
+      }
+      const controller=new AbortController()
+      const onSigint=()=>controller.abort(new Error('Model discovery interrupted'))
+      process.once('SIGINT',onSigint)
+      try{
+        output(`Discovering models for ${target}…`)
+        const models=await adapter.listModels(controller.signal)
+        const discoveryMethod=discoveryConfig.descriptorId?.startsWith('google-vertex-') ? 'google-vertex-publisher' : discoveryConfig.descriptorId ? getProviderDescriptor(discoveryConfig.descriptorId)?.modelDiscovery?.strategy || 'adapter' : 'adapter'
+        output(`${models.length} models · ${adapter.adapterId} · ${discoveryMethod} discovery${refresh?' · forced live fetch':''}`)
+        for(const model of models.slice(0,100)){
+          const limits=[model.contextWindow?`context ${model.contextWindow.toLocaleString()}`:'',model.maxOutputTokens?`output ${model.maxOutputTokens.toLocaleString()}`:''].filter(Boolean)
+          const details=[model.family,model.parameterSize,model.quantizationLevel,model.publisherVersionId?`version ${model.publisherVersionId}`:undefined,model.launchStage,model.versionState,model.sizeBytes?`${(model.sizeBytes/1024**3).toFixed(1)} GiB`:undefined].filter(Boolean)
+          const actions=model.supportedActions?.length?`actions ${model.supportedActions.join(',')}`:undefined
+          output(`  ${model.id}${model.label!==model.id?` · ${model.label}`:''}${details.length?` · ${details.join(' / ')}`:''}${limits.length?` · ${limits.join(' / ')}`:''}${actions?` · ${actions}`:''}`)
+        }
+        if(models.length>100) output(`  … ${models.length-100} more models omitted from this terminal view`)
+      }finally{process.off('SIGINT',onSigint)}
+      return false
+    }
     if(input==='/models'){
       const names=Object.keys(cfg.providers||{})
       if(interactive && names.length){
-        editor.openCommandPalette(names.map(n=>{const profile=(cfg.providers||{})[n] as any;return `${n} :: ${profile?.model||'unconfigured'}${profile?.variants?` · ${Object.keys(profile.variants).length} variants`:''}`}), async(value)=>{const name=String(value).split(' :: ',1)[0];applyProviderTarget(name);output(`active model: ${providerCfg.model} (${providerCfg.provider||cfg.provider})`)})
+        editor.openRowPalette(names.map(name=>{
+          const profile=(cfg.providers||{})[name] as any
+          return {
+            id:`provider-profile:${name}`,
+            label:`${name} :: ${profile?.model||'unconfigured'}`,
+            value:name,
+            detail:profile?.variants?`${Object.keys(profile.variants).length} variant(s)`:undefined,
+            badge:profile?.provider||'provider',
+          }
+        }), 'palette', async value=>{
+          const name=String(value)
+          try{
+            applyProviderTarget(name)
+            output(`active model: ${providerCfg.model} (${providerCfg.provider||cfg.provider})`)
+          }catch(error){
+            output(error instanceof Error?error.message:'Unable to select provider profile.','error')
+          }
+        })
         return false
       }
       output([`active: ${provider.model} (${provider.id})`,...names.map(n=>`${n}: ${(cfg.providers||{})[n]?.model||'unconfigured'} @ ${(cfg.providers||{})[n]?.baseUrl||''}`),...Object.entries(cfg.routing||{}).filter(([,v])=>v).map(([r,v])=>`route ${r}: ${v}`)].join('\n'));return false
@@ -491,12 +808,28 @@ available: showcase, split, signal, minimal`);return false}
     if(input==='/plan'||input==='/build'||input==='/explore'){agentMode=input.slice(1);ui?.setMode(agentMode);output(`agent mode: ${agentMode}`);return false}
     if(input.startsWith('/agent ')){const m=input.slice(7).trim();if(['build','plan','explore'].includes(m)){agentMode=m;selectedCustom=undefined;ui?.setMode(agentMode);output(`agent mode: ${agentMode}`);return false}const custom=customAgents.find(a=>a.name===m);if(!custom)throw new Error(`Unknown agent: ${m}`);agentMode=m;selectedCustom=custom;ui?.setMode(agentMode);output(`custom agent: ${m}`);return false}
     if(input==='/model'){output(`${provider.model} (${provider.id}) @ ${providerCfg.baseUrl}`);return false}
-    if(input==='/provider'){
-      if(interactive && ui){ await ui.openProviderManager(providerManagerCallbacks as any); return false }
+    if(input==='/models catalog' || input.startsWith('/models catalog ')){
+      const args=input.slice('/models catalog'.length).trim().split(/\s+/).filter(Boolean)
+      const refresh=args.includes('--refresh')
+      const filtered=args.filter(value=>value!=='--refresh')
+      const searchAll=(filtered[0]||'').toLowerCase()==='search'
+      const providerId=searchAll?undefined:filtered[0]
+      const query=searchAll?filtered.slice(1).join(' '):filtered.slice(providerId?1:0).join(' ')
+      const result=await getPublicProviderCatalog({...(providerId?{providerId}:{}),...(query?{query}:{}),refresh,limit:50})
+      output(`models.dev · ${result.total} ${providerId?'models':'providers'} · ${result.cacheStatus}${result.stale?' [stale]':''}${result.warning?` · ${result.warning}`:''}`)
+      if(providerId){for(const model of result.models||[]){const caps=Object.entries(model.capabilities||{}).filter(([,enabled])=>enabled===true).map(([name])=>name);output(`  ${model.id} · ${model.name}${model.contextWindow?` · context ${model.contextWindow.toLocaleString()}`:''}${model.outputTokens?` · output ${model.outputTokens.toLocaleString()}`:''}${caps.length?` · ${caps.join(', ')}`:''}${model.matchingAdapterId?` · candidate ${model.matchingAdapterId}`:' · no mapped adapter'}`)}}
+      else{for(const providerItem of result.providers||[])output(`  ${providerItem.id} · ${providerItem.name} · ${providerItem.modelCount} models · ${providerItem.matchingModelCount} candidate matches${providerItem.matchingAdapterId?` · ${providerItem.matchingAdapterId}`:''}`)}
+      output('Public catalogue metadata only; it does not register a provider or change the selected model.')
+      return false
+    }
+    if(input==='/provider' || input==='/connect' || input.startsWith('/connect ') || /^\/provider\s+connect(?:\s|$)/i.test(input)){
+      const commandArgs=input.startsWith('/connect')?input.slice('/connect'.length).trim().split(/\s+/).filter(Boolean):input.replace(/^\/provider\s+connect/i,'').trim().split(/\s+/).filter(Boolean)
+      if(input==='/provider'){if(interactive && ui){await ui.openProviderManager(providerManagerCallbacks as any);return false}}
+      else{await runStandaloneProviderConnect(commandArgs);return false}
       const names=Object.keys(cfg.providers||{})
       const lines=[`active: ${providerCfg.provider||provider.id} · ${providerCfg.model||'unconfigured'} @ ${providerCfg.baseUrl}`]
       if(names.length) lines.push(...names.map(n=>{const profile=(cfg.providers||{})[n] as any;return `${n} :: ${profile?.model||'unconfigured'} @ ${profile?.baseUrl||''}`}))
-      else lines.push('no configured provider profiles. Use /provider in an interactive terminal to add one.')
+      else lines.push('no configured provider profiles. Use /provider or /connect in an interactive terminal to add one.')
       output(lines.join('\n'));return false
     }
     const switchSession = async (child:any, messagePrefix:string) => {
@@ -524,7 +857,7 @@ available: showcase, split, signal, minimal`);return false}
       await switchSession(child,`branched from checkpoint ${checkpointId}${args.includes('--restore')?' · workspace restored':' · workspace unchanged'}`)
       return false
     }
-    if(input.startsWith('/provider ')){const name=input.slice(10).trim();const p=cfg.providers?.[name];if(!p)throw new Error(`Unknown provider profile: ${name}`);providerCfg={...p,apiKey:p.apiKey||process.env[p.apiKeyEnv||'']};provider=createProvider(providerCfg);registry.add(taskTool(provider,store,registry,tasks,provider.config));registry.add(backgroundAgentTool(tasks,provider,providerCfg));registry.add(parallelAgentTool(tasks,provider,providerCfg));ui?.setModel(providerCfg.model,name);output(`provider switched to ${name}`);return false}
+    if(input.startsWith('/provider ')){const name=input.slice(10).trim();const p=cfg.providers?.[name];if(!p)throw new Error(`Unknown provider profile: ${name}`);providerCfg={...p,apiKey:p.apiKey||process.env[p.apiKeyEnv||'']};provider=buildProvider();registry.add(taskTool(provider,store,registry,tasks,provider.config));registry.add(backgroundAgentTool(tasks,provider,providerCfg));registry.add(parallelAgentTool(tasks,provider,providerCfg));ui?.setModel(providerCfg.model,name);output(`provider switched to ${name}`);return false}
     if(input==='/plugins'){if(!ui) {output('plugin manager is only available in interactive mode','warn');return false} await ui.openPluginManager(pluginManagerCallbacks,'plugins'); return false}
     if(input==='/marketplace-auto-update' || input.startsWith('/marketplace-auto-update ')){
       const parts=input.slice('/marketplace-auto-update'.length).trim().split(/\s+/).filter(Boolean)
@@ -672,25 +1005,10 @@ available: showcase, split, signal, minimal`);return false}
     if(input==='/diff'){const diff=await renderGitDiff(cwd,{color:false,maxBytes:cfg.maxOutputBytes});if(ui){ui.openWorkingTreeDiff(diff,'Working tree')}else{output(diff.text);if(diff.files.length)output(`\n${diff.files.map(f=>`${f.path}  +${f.additions} -${f.deletions}${f.binary?' · binary':''}`).join('\n')}`)}return false}
     if(input==='/clear'){messages=[];ui?.clearConversation();output('conversation cleared for this session');return false}
     if(input==='/skill' || input.startsWith('/skill ')){
-      const parts=input.slice(6).trim().split(/\s+/);
-      const skillId=parts.shift()||'';
-      if(!skillId) throw new Error('Usage: /skill <skill-id> [task arguments]')
-      let loaded
-      try {
-        loaded=await loadSkill(cwd,skillId,{requireUserInvocable:true})
-      } catch(e) {
-        await store.append(session.id,{type:'skill.skip',ts:Date.now(),data:{action:'skip',id:skillId.replace(/^\//,''),source:'slash',reason:e instanceof Error?e.message:String(e)}} as any)
-        throw e
-      }
-      await store.append(session.id,{type:'skill.load',ts:Date.now(),data:{action:'load',id:loaded.descriptor.id,source:'slash',sha256:loaded.sha256}} as any)
-      const task=parts.join(' ').trim() || `Apply skill ${loaded.descriptor.id} to the current task and project.`
-      clearCompletedTodoState();
-      ui?.setStatus('working…');
-      const requestProvider=selectRequestProvider(selectedCustom)
-      const requestRole=agentMode==='plan'?'planning':agentMode==='build'?'building':'default'
-      const skillRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,task,messages.length+1)
-      await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,skillRepoBudget.mapPaths,skillRepoBudget.mapTokens),task,cfg,'(automatic skill discovery suppressed for explicit skill invocation)',false,agentMode,selectedCustom,ui,requestQuestion,{id:loaded.descriptor.id,content:loaded.content,sha256:loaded.sha256},undefined,hookManager,usageTelemetry)
-      repositoryMap=await buildRepositoryMap(cwd);
+      const match = input.match(/^\/skill\s+(\S+)(?:\s+([\s\S]*))?$/)
+      const skillId = match?.[1] || ''
+      if (!skillId) throw new Error('Usage: /skill <skill-id> [task arguments]')
+      await executeExplicitSkill(skillId, match?.[2] || '')
       return false
     }
     if(input==='/compact'){const compactLimits=contextLimitsFor(provider,cfg,agentMode==='plan'?'planning':agentMode==='build'?'building':'default',[...messages].reverse().find((message:any)=>message.role==='user')?.content||'',messages.length);const c=compactMessages(messages,compactLimits.contextWindow,{maxOutputTokens:compactLimits.maxOutputTokens,threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens});messages.splice(0,messages.length,...c.messages);if(c.removed){const loaded=await store.load(session.id);const prior=await store.latestContextCheckpoint(session.id);const activeTurn=[...loaded.events].reverse().find((e:any)=>e.type==='turn'&&e.data?.status==='committed')?.data;const epoch=Number(prior?.epoch||0)+1;const summaryRevision=Number(prior?.summaryRevision||0)+1;const id=crypto.randomBytes(8).toString('hex');const machine={...(prior?.machineState||{}),version:1,sessionId:session.id,turnId:activeTurn?.id,epoch,checkpointId:id,sourceEventCount:loaded.events.length,projectionHash:projectionHash(messages),summaryRevision,createdAt:Date.now()};await store.append(session.id,{type:'compaction',ts:Date.now(),data:{removed:c.removed,tokens:c.budget.usableTokens,summary:c.summary,budget:c.budget,manual:true,stage:'full-compaction',epoch,summaryRevision}});await store.saveContextCheckpoint(session.id,{version:1,id,sessionId:session.id,turnId:activeTurn?.id,epoch,sourceEventCount:loaded.events.length,projectionHash:machine.projectionHash,summaryRevision,summary:c.summary,messages:messages.filter(m=>m.role!=='system'),machineState:machine,stage:'full-compaction',createdAt:Date.now()});}output(c.removed?`context compacted (${c.removed} messages removed from active context)`:'context already within budget');return false}
@@ -698,12 +1016,19 @@ available: showcase, split, signal, minimal`);return false}
     if(input.startsWith('/resume ')){await resumeSession(input.slice(8).trim());return false}
     if(input.startsWith('/restore ')){const parts=input.slice(9).trim().split(/\s+/);const checkpointId=parts[0];if(!checkpointId)throw new Error('Usage: /restore <checkpoint-id>');const restored=await store.restoreCheckpoint(session.id,checkpointId);messages=restored.messages;ui?.clearConversation();ui?.hydrate(messages);output(`restored checkpoint ${restored.checkpoint.id} · workspace restored`);return false}
     if(input.startsWith('/') && !input.startsWith('/auto ')){
-      const parts=input.slice(1).split(/\s+/); const cmd=customCommands.find(c=>c.name===parts[0])
-      if(cmd){clearCompletedTodoState();ui?.setStatus('working…');const rendered=await interpolateCommandTemplate(cmd.template,parts.slice(1),cwd,cfg.maxOutputBytes||12000);const agentName=cmd.agent||agentMode;const custom=customAgents.find(a=>a.name===agentName);const prompt=custom?`${custom.prompt}\n\nUSER COMMAND:\n${rendered}`:rendered;const mode=custom?.mode==='subagent'?'build':(['build','plan','explore'].includes(agentName)?agentName:'build');const requestProvider=cmd.model?(resolveProviderTarget(cfg,cmd.model)||selectRequestProvider(custom)):selectRequestProvider(custom);const requestRole=mode==='plan'?'planning':mode==='build'?'building':'default';const commandRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,prompt,messages.length+1);await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,commandRepoBudget.mapPaths,commandRepoBudget.mapTokens),prompt,cfg,'(automatic skill discovery is performed by the agent)',false,mode,custom,ui,requestQuestion,undefined,cmd.allowedTools,hookManager,usageTelemetry);repositoryMap=await buildRepositoryMap(cwd);return false}
+      const commandText=input.slice(1)
+      const commandMatch=/^(\S+)(?:\s+([\s\S]*))?$/.exec(commandText)
+      const commandName=commandMatch?.[1]?.toLowerCase()
+      const rawCommandArgs=commandMatch?.[2]??''
+      const commandArgs=parseSkillArguments(rawCommandArgs)
+      const cmd=customCommands.find(c=>c.name.toLowerCase()===commandName)
+      if(cmd){
+        if(cmd.skillId){await executeExplicitSkill(cmd.skillId,rawCommandArgs);return false}
+        clearCompletedTodoState();ui?.setStatus('working…');let rendered:string;if(cmd.mcpPrompt){const definition=cmd.mcpPrompt.arguments; if(commandArgs.length>definition.length)throw new Error(`Usage: /${cmd.name}${cmd.argumentHint?` ${cmd.argumentHint}`:''}`);const promptArgs:Record<string,string>=Object.create(null);for(let index=0;index<definition.length;index++){const argument=definition[index]!;const value=commandArgs[index];if(value===undefined){if(argument.required)throw new Error(`Missing required MCP prompt argument: ${argument.name}`);continue}promptArgs[argument.name]=value}rendered=await mcp.executePromptCommand(cmd.mcpPrompt.server,cmd.mcpPrompt.promptName,promptArgs)}else{rendered=await interpolateCommandTemplate(cmd.template,commandArgs,cwd,cfg.maxOutputBytes||12000,cmd.baseDir,async(command)=>{const shellContext={sessionID:session.id,agent:agentMode,cwd,abort:new AbortController().signal,toolCallId:crypto.randomUUID()};const result=await registry.execute('bash',{command},shellContext);return result.output})}const agentName=cmd.agent||agentMode;const custom=customAgents.find(a=>a.name===agentName);const prompt=custom?`${custom.prompt}\n\nUSER COMMAND:\n${rendered}`:rendered;const mode=custom?.mode==='subagent'?'build':(['build','plan','explore'].includes(agentName)?agentName:'build');const requestProvider=selectRequestProvider(custom,prompt,mode,cmd.model);const requestRole=mode==='plan'?'planning':mode==='build'?'building':'default';const commandRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,prompt,messages.length+1);await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,commandRepoBudget.mapPaths,commandRepoBudget.mapTokens),prompt,cfg,'(automatic skill discovery is performed by the agent)',false,mode,custom,ui,requestQuestion,undefined,cmd.allowedTools,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false}
     }
-    if(input.startsWith('/auto ')){const taskPrompt=input.slice(6).trim();clearCompletedTodoState();ui?.setStatus('working…');const taskRepoBudget=repositoryBudgetFor(provider,cfg,'building',repositoryMap.files.length,taskPrompt,messages.length+1);const repositoryOverview=formatRepositoryMap(repositoryMap,taskRepoBudget.mapPaths,taskRepoBudget.mapTokens);const retrieved=await retrieveContext(repositoryMap,taskPrompt,{maxFiles:taskRepoBudget.retrievalFiles,maxBytes:taskRepoBudget.retrievalBytes,maxTokens:taskRepoBudget.retrievalTokens,maxFileBytes:taskRepoBudget.retrievalFileBytes});await providerRun(provider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,taskPrompt,cfg,'(automatic skill discovery is performed by the agent)',true,'build',undefined,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry);repositoryMap=await buildRepositoryMap(cwd);return false}
+    if(input.startsWith('/auto ')){const taskPrompt=input.slice(6).trim();clearCompletedTodoState();ui?.setStatus('working…');const requestProvider=selectRequestProvider(undefined,taskPrompt,'build',undefined,true);const taskRepoBudget=repositoryBudgetFor(requestProvider,cfg,'planning',repositoryMap.files.length,taskPrompt,messages.length+1);const repositoryOverview=formatRepositoryMap(repositoryMap,taskRepoBudget.mapPaths,taskRepoBudget.mapTokens);const retrieved=await retrieveContext(repositoryMap,taskPrompt,{maxFiles:taskRepoBudget.retrievalFiles,maxBytes:taskRepoBudget.retrievalBytes,maxTokens:taskRepoBudget.retrievalTokens,maxFileBytes:taskRepoBudget.retrievalFileBytes,lspEvidence:lspRuntime?.documents?.retrievalEvidence(),sessionEvidence:await loadRetrievalSessionEvidence()});await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,taskPrompt,cfg,'(automatic skill discovery is performed by the agent)',true,'build',undefined,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false}
     clearCompletedTodoState()
-    ui?.setStatus('working…');const requestProvider=selectRequestProvider(selectedCustom);const requestRole=agentMode==='plan'?'planning':agentMode==='build'?'building':'default';const requestRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,input,messages.length+1);const repositoryOverview=formatRepositoryMap(repositoryMap,requestRepoBudget.mapPaths,requestRepoBudget.mapTokens);const retrieved=await retrieveContext(repositoryMap,input,{maxFiles:requestRepoBudget.retrievalFiles,maxBytes:requestRepoBudget.retrievalBytes,maxTokens:requestRepoBudget.retrievalTokens,maxFileBytes:requestRepoBudget.retrievalFileBytes});await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,input,cfg,'(automatic skill discovery is performed by the agent)',false,agentMode,selectedCustom,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry);repositoryMap=await buildRepositoryMap(cwd);return false
+    ui?.setStatus('working…');const requestProvider=selectRequestProvider(selectedCustom,input,agentMode);const requestRole=agentMode==='plan'?'planning':agentMode==='build'?'building':'default';const requestRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,input,messages.length+1);const repositoryOverview=formatRepositoryMap(repositoryMap,requestRepoBudget.mapPaths,requestRepoBudget.mapTokens);const retrieved=await retrieveContext(repositoryMap,input,{maxFiles:requestRepoBudget.retrievalFiles,maxBytes:requestRepoBudget.retrievalBytes,maxTokens:requestRepoBudget.retrievalTokens,maxFileBytes:requestRepoBudget.retrievalFileBytes,lspEvidence:lspRuntime?.documents?.retrievalEvidence(),sessionEvidence:await loadRetrievalSessionEvidence()});await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,input,cfg,'(automatic skill discovery is performed by the agent)',false,agentMode,selectedCustom,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false
    } catch(e){showError(e);ui?.clearStatus();return false}
  }
 
@@ -785,15 +1110,17 @@ available: showcase, split, signal, minimal`);return false}
    }
    lineReader.close()
  }
- await Promise.all(mcp.clients.map(c=>c.close()))
+ await localProviderCommandAuth.close()
+ await mcp.close()
  ui?.leave(session.id)
  } finally {
+   await lspRuntime?.shutdown().catch(error=>console.warn(`LSP shutdown: ${error instanceof Error ? error.message : String(error)}`))
    await daemonOwner.release()
  }
 }
 
-async function providerRun(provider:any,registry:any,store:any,session:any,messages:any[],cwd:string,instructions:string,repositoryContext:string,input:string,cfg:any,skillsContext='(none loaded)',autonomous=false,mode='build',customAgent?:any,ui?:TerminalUI|null,onQuestion?:(questions:any[],signal?:AbortSignal)=>Promise<string[][]|import('../tools/types.js').QuestionResponse>,explicitSkill?:{id:string;content:string;sha256:string},allowedTools?:string[],hookManager?:PluginHookManager,usageTelemetry?:{latest?:ProviderUsageReport}){
- const skillDescriptors=await listSkillDescriptors(cwd); const agent=new Agent(provider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,(s:string)=>{if(ui){if(/^retry\b/i.test(s))ui.setActivity('retrying',s);else if(/^compacted context/i.test(s))ui.setActivity('compacting',s);else ui.setStatus(s)}else console.log(`\n[${s}]`)},skillDescriptors,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification);
+async function providerRun(provider:any,registry:any,store:any,session:any,messages:any[],cwd:string,instructions:string,repositoryContext:string,input:string,cfg:any,skillsContext='(none loaded)',autonomous=false,mode='build',customAgent?:any,ui?:TerminalUI|null,onQuestion?:(questions:any[],signal?:AbortSignal)=>Promise<string[][]|import('../tools/types.js').QuestionResponse>,explicitSkill?:{id:string;content:string;sha256:string},allowedTools?:string[],hookManager?:PluginHookManager,usageTelemetry?:{latest?:ProviderUsageReport},taskManager?:TaskManager,lspDocuments?:import('../lsp/documents.js').LspDocumentCoordinator){
+ const skillDescriptors=await listSkillDescriptors(cwd); const agent=new Agent(provider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,(s:string)=>{if(ui){if(/^retry\b/i.test(s))ui.setActivity('retrying',s);else if(/^compacted context/i.test(s))ui.setActivity('compacting',s);else ui.setStatus(s)}else console.log(`\n[${s}]`)},skillDescriptors,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification,taskManager);
   if(autonomous) await store.checkpoint(session.id,messages,{label:'auto-start',agent:mode,provider:provider.id,model:provider.model})
  ui?.startAssistant()
  ui?.setStatus('thinking…')
@@ -808,7 +1135,7 @@ async function providerRun(provider:any,registry:any,store:any,session:any,messa
    let explorationSnapshot:any
    let explorationTelemetry:any
    const publishExploration=()=>ui?.setExploration(explorationSnapshot,explorationTelemetry)
-   await agent.run({sessionId:session.id,messages,cwd,instructions,repositoryContext,skillsContext,prompt:input,onReasoning:(s:string)=>{ui?.appendReasoning(s)},onText:(s:string)=>{ui?.appendAssistant(s);if(!ui)process.stdout.write(s)},onTool:(n:string,a:any)=>{ui?.startTool(n,a);if(!ui)toolStart(n,a)},onToolResult:(n:string,o:string,m:any)=>{ui?.endTool(n,o,m);if(!ui)toolEnd(n,o)},onQuestion,onTodo:(items:any[])=>ui?.setTodos(items),onUsage:(usage:ProviderUsageReport)=>{if(usageTelemetry)usageTelemetry.latest=usage;ui?.setContextUsage(usage.contextTokens??usage.inputTokens,usage.contextWindow||cfg.maxContextTokens||128000,false)},onContextEstimate:(tokens:number,limit:number)=>ui?.setContextUsage(tokens,limit,true),onExplorationState:(snapshot:any)=>{explorationSnapshot=snapshot;publishExploration()},onExplorationTelemetry:(snapshot:any)=>{explorationTelemetry=snapshot;publishExploration()},autonomous,mode,customAgent,signal:controller.signal,skillDiscoverySuppressed:Boolean(explicitSkill),explicitSkill}  as any)
+   await agent.run({sessionId:session.id,messages,cwd,instructions,repositoryContext,skillsContext,prompt:input,onReasoning:(s:string)=>{ui?.appendReasoning(s)},onText:(s:string)=>{ui?.appendAssistant(s);if(!ui)process.stdout.write(s)},onTool:(n:string,a:any)=>{ui?.startTool(n,a);if(!ui)toolStart(n,a)},onToolResult:(n:string,o:string,m:any)=>{ui?.endTool(n,o,m);if(!ui)toolEnd(n,o)},onQuestion,onTodo:(items:any[])=>ui?.setTodos(items),onUsage:(usage:ProviderUsageReport)=>{if(usageTelemetry)usageTelemetry.latest=usage;ui?.setContextUsage(usage.contextTokens??usage.inputTokens,usage.contextWindow||cfg.maxContextTokens||128000,false)},onContextEstimate:(tokens:number,limit:number)=>ui?.setContextUsage(tokens,limit,true),onExplorationState:(snapshot:any)=>{explorationSnapshot=snapshot;publishExploration()},onExplorationTelemetry:(snapshot:any)=>{explorationTelemetry=snapshot;publishExploration()},autonomous,mode,customAgent,signal:controller.signal,skillDiscoverySuppressed:Boolean(explicitSkill),explicitSkill,allowedTools,lspDocuments}  as any)
    ui?.clearStatus()
  } catch(e){
    if(controller.signal.aborted){ ui?.system('interrupted','warn'); return }

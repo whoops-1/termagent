@@ -113,6 +113,8 @@ test('Phase 14E one-time pairing issues hashed workspace-scoped tokens, enforces
     assert.equal(paired.device.name, 'Android browser')
     assert.ok(paired.device.scopes.includes('interaction:resolve'))
     assert.ok(paired.device.scopes.includes('task:control'))
+    assert.ok(paired.device.scopes.includes('provider:read'))
+    assert.equal(paired.device.scopes.includes('provider:manage'), false, 'credential management must not be granted by default pairing')
     assert.equal('tokenHash' in paired.device, false)
     assert.equal('workspaceId' in paired.device, false)
 
@@ -127,6 +129,10 @@ test('Phase 14E one-time pairing issues hashed workspace-scoped tokens, enforces
     assert.equal(fileMode, 0o600)
 
     const auth = { authorization: `Bearer ${paired.token}` }
+    r = await request(f.base, 'GET', '/api/v1/providers/credentials', null, auth)
+    assert.equal(r.status, 200, r.body)
+    r = await request(f.base, 'POST', '/api/v1/providers/credentials', { providerId: 'openai-compatible', value: 'must-not-be-created' }, auth)
+    assert.equal(r.status, 403, r.body)
     r = await request(f.base, 'GET', '/api/v1/device', null, auth)
     assert.equal(r.status, 200)
     const deviceInfo = JSON.parse(r.body)

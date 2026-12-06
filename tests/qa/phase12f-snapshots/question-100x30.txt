@@ -28,4 +28,3 @@
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 esc interrupt                                                 ↑↓ select   Enter confirm   Esc cancel
 /workspace/project                                                                                  
- 

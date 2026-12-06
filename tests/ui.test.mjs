@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { TerminalUI } from '../dist/cli/ui.js'
+import { PromptEditor } from '../dist/cli/input.js'
 import { stripAnsi } from '../dist/design-system/ansi.js'
 
 function wait(ms = 20) { return new Promise(r => setTimeout(r, ms)) }
@@ -491,4 +492,137 @@ test('prompt input is ignored while an agent turn is active', async()=>{
     await wait()
     assert.equal(controller.signal.aborted,true)
   } finally { ui.leave() }
+})
+
+test('ESC closes an active-turn inspector first, then interrupts the restored turn handler', async () => {
+  const input = new EventEmitter()
+  input.isTTY = true
+  input.setRawMode = () => input
+  input.resume = () => input
+  input.pause = () => input
+  input.setEncoding = () => input
+  const { output } = captureOutput(80, 24)
+  const ui = new TerminalUI({ title: 'escape-inspector', model: 'mock', provider: 'openai-compatible', mode: 'build', cwd: process.cwd(), output, input })
+  const controller = new AbortController()
+  try {
+    ui.enter()
+    ui.startAssistant()
+    ui.appendReasoning('reasoning for escape regression')
+    ui.beginAgentTurn(controller)
+    ui.openReasoningView()
+    assert.equal(ui.isInspectorActive(), true)
+    assert.equal(input.listenerCount('data'), 1, 'the inspector must be the only UI input owner')
+
+    input.emit('data', '\x1b')
+    await wait(100)
+    assert.equal(ui.isInspectorActive(), false, 'first Escape dismisses the inspector')
+    assert.equal(controller.signal.aborted, false, 'closing the inspector does not implicitly cancel the run')
+    assert.equal(input.listenerCount('data'), 1, 'the active-turn input handler is restored')
+
+    input.emit('data', '\x1b')
+    await wait(330)
+    assert.equal(controller.signal.aborted, true, 'the next bare Escape interrupts the active turn')
+  } finally {
+    ui.leave()
+  }
+})
+
+test('TerminalUI leaves stdin exclusively to PromptEditor while it is reading', async () => {
+  const input = new EventEmitter()
+  input.isTTY = true
+  input.setRawMode = () => input
+  input.resume = () => input
+  input.pause = () => input
+  input.setEncoding = () => input
+  const { output } = captureOutput(80, 24)
+  const ui = new TerminalUI({ title: 'editor-owns-input', model: 'mock', provider: 'openai-compatible', mode: 'build', cwd: process.cwd(), output, input })
+  const controller = new AbortController()
+  try {
+    ui.enter()
+    ui.startAssistant()
+    ui.appendReasoning('reasoning visible in inspector')
+    ui.setEditorReading(true)
+    ui.beginAgentTurn(controller)
+    ui.openReasoningView()
+    assert.equal(ui.isInspectorActive(), true)
+    assert.equal(input.listenerCount('data'), 0, 'TerminalUI must not compete with PromptEditor while it owns stdin')
+    assert.equal(ui['editorReading'], true)
+    assert.equal(ui.interruptActiveTurn(), true)
+    assert.equal(controller.signal.aborted, true)
+  } finally {
+    ui.leave()
+  }
+})
+
+test('active-turn interrupt parser recognizes two Escape bytes delivered in one chunk', async () => {
+  const input = new EventEmitter()
+  input.isTTY = true
+  input.setRawMode = () => input
+  input.resume = () => input
+  input.pause = () => input
+  input.setEncoding = () => input
+  const { output } = captureOutput(80, 24)
+  const ui = new TerminalUI({ title: 'escape-burst', model: 'mock', provider: 'openai-compatible', mode: 'build', cwd: process.cwd(), output, input })
+  const controller = new AbortController()
+  try {
+    ui.enter()
+    ui.beginAgentTurn(controller)
+    input.emit('data', '\x1b\x1b')
+    await wait(10)
+    assert.equal(controller.signal.aborted, true, 'a coalesced Escape burst must not poison the parser')
+  } finally {
+    ui.leave()
+  }
+})
+
+test('Ctrl+E and Ctrl+O open dismissible inspectors while PromptEditor owns active-turn stdin', async () => {
+  const input = new EventEmitter()
+  input.isTTY = true
+  input.setRawMode = () => input
+  input.resume = () => input
+  input.pause = () => input
+  input.setEncoding = () => input
+  const { output } = captureOutput(80, 24)
+  const ui = new TerminalUI({ title: 'editor-inspectors', model: 'mock', provider: 'openai-compatible', mode: 'build', cwd: process.cwd(), output, input })
+  const controller = new AbortController()
+  const shortcuts = []
+  try {
+    ui.enter()
+    ui.startAssistant()
+    ui.appendReasoning('reasoning inspector content')
+    ui.startTool('read_file', { path: 'src/example.ts' })
+    ui.endTool('read_file', 'example output')
+    ui.setEditorReading(true)
+    ui.beginAgentTurn(controller)
+
+    const editor = new PromptEditor({
+      onShortcut: async name => {
+        shortcuts.push(name)
+        if (name === 'thinking') ui.openReasoningView()
+        if (name === 'details') ui.openLatestToolDetails()
+      },
+      onEscape: () => ui.interruptActiveTurn(),
+      onOverlayKey: async key => { await ui.handleInputOverlayKey(key) },
+      isOverlayActive: () => ui.isInputOverlayActive(),
+      isModalActive: () => ui.isInspectorActive(),
+    })
+
+    await editor['handleSequence']?.('\x05')
+    assert.equal(ui.isThinkingVisible(), true, 'Ctrl+E opens reasoning')
+    await editor['handleSequence']?.('\x1b')
+    assert.equal(ui.isInspectorActive(), false, 'Escape closes reasoning')
+    assert.equal(controller.signal.aborted, false, 'closing an inspector leaves the agent running')
+
+    await editor['handleSequence']?.('\x0f')
+    assert.equal(ui.areToolDetailsVisible(), true, 'Ctrl+O opens tool details')
+    await editor['handleSequence']?.('\x1b')
+    assert.equal(ui.isInspectorActive(), false, 'Escape closes tool details')
+    assert.equal(controller.signal.aborted, false, 'closing tool details leaves the agent running')
+
+    await editor['handleSequence']?.('\x1b')
+    assert.equal(controller.signal.aborted, true, 'a bare Escape after closing the overlay interrupts the turn')
+    assert.deepEqual(shortcuts, ['thinking', 'details'])
+  } finally {
+    ui.leave()
+  }
 })

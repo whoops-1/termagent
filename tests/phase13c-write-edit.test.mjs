@@ -28,15 +28,36 @@ test('13C existing write requires a fresh complete read', async () => {
   } finally { await fs.rm(root,{recursive:true,force:true}) }
 })
 
-test('13C edit requires a fresh complete read and rejects stale content', async () => {
+test('13C targeted edit uses live content without a prior full-file read and rejects stale anchors', async () => {
   const root=await temp()
   try {
     const file=path.join(root,'a.txt'); await fs.writeFile(file,'one\ntwo\nthree','utf8')
     const {read,edit}=getTools(); const cache=new FileReadStateCache()
-    await assert.rejects(() => edit.execute({path:'a.txt',oldText:'two',newText:'TWO'},ctx(root,cache)),/fully (and freshly )?read/i)
+    const result=await edit.execute({path:'a.txt',oldText:'two',newText:'TWO'},ctx(root,cache))
+    assert.equal(result.metadata.mutation.replacements,1)
+    assert.equal(await fs.readFile(file,'utf8'),'one\nTWO\nthree')
+
     await readFull(read,root,'a.txt',cache)
-    await fs.writeFile(file,'one\nTWO\nthree','utf8')
-    await assert.rejects(() => edit.execute({path:'a.txt',oldText:'two',newText:'TWO'},ctx(root,cache)),/modified since it was read/i)
+    await fs.writeFile(file,'one\nTHREE\nthree','utf8')
+    await assert.rejects(() => edit.execute({path:'a.txt',oldText:'TWO',newText:'two'},ctx(root,cache)),/Could not find oldText.*re-read the relevant lines.*copy an exact anchor/i)
+  } finally { await fs.rm(root,{recursive:true,force:true}) }
+})
+
+test('13C targeted edit can modify a 12k-line file without requiring the model to read it all', async () => {
+  const root=await temp()
+  try {
+    const file=path.join(root,'large.ts')
+    const lines=Array.from({length:12000},(_,index)=>`// line ${index+1}`)
+    lines[10000]='export const target = "before";'
+    await fs.writeFile(file,lines.join('\n'),'utf8')
+    const {edit}=getTools()
+    const result=await edit.execute({path:'large.ts',oldText:'export const target = "before";',newText:'export const target = "after";'},ctx(root,new FileReadStateCache()))
+    assert.equal(result.metadata.mutation.replacements,1)
+    const updated=(await fs.readFile(file,'utf8')).split('\n')
+    assert.equal(updated.length,12000)
+    assert.equal(updated[10000],'export const target = "after";')
+    assert.equal(updated[0],'// line 1')
+    assert.equal(updated.at(-1),'// line 12000')
   } finally { await fs.rm(root,{recursive:true,force:true}) }
 })
 
@@ -89,7 +110,7 @@ test('13C edit rejects empty and identical edits and ambiguous matches by defaul
     const {read,edit}=getTools(); const cache=new FileReadStateCache(); await readFull(read,root,'a.txt',cache)
     await assert.rejects(() => edit.execute({path:'a.txt',oldText:'',newText:'x'},ctx(root,cache)),/oldText must not be empty/i)
     await assert.rejects(() => edit.execute({path:'a.txt',oldText:'x',newText:'x'},ctx(root,cache)),/No changes to apply/i)
-    await assert.rejects(() => edit.execute({path:'a.txt',oldText:'x',newText:'y'},ctx(root,cache)),/Found 2 matches/i)
+    await assert.rejects(() => edit.execute({path:'a.txt',oldText:'x',newText:'y'},ctx(root,cache)),/Found 2 exact matches.*Narrow the anchor.*fresh read_file/i)
   } finally { await fs.rm(root,{recursive:true,force:true}) }
 })
 

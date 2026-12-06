@@ -11,6 +11,7 @@ import { renderTextDiff } from '../diff/render.js'
 import type { DiffResult } from '../diff/render.js'
 import { within } from '../util/fs.js'
 import type { ProviderManagerProfile, ProviderManagerSnapshot, ProviderProfileDraft } from '../providers/manager.js'
+import { getProviderDescriptor, listProviderDescriptors } from '../providers/registry.js'
 import type { TodoItem } from '../tools/todo.js'
 import { PluginManagerController, type PluginManagerCallbacks, type PluginManagerMode, type PluginManagerSnapshot } from './tui/plugin-manager.js'
 import { detectColorCapability } from '../design-system/ansi.js'
@@ -648,23 +649,11 @@ export class TerminalUI {
     this.promptFocused = true
     this.turnAbort = controller
     this.turnEscape = ''
-    if (!this.editorReading && this.inputStream.isTTY) {
-      this.inputStream.setRawMode?.(true)
-      this.inputStream.resume()
-      this.inputStream.setEncoding('utf8')
-      this.inputStream.on('data', this.onTurnInput)
-    }
+    this.syncTurnInputOwnership()
     this.hideCursor()
   }
 
   endAgentTurn() {
-    if (!this.editorReading && this.inputStream.isTTY) {
-      this.inputStream.off('data', this.onTurnInput)
-      if (!this.inspector && !this.permission && !this.question && !this.providerManager && !this.pluginManager) {
-        this.inputStream.setRawMode?.(false)
-        this.inputStream.pause?.()
-      }
-    }
     this.turnAbort = null
     this.turnActive = false
     this.turnEscape = ''
@@ -680,6 +669,7 @@ export class TerminalUI {
     this.activeTool = null
     this.completionLabel = this.entries.some(entry => entry.kind === 'tool') ? 'Turn complete · changes applied' : 'Turn complete'
     this.completionFlashUntil = Date.now() + 900
+    this.syncTurnInputOwnership()
     this.scheduleRender()
   }
 
@@ -690,11 +680,31 @@ export class TerminalUI {
   private entryRevision(entry: Entry) { return this.entryRevisions.get(entry) ?? 0 }
 
   private interruptTurn() {
-    if (!this.turnAbort || !this.turnActive) return false
+    if (!this.turnAbort || !this.turnActive || this.turnAbort.signal.aborted) return false
     this.turnAbort.abort()
     this.setActivity('done', 'interrupting')
     this.setStatus('interrupting…', 'warn')
     return true
+  }
+
+  /** Interrupt the active turn when the prompt editor owns stdin. */
+  interruptActiveTurn() { return this.interruptTurn() }
+
+  /** Keep exactly one TTY input owner for the active editor/turn/inspector state. */
+  private syncTurnInputOwnership() {
+    if (!this.inputStream.isTTY || this.permission || this.question || this.providerManager || this.pluginManager) return
+    this.inputStream.off('data', this.onTurnInput)
+    this.inputStream.off('data', this.onInspectorData)
+    if (this.editorReading) return
+    if (this.inspector || this.turnActive) {
+      this.inputStream.setRawMode?.(true)
+      this.inputStream.resume()
+      this.inputStream.setEncoding('utf8')
+      this.inputStream.on('data', this.inspector ? this.onInspectorData : this.onTurnInput)
+    } else {
+      this.inputStream.setRawMode?.(false)
+      this.inputStream.pause?.()
+    }
   }
 
   appendAssistant(text: string) {
@@ -843,7 +853,11 @@ export class TerminalUI {
   isProviderManagerActive() { return this.providerManager !== null }
   isPluginManagerActive() { return this.pluginManager !== null }
   isInspectorActive() { return this.inspector !== null }
-  setEditorReading(active: boolean) { this.editorReading = active }
+  setEditorReading(active: boolean) {
+    if (this.editorReading === active) return
+    this.editorReading = active
+    this.syncTurnInputOwnership()
+  }
   isInputOverlayActive() { return this.inspector !== null }
   async handleInputOverlayKey(key: string) {
     if (!this.inspector) return false
@@ -894,7 +908,7 @@ export class TerminalUI {
     return await new Promise<string | undefined>((resolve) => {
       const initial: ProviderProfileDraft = {
         name: '',
-        provider: 'openai-compatible',
+        provider: listProviderDescriptors()[0]?.id || 'openai-compatible',
         model: '',
         baseUrl: 'https://api.openai.com/v1',
         apiKey: '',
@@ -1116,7 +1130,7 @@ export class TerminalUI {
   }
 
   private providerTypeOptions() {
-    return ['openai-compatible', 'anthropic', 'gemini']
+    return listProviderDescriptors().map(descriptor => descriptor.id)
   }
 
   private providerFormValue(field: ProviderManagerField) {
@@ -1125,9 +1139,7 @@ export class TerminalUI {
   }
 
   private providerDefaultBaseUrl(provider: string) {
-    if (provider === 'anthropic') return 'https://api.anthropic.com/v1'
-    if (provider === 'gemini') return 'https://generativelanguage.googleapis.com'
-    return 'https://api.openai.com/v1'
+    return getProviderDescriptor(provider)?.defaultBaseUrl || ''
   }
 
   private setProviderFormValue(field: ProviderManagerField, value: string, cursor = value.length) {
@@ -1169,7 +1181,8 @@ export class TerminalUI {
           this.scheduleRender()
           return
         }
-        pending.formFields = { name: '', provider: 'openai-compatible', model: '', baseUrl: 'https://api.openai.com/v1', apiKey: '' }
+        const firstProvider = listProviderDescriptors()[0]
+        pending.formFields = { name: '', provider: firstProvider?.id || 'openai-compatible', model: '', baseUrl: firstProvider?.defaultBaseUrl || '', apiKey: '' }
         pending.formCursors = { name: 0, provider: 0, model: 0, baseUrl: pending.formFields.baseUrl.length, apiKey: 0 }
         pending.existingName = undefined
         pending.formField = 0
@@ -1199,7 +1212,7 @@ export class TerminalUI {
       if (pending.screen === 'edit') {
         const profile = pending.profiles[pending.selected]
         if (!profile) return
-        pending.formFields = { name: profile.name, provider: profile.provider, model: profile.model, baseUrl: profile.baseUrl, apiKey: '' }
+        pending.formFields = { name: profile.name, provider: profile.descriptorId || profile.adapterId || profile.provider, model: profile.model, baseUrl: profile.baseUrl, apiKey: '' }
         pending.formCursors = { name: profile.name.length, provider: 0, model: profile.model.length, baseUrl: profile.baseUrl.length, apiKey: 0 }
         pending.existingName = profile.name
         pending.formField = 0
@@ -1263,7 +1276,8 @@ export class TerminalUI {
         pending.selected = 0
         pending.formField = 0
         pending.existingName = undefined
-        pending.formFields = { name: '', provider: 'openai-compatible', model: '', baseUrl: 'https://api.openai.com/v1', apiKey: '' }
+        const firstProvider = listProviderDescriptors()[0]
+        pending.formFields = { name: '', provider: firstProvider?.id || 'openai-compatible', model: '', baseUrl: firstProvider?.defaultBaseUrl || '', apiKey: '' }
         pending.formCursors = { name: 0, provider: 0, model: 0, baseUrl: pending.formFields.baseUrl.length, apiKey: 0 }
         this.scheduleRender()
       }
@@ -1591,6 +1605,16 @@ export class TerminalUI {
       // interrupt. In particular, SGR mouse reports may arrive split across
       // multiple stdin chunks on mobile terminals.
       if (ch === '\x1b') {
+        // A second bare Escape can arrive in the same read() call before the
+        // standalone-Escape timer fires. Treat the first press as an interrupt
+        // instead of accumulating an unrecognized ESC ESC sequence forever.
+        if (this.turnEscape === '\x1b') {
+          if (this.turnEscapeTimer) { clearTimeout(this.turnEscapeTimer); this.turnEscapeTimer = undefined }
+          this.turnEscape = ''
+          this.interruptTurn()
+          i++
+          continue
+        }
         const remainder = text.slice(i)
         if (remainder.startsWith('\x1b[<')) {
           const match = remainder.match(/^\x1b\[<(\d+);(\d+);(\d+)([mM])/)
@@ -2236,13 +2260,7 @@ export class TerminalUI {
     this.inspectorEscape = ''
     this.setActivity('idle', '')
     this.status = ''
-    this.inputStream.off('data', this.onTurnInput)
-    if (this.inputStream.isTTY && !this.editorReading) {
-      this.inputStream.setRawMode?.(true)
-      this.inputStream.resume()
-      this.inputStream.setEncoding('utf8')
-    }
-    if (this.inputStream.isTTY) this.inputStream.on('data', this.onInspectorData)
+    this.syncTurnInputOwnership()
     this.render()
   }
 
@@ -2253,18 +2271,12 @@ export class TerminalUI {
     this.inspector = null
     this.inspectorEscape = ''
     if (this.turnActive) {
-      if (this.inputStream.isTTY) this.inputStream.on('data', this.onTurnInput)
       this.promptFocused = false
       this.setActivity(this.activeTool ? (this.activeTool.waiting ? 'permission' : 'tool') : 'thinking', this.activeTool ? (this.activeTool.waiting ? 'permission required' : `running ${this.activeTool.name}`) : 'thinking')
-    } else if (!this.editorReading) {
-      if (this.inputStream.isTTY) {
-        this.inputStream.setRawMode?.(false)
-        this.inputStream.pause?.()
-      }
-      this.promptFocused = true
     } else {
       this.promptFocused = true
     }
+    this.syncTurnInputOwnership()
     if (render) this.render()
   }
 
@@ -2336,6 +2348,13 @@ export class TerminalUI {
         continue
       }
       if (this.inspectorEscape) {
+        if (this.inspectorEscape === '\x1b' && ch === '\x1b') {
+          if (this.inspectorEscapeTimer) { clearTimeout(this.inspectorEscapeTimer); this.inspectorEscapeTimer = undefined }
+          this.inspectorEscape = ''
+          this.closeInspector()
+          this.interruptTurn()
+          continue
+        }
         if (this.inspectorEscapeTimer) { clearTimeout(this.inspectorEscapeTimer); this.inspectorEscapeTimer = undefined }
         this.inspectorEscape += ch
         const seq = this.inspectorEscape
@@ -2569,7 +2588,7 @@ export class TerminalUI {
   }
 
   private header(width: number) {
-    const version = this.options.version ?? '1.18.0'
+    const version = this.options.version ?? '1.19.0'
     const banner = renderBanner({ width, version, theme: this.theme, capability: this.colorCapability, style: this.bannerStyle, effect: this.motionMode === 'reduced' ? 'off' : this.bannerEffect, frame: this.motionMode === 'full' ? animationFrame(Date.now(), Math.max(16, this.motionIntervalMs() || 120)) : 0, animations: this.motionMode === 'full' })
     if (width >= 52) {
       const mode = this.options.mode ? this.options.mode[0]!.toUpperCase() + this.options.mode.slice(1) : 'Build'
@@ -2580,7 +2599,7 @@ export class TerminalUI {
   }
 
   private compactHeader(width: number) {
-    const version = this.options.version ?? '1.18.0'
+    const version = this.options.version ?? '1.19.0'
     const label = `${paint('>_', { fg: this.theme.primary, capability: this.colorCapability, attrs: { bold: true } })} ${paint('TermAgent', { fg: this.theme.text, capability: this.colorCapability, attrs: { bold: true } })} ${paint(`v${version}`, { fg: this.theme.muted, capability: this.colorCapability })}`
     return [padRow(clip(label, width), width)]
   }
@@ -2795,7 +2814,7 @@ export class TerminalUI {
 
     if (pending.screen === 'menu') {
       const active = pending.activeName ? pending.profiles.find(p => p.name === pending.activeName) : undefined
-      const activeText = active ? `${active.name} · ${active.provider} · ${active.model}` : 'environment/default'
+      const activeText = active ? `${active.name} · ${providerLabel(active.descriptorId || active.provider)} · ${active.model}` : 'environment/default'
       rows.push(line(`${BORDER}│${RESET}  ${BOLD}Active:${RESET} ${clip(activeText, inner - 12)}`))
       if (pending.message) rows.push(line(`${BORDER}│${RESET}  ${GREEN}${clip(pending.message, inner - 4)}${RESET}`))
       const options = [
@@ -2818,8 +2837,8 @@ export class TerminalUI {
         const selected = pending.selected === i
         const active = p.name === pending.activeName
         const label = p.name === '__environment__' ? 'Environment / default' : p.name
-        const suffix = p.name === '__environment__' ? p.model : `${p.provider} · ${p.model}`
-        const cred = p.apiKeyConfigured ? ' · key configured' : ''
+        const suffix = p.name === '__environment__' ? p.model : `${providerLabel(p.descriptorId || p.provider)} · ${p.model}`
+        const cred = p.authMethod === 'cloud-identity' ? ' · cloud identity ready' : p.apiKeyConfigured ? ' · key configured' : ''
         rows.push(line(`${selected ? `${GREEN}›${RESET}` : ' '} ${BOLD}[${Math.min(9, i + 1)}] ${clip(label, Math.max(8, inner - 28))}${RESET} ${active ? `${GREEN}●${RESET}` : ' '} ${DIM}${clip(`${suffix}${cred}`, Math.max(8, inner - 30))}${RESET}`, selected ? SELECT : BG2))
         if (p.name !== '__environment__' && width >= 72) rows.push(line(`${BORDER}│${RESET}      ${DIM}${clip(p.baseUrl, inner - 8)}${RESET}`))
       })
@@ -2997,10 +3016,7 @@ function toolSummary(name: string, argsJson: string) {
 
 function providerLabel(provider: string) {
   if (!provider) return 'Provider'
-  if (provider === 'openai-compatible') return 'OpenAI Compatible'
-  if (provider === 'anthropic') return 'Anthropic'
-  if (provider === 'gemini') return 'Google Gemini'
-  return provider
+  return getProviderDescriptor(provider)?.label || provider
 }
 
 function shortTitle(title: string) {

@@ -1,8 +1,8 @@
-import type { Provider } from '../providers/openai-compatible.js'
+import type { Provider } from '../providers/types.js'
 import type { ProviderConfig } from '../providers/types.js'
 import { SessionStore } from '../session/store.js'
 import { TaskManager, type TaskRecord } from '../tasks/manager.js'
-import { persistedSubagentConfigForTask } from '../tasks/task-provider.js'
+import { childProviderSnapshot, sameChildProviderRoute } from '../tasks/task-provider.js'
 import type { ToolDefinition } from './types.js'
 import { ToolRegistry } from './registry.js'
 import { sessionTodoTool } from './session-todo.js'
@@ -26,8 +26,8 @@ function taskResultState(task:TaskRecord):'completed'|'error'|'cancelled'|'runni
 export function taskTool(provider:Provider, store:SessionStore, parentRegistry:ToolRegistry, manager:TaskManager=new TaskManager(), providerConfig?:ProviderConfig):ToolDefinition {
   return {
     name:'task', risk:'shell',
-    description:'Run a focused child coding task with a durable task id. Optional specialist roles restrict tools and behavior. Foreground waits for completion; background returns immediately and notifies the parent when the task finishes. Reusing task_id resumes the same child session, or queues a message when it is already running.',
-    schema:{type:'object',properties:{description:{type:'string',minLength:1},prompt:{type:'string',minLength:1},task_id:{type:'string'},background:{type:'boolean'},scope_paths:{type:'array',items:{type:'string'}},context:{type:'string'},role:{type:'string',enum:specialistRoleNames()}},required:['prompt']},
+    description:'Run a focused child coding task with a durable task id. Optional specialist roles restrict tools and behavior. Foreground waits for completion; background returns immediately and notifies the parent when the task finishes. Reusing task_id resumes the same child session, or queues a message when it is already running. Equivalent duplicate launches are rejected; retry_reason is required to explain a materially changed cause before relaunching an equivalent terminal task.',
+    schema:{type:'object',properties:{description:{type:'string',minLength:1},prompt:{type:'string',minLength:1},task_id:{type:'string'},background:{type:'boolean'},scope_paths:{type:'array',items:{type:'string'}},context:{type:'string'},role:{type:'string',enum:specialistRoleNames()},retry_reason:{type:'string',minLength:12,maxLength:500,description:'Required to launch an equivalent terminal task again; explain the materially changed cause or configuration.'}},required:['prompt']},
     async execute(args,ctx){
       const prompt=String(args.prompt||'').trim()
       if(!prompt)throw new Error('task prompt must not be empty')
@@ -41,7 +41,6 @@ export function taskTool(provider:Provider, store:SessionStore, parentRegistry:T
       const role=specialistRole(typeof args.role==='string' ? args.role : 'general')
       const roleAllowedTools=restrictSpecialistTools(role.name,policy.allowedTools)
       if(role.name !== 'general' && roleAllowedTools.length===0) throw new Error(`Specialist role '${role.name}' has no tools permitted by the parent policy.`)
-      const persistedProvider=persistedSubagentConfigForTask(provider,providerConfig)
       let task:TaskRecord
 
       if(args.task_id){
@@ -58,10 +57,27 @@ export function taskTool(provider:Provider, store:SessionStore, parentRegistry:T
           const text=waited.result||waited.error||waited.output||''
           return {title:description,output:renderTask(waited,taskResultState(waited),text),metadata:{taskId:waited.id,childSessionId:waited.childSessionId,status:waited.status}}
         }
-        task=await manager.resume(existing.id,effectivePrompt)
-        task=await manager.update(task.id,{parentSessionId:existing.parentSessionId||ctx.sessionID,scopePaths:existing.scopePaths||scopePaths,permissionMode:existing.permissionMode||policy.mode,permissionRules:existing.permissionRules||policy.rules,allowedTools:existing.allowedTools||roleAllowedTools,background,provider:existing.provider||persistedProvider,specialistRole:existing.specialistRole||role.name,delegationDepth:existing.delegationDepth??((ctx.delegationDepth||0)+1),parentTaskId:existing.parentTaskId||ctx.taskId})
+        const providerSnapshot=childProviderSnapshot(provider,providerConfig,{config:ctx.providerConfig,route:ctx.providerRoute})
+        if(existing.providerRoute && existing.providerRoute.id !== providerSnapshot.route.id){
+          throw new Error(`Task ${existing.id} is bound to provider route ${existing.providerRoute.providerId}/${existing.providerRoute.model} (${existing.providerRoute.id.slice(0,12)}); select the same route to resume its child session.`)
+        }
+        if(existing.provider&&!existing.providerRoute&&!sameChildProviderRoute(existing.provider,providerSnapshot.config)){
+          throw new Error(`Task ${existing.id} is bound to provider route ${existing.provider.provider||'unknown'}/${existing.provider.model||'unknown'} at ${existing.provider.baseUrl||'unknown'}; select the same route to resume its child session.`)
+        }
+        if(!existing.provider){
+          task=await manager.update(existing.id,{provider:providerSnapshot.config,providerRoute:providerSnapshot.route})
+          await manager.bindProviderCredential(existing.id,providerSnapshot.credential)
+        }else if(existing.providerRoute?.id===providerSnapshot.route.id || sameChildProviderRoute(existing.provider,providerSnapshot.config)){
+          task=await manager.update(existing.id,{provider:providerSnapshot.config,providerRoute:providerSnapshot.route})
+          await manager.bindProviderCredential(existing.id,providerSnapshot.credential)
+        }else{
+          task=existing
+        }
+        task=await manager.resume(task.id,effectivePrompt)
+        task=await manager.update(task.id,{parentSessionId:existing.parentSessionId||ctx.sessionID,scopePaths:existing.scopePaths||scopePaths,permissionMode:existing.permissionMode||policy.mode,permissionRules:existing.permissionRules||policy.rules,allowedTools:existing.allowedTools||roleAllowedTools,background,provider:existing.provider||providerSnapshot.config,providerRoute:existing.providerRoute||providerSnapshot.route,specialistRole:existing.specialistRole||role.name,delegationDepth:existing.delegationDepth??((ctx.delegationDepth||0)+1),parentTaskId:existing.parentTaskId||ctx.taskId,parentTurnId:ctx.turnId})
       } else {
-        task=await manager.createAgent(effectivePrompt,ctx.cwd,persistedProvider,scopePaths,ctx.sessionID,{permissionMode:policy.mode,permissionRules:policy.rules,allowedTools:roleAllowedTools,background,specialistRole:role.name,delegationDepth:(ctx.delegationDepth||0)+1,parentTaskId:ctx.taskId})
+        const providerSnapshot=childProviderSnapshot(provider,providerConfig,{config:ctx.providerConfig,route:ctx.providerRoute})
+        task=await manager.createAgent(effectivePrompt,ctx.cwd,providerSnapshot.config,scopePaths,ctx.sessionID,{permissionMode:policy.mode,permissionRules:policy.rules,allowedTools:roleAllowedTools,background,specialistRole:role.name,delegationDepth:(ctx.delegationDepth||0)+1,parentTaskId:ctx.taskId,parentTurnId:ctx.turnId,providerCredential:providerSnapshot.credential,providerRoute:providerSnapshot.route,retryReason:typeof args.retry_reason==='string'?args.retry_reason:undefined})
       }
 
       await manager.spawnWorker(task.id)

@@ -4,6 +4,7 @@ import { PermissionGate } from '../tools/permissions.js'
 import { ToolRegistry } from '../tools/registry.js'
 import { builtinTools } from '../tools/builtin.js'
 import { createProvider } from '../providers/registry.js'
+import { assertProviderRouteMatches, assertProviderRouteSnapshotIntegrity, isProviderRouteSnapshot } from '../providers/route.js'
 import { Agent } from '../agent/agent.js'
 import { loadInstructions } from '../context/instructions.js'
 import { buildRepositoryMap, formatRepositoryMap } from '../context/repository.js'
@@ -22,14 +23,16 @@ import type { TaskActivity } from './manager.js'
 const DEFAULT_SHELL_TIMEOUT_MS = 120_000
 const DEFAULT_OUTPUT_BYTES = 20_000
 
-function normalizeProvider(task:TaskRecord){
+export function normalizeProvider(task:TaskRecord,workerCredential?:string){
   if(!task.provider) throw new Error('Agent task is missing provider configuration')
-  return task.provider
+  if(task.providerCredentialRef&&!workerCredential) throw new Error(`Task ${task.id} requires a process-local provider credential, but the worker did not receive its private handoff.`)
+  return {...task.provider,...(workerCredential?{apiKey:workerCredential}:{})}
 }
 
 function renderSpecialistText(task:TaskRecord){
   const role=specialistRole(task.specialistRole)
-  return `\nSPECIALIST ROLE: ${role.name}. ${role.prompt}\nROLE TOOL POLICY: ${role.allowedTools.length ? role.allowedTools.join(', ') : 'inherit parent policy'}. Maximum rounds for this role: ${role.maxRounds}.`
+  const roundPolicy=role.maxRounds>0 ? String(role.maxRounds) : 'unlimited by default (unless TERMAGENT_MAX_TOOL_ROUNDS is set)'
+  return `\nSPECIALIST ROLE: ${role.name}. ${role.prompt}\nROLE TOOL POLICY: ${role.allowedTools.length ? role.allowedTools.join(', ') : 'inherit parent policy'}. Maximum rounds for this role: ${roundPolicy}.`
 }
 
 function renderScopeText(task:TaskRecord){
@@ -46,7 +49,29 @@ async function createChildSession(store:SessionStore,task:TaskRecord,providerMod
     if(pathResolveSafe(loaded.meta.cwd)!==pathResolveSafe(task.cwd)) throw new Error(`Child task ${task.id} belongs to ${loaded.meta.cwd}, not ${task.cwd}`)
     return loaded.meta
   }
-  return await store.create(task.cwd,providerModel,task.parentSessionId?{id:task.parentSessionId,at:task.started}:undefined)
+  return await store.create(task.cwd,providerModel,task.parentSessionId?{id:task.parentSessionId,at:task.started,kind:'subagent'}:undefined)
+}
+
+/**
+ * Detached workers cannot prompt on stdin (their stdio is intentionally ignored).
+ * Mirror their permission requests into the owning parent session and wait on
+ * that durable interaction so the Web View/terminal can resolve them normally.
+ */
+export function createWorkerPermissionGate(store:SessionStore,task:TaskRecord,childSessionId:string){
+  const interactionSessionId=task.parentSessionId||childSessionId
+  const gate=new PermissionGate(task.permissionMode||'deny',process.stdin,process.stdout,task.permissionRules||[],store,{
+    interactionSessionId,
+    originSessionId:childSessionId,
+    taskId:task.id,
+    specialistRole:task.specialistRole||'general',
+  })
+  gate.setRequester(async request=>{
+    const resolved=await store.waitForInteractionResolution(request.sessionId,request.requestId,request.signal)
+    if(resolved.kind!=='permission') throw new Error(`Interaction ${request.requestId} is not a permission request`)
+    if(resolved.status!=='resolved'||!resolved.resolution) return 'deny'
+    return resolved.resolution.decision
+  })
+  return gate
 }
 
 function pathResolveSafe(value:string){ return path.resolve(value) }
@@ -67,7 +92,7 @@ function compactActivityText(value:string,max=180){
   return text.length>max?`${text.slice(0,max-1)}…`:text
 }
 
-export async function runTaskWorker(id:string, suppliedManager?:TaskManager){
+export async function runTaskWorker(id:string, suppliedManager?:TaskManager, providerCredential?:string){
   const manager=suppliedManager||new TaskManager()
   let task=await manager.get(id)
   if(!(await manager.claimWorker(id,process.pid,process.env.TERMAGENT_WORKER_TOKEN))) return
@@ -78,8 +103,14 @@ export async function runTaskWorker(id:string, suppliedManager?:TaskManager){
   try{
     if(task.kind==='shell') return await runShell(task,manager)
     if(task.kind!=='agent') throw new Error(`Unsupported task kind: ${task.kind}`)
-    const providerConfig=normalizeProvider(task)
+    const resolvedCredential=providerCredential||await manager.resolveProcessLocalProviderCredential(task.id)
+    const providerConfig=normalizeProvider(task,resolvedCredential)
     const provider=createProvider(providerConfig)
+    if(task.providerRoute){
+      if(!isProviderRouteSnapshot(task.providerRoute)) throw new Error(`Task ${task.id} contains an invalid provider route snapshot`)
+      assertProviderRouteSnapshotIntegrity(task.providerRoute)
+      assertProviderRouteMatches(task.providerRoute,provider,providerConfig)
+    }
     provider.setRole?.('subagent')
     provider.setTurnContext?.({userText:task.prompt||'',turnNumber:1})
     const contextLimits=resolveContextLimits({providerConfig:provider.getActiveConfig?.()||provider.config,configuredContextWindow:Number(process.env.TERMAGENT_MAX_CONTEXT_TOKENS||0)||undefined})
@@ -96,7 +127,7 @@ export async function runTaskWorker(id:string, suppliedManager?:TaskManager){
       }).catch(()=>{})
     }
 
-    const gate=new PermissionGate(task.permissionMode||'deny',process.stdin,process.stdout,task.permissionRules||[])
+    const gate=createWorkerPermissionGate(store,task,session.id)
     const registry=new ToolRegistry(gate)
     const scoped=Boolean(task.scopePaths?.length)
     builtinTools({
@@ -123,7 +154,11 @@ export async function runTaskWorker(id:string, suppliedManager?:TaskManager){
       provider,
       registry,
       store,
-      Math.min(Number(process.env.TERMAGENT_MAX_TOOL_ROUNDS||80), role.maxRounds),
+      (() => {
+        const configured=Number(process.env.TERMAGENT_MAX_TOOL_ROUNDS ?? 0)
+        const limits=[role.maxRounds,configured].filter(value=>Number.isSafeInteger(value)&&value>0)
+        return limits.length ? Math.min(...limits) : 0
+      })(),
       Number(process.env.TERMAGENT_MAX_CONTEXT_TOKENS||0),
       4,
       (message:string)=>{const at=Date.now();recordActivity({kind:'status',label:compactActivityText(message,140),at,outcome:'running'},'status',{message:compactActivityText(message,220)})},
@@ -131,6 +166,8 @@ export async function runTaskWorker(id:string, suppliedManager?:TaskManager){
       {threshold:Number(process.env.TERMAGENT_COMPACTION_THRESHOLD||0.82),reserveTokens:Number(process.env.TERMAGENT_CONTEXT_RESERVE||768),recentTokens:Number(process.env.TERMAGENT_CONTEXT_RECENT||3000)},
       undefined,
       {maxLines:Number(process.env.TERMAGENT_TOOL_OUTPUT_MAX_LINES||2000),maxBytes:Number(process.env.TERMAGENT_TOOL_OUTPUT_MAX_BYTES||51200),retentionDays:Number(process.env.TERMAGENT_TOOL_OUTPUT_RETENTION_DAYS||7)},
+      undefined,
+      manager,
     )
 
     let nextPrompt=task.prompt||''

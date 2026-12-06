@@ -192,7 +192,7 @@ test('14H context and repository allocations scale with verified model windows w
   assert.equal(route.contextSource, 'provider-profile')
   assert.equal(route.maxOutputTokens, 64_000)
 
-  const sample = JSON.parse(await fs.readFile(new URL('../.termagent-example.json', import.meta.url), 'utf8'))
+  const sample = JSON.parse(await fs.readFile(new URL('../docs/examples/termagent-example.json', import.meta.url), 'utf8'))
   assert.equal(Object.hasOwn(sample, 'maxContextTokens'), false)
 })
 
@@ -494,6 +494,12 @@ test('14H context limit resolution honors explicit overrides, provider metadata,
   assert.equal(adapter.contextSource, 'conservative-fallback')
   assert.equal(adapter.maxOutputTokens, 8192)
   assert.equal(adapter.outputSource, 'adapter-config')
+
+  const smallOutput = resolveContextLimits({ providerConfig: {
+    provider: 'compatible', model: 'tiny-output-model', baseUrl: 'https://compatible.example/v1', maxTokens: 100,
+  }, configuredContextWindow: 1800 })
+  assert.equal(smallOutput.maxOutputTokens, 100)
+  assert.equal(smallOutput.outputSource, 'adapter-config')
 })
 
 test('14H provider-reported cache tokens are included in current request context occupancy', async () => {

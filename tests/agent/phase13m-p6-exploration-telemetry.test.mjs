@@ -118,8 +118,12 @@ test('13M-P6 telemetry records exploration efficiency counters', async () => {
   })
 })
 
-test('13M-P6 reproduces the 33-call-shaped crypto.py reread workload and terminates on semantic no-progress', async () => {
+test('13M-P6 reproduces the 33-call-shaped crypto.py reread workload with explicitly configured semantic protection', async () => {
   const root = await temp()
+  const previousLoopEnv = Object.fromEntries(['TERMAGENT_SEMANTIC_NUDGE_THRESHOLD','TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD','TERMAGENT_SEMANTIC_LOOP_THRESHOLD'].map(key => [key, process.env[key]]))
+  process.env.TERMAGENT_SEMANTIC_NUDGE_THRESHOLD = '1'
+  process.env.TERMAGENT_SEMANTIC_CONSTRAIN_THRESHOLD = '2'
+  process.env.TERMAGENT_SEMANTIC_LOOP_THRESHOLD = '3'
   try {
     const fixture = JSON.parse(await fs.readFile(path.join(process.cwd(), 'tests/fixtures/phase13m-p6-crypto-33-call.json'), 'utf8'))
     assert.equal(fixture.totalPotentialToolCalls, 33)
@@ -185,6 +189,10 @@ test('13M-P6 reproduces the 33-call-shaped crypto.py reread workload and termina
       terminationReason: 'semantic-no-progress',
     })
   } finally {
+    for (const [key, value] of Object.entries(previousLoopEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     await fs.rm(root, { recursive: true, force: true })
   }
 })

@@ -62,7 +62,12 @@ export function restoreWorkflow(events: readonly {type:string;data?:any}[]): Wor
 }
 
 export class ExecutionWorkflow {
-  constructor(public state: WorkflowState, private readonly maxVerificationFailures=3) {}
+  constructor(
+    public state: WorkflowState,
+    private readonly maxVerificationFailures=3,
+    private readonly maxNoProgressRounds=Number.MAX_SAFE_INTEGER,
+    private readonly maxRepeatedToolCalls=32,
+  ) {}
 
   transitionTo(next: WorkflowPhase, reason:string) {
     if(next===this.state.phase) return
@@ -89,8 +94,8 @@ export class ExecutionWorkflow {
     const lower=output.toLowerCase()
     const repeated=this.state.lastToolSignature===signature ? this.state.repeatedCallCount+1 : 0
     let state: WorkflowState={...this.state,lastToolSignature:signature,repeatedCallCount:repeated}
-    if(repeated>=4){
-      this.state={...state,phase:'blocked',lastProgress:`repeated tool call loop detected: ${name}`}
+    if(repeated>=this.maxRepeatedToolCalls-1){
+      this.state={...state,phase:'blocked',lastProgress:`repeated tool call loop detected: ${name} (${repeated+1} identical calls)`}
       return
     }
     if(writeTools.has(name)) {
@@ -126,20 +131,21 @@ export class ExecutionWorkflow {
       if(this.state.phase==='building' || this.state.phase==='iterating') next={...next,phase:'verifying',iteration:this.state.iteration+(this.state.phase==='iterating'?1:0),dirty:false,verificationPassed:false,noProgressRounds:0}
     } else if(this.state.phase==='planning' && this.state.planItems>0) {
       next={...next,phase:'building',noProgressRounds:0}
-    } else if(!meaningfulProgress) {
+    } else if(!meaningfulProgress || !hadCalls) {
+      // Lack of a file mutation in one round is not a reason to abandon a
+      // build. Keep the current phase and allow a much longer reasoning or
+      // implementation sequence before classifying it as stalled.
       next={...next,noProgressRounds:this.state.noProgressRounds+1}
-      if(this.state.phase==='building' || this.state.phase==='iterating') next={...next,phase:'verifying',noProgressRounds:0}
-    } else if(!hadCalls) {
-      next={...next,noProgressRounds:this.state.noProgressRounds+1}
+    } else {
+      next={...next,noProgressRounds:0}
     }
     this.state=next
   }
 
   assertProgressAllowed() {
-    if(this.state.phase==='blocked') throw new Error(`Autonomous workflow blocked: ${this.state.lastProgress||'no progress'}`)
-    if(this.state.noProgressRounds>=3) {
-      this.state={...this.state,phase:'blocked'}
-      throw new Error('Autonomous workflow stopped after repeated no-progress rounds')
+    if(this.state.phase==='blocked') return
+    if(this.state.noProgressRounds>=this.maxNoProgressRounds) {
+      this.state={...this.state,phase:'blocked',lastProgress:`workflow stopped after ${this.state.noProgressRounds} consecutive no-progress rounds`}
     }
   }
 

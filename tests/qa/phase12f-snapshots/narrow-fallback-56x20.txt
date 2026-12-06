@@ -18,4 +18,3 @@
 ╰──────────────────────────────────────────────────────╯
 esc  Ctrl+P commands   Ctrl+E reasoning   Ctrl+O details
 /workspace/project                                      
- 

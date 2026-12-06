@@ -199,9 +199,23 @@ export function accountContext(
     .reduce((sum, message) => sum + estimateMessageTokens(message), 0)
   const instructionTokens = systemMessages.filter(message => /Project instructions:/i.test(message.content || '')).reduce((sum, message) => sum + estimateTokens((message.content || '').split('Repository context:')[0]), 0)
   const repositoryTokens = systemMessages.filter(message => /Repository context:/i.test(message.content || '')).reduce((sum, message) => sum + estimateTokens((message.content || '').split('Repository context:')[1] || ''), 0)
-  const skillDescriptorTokens = systemMessages.filter(message => /Relevant skills \(descriptors only\):/i.test(message.content || '')).reduce((sum, message) => sum + estimateTokens((message.content || '').split('Relevant skills (descriptors only):')[1] || ''), 0)
+  const skillDescriptorTokens = systemMessages.reduce((sum, message) => {
+    const content = message.content || ''
+    const heading = /(?:Relevant skills \(descriptors only\)|Available skills \(likely matches first; descriptors only\)):/i.exec(content)
+    if (!heading || heading.index === undefined) return sum
+    const afterHeading = content.slice(heading.index + heading[0].length)
+    const descriptorSection = afterHeading.split(/\n\n(?:Explicitly loaded skill:|Restored skill context:)/i)[0] || ''
+    return sum + estimateTokens(descriptorSection)
+  }, 0)
   const loadedSkillTokens = systemMessages.filter(message => /<restored_skill|<skill>/i.test(message.content || '')).reduce((sum, message) => sum + estimateMessageTokens(message), 0)
-  const multimodal = messages.reduce((sum, message) => sum + (Array.isArray((message as any).images) ? estimateTokens((message as any).images) : 0), 0)
+  const multimodal = messages.reduce((sum, message) => {
+    const imageCount = Array.isArray(message.images) ? message.images.length : 0
+    const documentCount = Array.isArray(message.documents) ? message.documents.length : 0
+    // Media payload tokens are model-specific. Reserve a bounded placeholder per
+    // attachment; Bedrock's CountTokens operation replaces this estimate when
+    // the request is close enough to the context limit and AWS identity is available.
+    return sum + imageCount * 1_024 + documentCount * 2_048
+  }, 0)
   const systemTotal = messageCategoryTokens(systemMessages, () => true)
   const systemNotices = Math.max(0, systemTotal - summaries - skills)
   const toolDefinitions = estimateToolSchemasTokens(tools)

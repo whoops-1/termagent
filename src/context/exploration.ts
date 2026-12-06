@@ -34,9 +34,35 @@ export interface ExplorationSearchObservation {
   query?: string
   path?: string
   include?: string
+  offset?: number
+  limit?: number
+  tokens?: number
+  truncated?: boolean
+  nextOffset?: number
+  outputTruncated?: boolean
   discoveredFiles: string[]
   symbols: string[]
   resultKeys: string[]
+}
+
+export type SearchPreflightDecision =
+  | { allowed: true }
+  | { allowed: false; reason: string; kind: 'in-flight' | 'completed-page' }
+
+type SearchPageDescriptor = {
+  kind: 'grep' | 'glob' | 'repo_map'
+  queryKey: string
+  pageKey: string
+  offset: number
+  limit?: number
+  tokens?: number
+}
+
+type SearchPageRecord = SearchPageDescriptor & {
+  truncated: boolean
+  outputTruncated: boolean
+  nextOffset?: number
+  revision: number
 }
 
 export interface ExplorationSymbolObservation {
@@ -198,29 +224,33 @@ function searchPayload(toolName: string, args: Record<string, unknown>, metadata
 }
 
 function settledVerificationFacts(toolName: string, metadata: Record<string, unknown>): string[] {
-  const lspRaw = metadata.lspDiagnostics
-  if (lspRaw && typeof lspRaw === 'object' && !Array.isArray(lspRaw)) {
-    const record = lspRaw as Record<string, unknown>
-    const status = typeof record.status === 'string' ? record.status.toLowerCase() : ''
-    const terminal = ['clean', 'failed', 'timed_out', 'cancelled'].includes(status)
-    if (!terminal) return []
-    const serverId = typeof record.serverId === 'string' ? record.serverId : ''
-    const filePath = typeof record.filePath === 'string' ? record.filePath : ''
-    if (!serverId || !filePath) return []
-    const diagnostics = Array.isArray(record.diagnostics)
-      ? record.diagnostics.filter(item => item && typeof item === 'object').slice(0, 40)
-      : []
-    const signature = evidenceKey({
-      kind: 'lsp-diagnostics',
-      serverId,
-      filePath,
-      status,
-      diagnosticCount: Number(record.diagnosticCount) || 0,
-      errorCount: Number(record.errorCount) || 0,
-      warningCount: Number(record.warningCount) || 0,
-      diagnostics,
+  const rawLsp = metadata.lspDiagnostics
+  const lspRecords = Array.isArray(rawLsp) ? rawLsp : rawLsp && typeof rawLsp === 'object' ? [rawLsp] : []
+  if (lspRecords.length) {
+    return lspRecords.flatMap(value => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+      const record = value as Record<string, unknown>
+      const status = typeof record.status === 'string' ? record.status.toLowerCase() : ''
+      const terminal = ['clean', 'failed', 'timed_out', 'cancelled'].includes(status)
+      if (!terminal) return []
+      const serverId = typeof record.serverId === 'string' ? record.serverId : ''
+      const filePath = typeof record.filePath === 'string' ? record.filePath : ''
+      if (!serverId || !filePath) return []
+      const diagnostics = Array.isArray(record.diagnostics)
+        ? record.diagnostics.filter(item => item && typeof item === 'object').slice(0, 40)
+        : []
+      const signature = evidenceKey({
+        kind: 'lsp-diagnostics',
+        serverId,
+        filePath,
+        status,
+        diagnosticCount: Number(record.diagnosticCount) || 0,
+        errorCount: Number(record.errorCount) || 0,
+        warningCount: Number(record.warningCount) || 0,
+        diagnostics,
+      })
+      return [`lsp:${status}:${signature}`]
     })
-    return [`lsp:${status}:${signature}`]
   }
 
   const raw = metadata.verificationFacts ?? metadata.verification
@@ -255,6 +285,12 @@ export class ExplorationState {
   private readonly symbols = new Map<string, ExplorationSymbolObservation>()
   private readonly discovered = new Set<string>()
   private readonly verificationFacts = new Set<string>()
+  // These maps deliberately do not appear in snapshots: a new Agent run must
+  // revalidate the filesystem rather than trusting searches from an older turn.
+  private readonly completedSearchPages = new Map<string, SearchPageRecord>()
+  private readonly pendingSearchPages = new Map<string, string>()
+  private readonly pendingSearchByCall = new Map<string, { pageKey: string; revision: number }>()
+  private searchRevision = 0
   private progressRevision = 0
   private lastProgress: string | undefined
 
@@ -347,6 +383,12 @@ export class ExplorationState {
         ...(typeof item.query === 'string' ? { query: item.query } : {}),
         ...(typeof item.path === 'string' ? { path: item.path } : {}),
         ...(typeof item.include === 'string' ? { include: item.include } : {}),
+        ...(Number.isSafeInteger(Number(item.offset)) && Number(item.offset) >= 0 ? { offset: Number(item.offset) } : {}),
+        ...(Number.isSafeInteger(Number(item.limit)) && Number(item.limit) > 0 ? { limit: Number(item.limit) } : {}),
+        ...(Number.isSafeInteger(Number(item.tokens)) && Number(item.tokens) > 0 ? { tokens: Number(item.tokens) } : {}),
+        ...(typeof item.truncated === 'boolean' ? { truncated: item.truncated } : {}),
+        ...(Number.isSafeInteger(Number(item.nextOffset)) && Number(item.nextOffset) >= 0 ? { nextOffset: Number(item.nextOffset) } : {}),
+        ...(typeof item.outputTruncated === 'boolean' ? { outputTruncated: item.outputTruncated } : {}),
         discoveredFiles: uniqueStrings(item.discoveredFiles ?? [], MAX_FILES),
         symbols: uniqueStrings(item.symbols ?? [], MAX_SYMBOLS),
         resultKeys: uniqueStrings(item.resultKeys ?? [], MAX_RESULT_KEYS_PER_SEARCH),
@@ -368,15 +410,166 @@ export class ExplorationState {
     }
     this.progressRevision = Number.isSafeInteger(Number(value.progressRevision)) && Number(value.progressRevision) >= 0 ? Number(value.progressRevision) : 0
     this.lastProgress = typeof value.lastProgress === 'string' ? value.lastProgress : undefined
+    // Search suppression is intentionally run-local. Restored checkpoint searches
+    // are useful retrieval evidence, but must never suppress a fresh filesystem scan.
+    this.invalidateSearchPreflight()
   }
 
-  observeTool(toolName: string, args: unknown, metadata: unknown): ExplorationObservation {
+  /**
+   * Reserve a search page before it touches the filesystem. Completed pages and
+   * concurrent equivalent calls are suppressed only for this Agent run and only
+   * while no successful mutating operation has invalidated the search view.
+   */
+  beginSearchAction(toolName: string, args: unknown, callId: string): SearchPreflightDecision {
+    const descriptor = this.describeSearchPage(toolName, args)
+    if (!descriptor || !callId) return { allowed: true }
+
+    const pendingCall = this.pendingSearchPages.get(descriptor.pageKey)
+    if (pendingCall) {
+      return {
+        allowed: false,
+        kind: 'in-flight',
+        reason: `An equivalent ${descriptor.kind} search page is already running in this Agent turn. Wait for that result and reuse it instead of starting a duplicate search.`,
+      }
+    }
+
+    const previous = this.completedSearchPages.get(descriptor.pageKey)
+    if (previous && previous.revision === this.searchRevision) {
+      const widerTruncatedPage = previous.truncated && (
+        descriptor.kind === 'repo_map'
+          ? Number(descriptor.tokens) > Number(previous.tokens)
+          : Number(descriptor.limit) > Number(previous.limit)
+      )
+      const smallerOutputRetry = previous.outputTruncated && descriptor.kind !== 'repo_map' &&
+        Number.isFinite(Number(descriptor.limit)) && Number(descriptor.limit) > 0 &&
+        Number(descriptor.limit) < Number(previous.limit)
+      if (!widerTruncatedPage && !smallerOutputRetry) {
+        return {
+          allowed: false,
+          kind: 'completed-page',
+          reason: previous.truncated
+            ? `This exact ${descriptor.kind} query page was already completed in the current Agent run. Reuse its previous result. The search page was truncated${previous.nextOffset !== undefined ? `; continue with offset=${previous.nextOffset}` : ''}. Increase ${descriptor.kind === 'repo_map' ? 'tokens' : 'maxResults'} only when a larger first page is actually needed.`
+            : previous.outputTruncated
+              ? `This exact ${descriptor.kind} query page was already completed in the current Agent run, but its rendered output was clipped. Reuse the stored result or reduce maxResults to fit a narrower page; do not rerun the same oversized request.`
+              : `This exact ${descriptor.kind} query page was already completed in the current Agent run and returned a complete result. Reuse the previous result or change the query, path, focus, or search options for a genuinely different search.`,
+        }
+      }
+    }
+
+    this.pendingSearchPages.set(descriptor.pageKey, callId)
+    this.pendingSearchByCall.set(callId, { pageKey: descriptor.pageKey, revision: this.searchRevision })
+    return { allowed: true }
+  }
+
+  /** Release an in-flight reservation when execution fails or is cancelled. */
+  cancelSearchAction(callId: string): void {
+    const reservation = this.pendingSearchByCall.get(callId)
+    if (!reservation) return
+    if (this.pendingSearchPages.get(reservation.pageKey) === callId) this.pendingSearchPages.delete(reservation.pageKey)
+    this.pendingSearchByCall.delete(callId)
+  }
+
+  /** Invalidate run-local search pages after a successful operation that may change the workspace. */
+  invalidateSearchPreflight(): void {
+    this.searchRevision += 1
+    this.completedSearchPages.clear()
+    this.pendingSearchPages.clear()
+    this.pendingSearchByCall.clear()
+  }
+
+  private describeSearchPage(toolName: string, args: unknown): SearchPageDescriptor | undefined {
+    if (toolName !== 'grep' && toolName !== 'glob' && toolName !== 'repo_map') return undefined
+    const input = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {}
+    const offsetValue = Number(input.offset)
+    const offset = Number.isSafeInteger(offsetValue) && offsetValue >= 0 ? offsetValue : 0
+    const positiveInteger = (value: unknown): number | undefined => {
+      const number = Number(value)
+      return Number.isSafeInteger(number) && number > 0 ? number : undefined
+    }
+    const resolvedPath = (value: unknown) => canonicalPath(this.cwd, value) ?? this.cwd
+    const kind = toolName as SearchPageDescriptor['kind']
+    let identity: Record<string, unknown>
+    let limit: number | undefined
+    let tokens: number | undefined
+    if (kind === 'grep') {
+      limit = positiveInteger(input.maxResults ?? input.limit)
+      identity = {
+        kind,
+        path: resolvedPath(input.path),
+        pattern: typeof input.pattern === 'string' ? input.pattern : typeof input.query === 'string' ? input.query : '',
+        include: typeof input.include === 'string' ? input.include : typeof input.glob === 'string' ? input.glob : undefined,
+        exclude: Array.isArray(input.exclude) ? uniqueStrings(input.exclude, 64).sort() : typeof input.exclude === 'string' ? input.exclude : undefined,
+        literal: typeof input.literal === 'boolean' ? input.literal : undefined,
+        caseSensitive: typeof input.caseSensitive === 'boolean' ? input.caseSensitive : undefined,
+      }
+    } else if (kind === 'glob') {
+      limit = positiveInteger(input.maxResults ?? input.limit)
+      identity = {
+        kind,
+        path: resolvedPath(input.path),
+        pattern: typeof input.pattern === 'string' ? input.pattern : '',
+        hidden: input.hidden === true,
+      }
+    } else {
+      tokens = positiveInteger(input.tokens)
+      identity = {
+        kind,
+        root: this.cwd,
+        focusFiles: Array.isArray(input.focusFiles) ? uniqueStrings(input.focusFiles, MAX_FILES).map(file => path.resolve(this.cwd, file)).sort() : [],
+        focusSymbols: Array.isArray(input.focusSymbols) ? uniqueStrings(input.focusSymbols, MAX_SYMBOLS).sort() : [],
+      }
+    }
+    const queryKey = evidenceKey(identity)
+    return {
+      kind,
+      queryKey,
+      pageKey: `${queryKey}:${offset}`,
+      offset,
+      ...(limit !== undefined ? { limit } : {}),
+      ...(tokens !== undefined ? { tokens } : {}),
+    }
+  }
+
+  private completeSearchAction(callId: string | undefined, descriptor: SearchPageDescriptor, source: Record<string, unknown>): void {
+    if (callId) {
+      const reservation = this.pendingSearchByCall.get(callId)
+      this.cancelSearchAction(callId)
+      // A write or other workspace-changing operation may invalidate the search
+      // view while this request is in flight. Do not resurrect its stale result.
+      if (!reservation || reservation.revision !== this.searchRevision) return
+    }
+    const actualLimit = Number.isSafeInteger(Number(source.limit)) && Number(source.limit) > 0
+      ? Number(source.limit)
+      : descriptor.limit
+    const actualTokens = Number.isSafeInteger(Number(source.mapTokens)) && Number(source.mapTokens) > 0
+      ? Number(source.mapTokens)
+      : descriptor.tokens
+    const nextOffsetValue = Number(source.nextOffset)
+    const record: SearchPageRecord = {
+      ...descriptor,
+      ...(actualLimit !== undefined ? { limit: actualLimit } : {}),
+      ...(actualTokens !== undefined ? { tokens: actualTokens } : {}),
+      truncated: Boolean(source.truncated),
+      outputTruncated: Boolean(source.outputTruncated),
+      ...(Number.isSafeInteger(nextOffsetValue) && nextOffsetValue >= 0 ? { nextOffset: nextOffsetValue } : {}),
+      revision: this.searchRevision,
+    }
+    this.completedSearchPages.delete(descriptor.pageKey)
+    this.completedSearchPages.set(descriptor.pageKey, record)
+    while (this.completedSearchPages.size > MAX_SEARCHES) {
+      const oldest = this.completedSearchPages.keys().next().value
+      if (oldest === undefined) break
+      this.completedSearchPages.delete(oldest)
+    }
+  }
+
+  observeTool(toolName: string, args: unknown, metadata: unknown, callId?: string): ExplorationObservation {
     const input = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {}
     const info = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata as Record<string, unknown> : {}
     const facts = settledVerificationFacts(toolName, info)
     let observation: ExplorationObservation
     if (toolName === 'read_file') observation = this.observeRead(input, info)
-    else if (toolName === 'grep' || toolName === 'glob' || toolName === 'repo_map') observation = this.observeSearch(toolName, input, info)
+    else if (toolName === 'grep' || toolName === 'glob' || toolName === 'repo_map') observation = this.observeSearch(toolName, input, info, callId)
     else if (facts.length) {
       const newFacts = facts.filter(fact => !this.verificationFacts.has(fact))
       for (const fact of newFacts) this.verificationFacts.add(fact)
@@ -504,21 +697,27 @@ export class ExplorationState {
     }
   }
 
-  private observeSearch(toolName: string, args: Record<string, unknown>, metadata: Record<string, unknown>): ExplorationObservation {
+  private observeSearch(toolName: string, args: Record<string, unknown>, metadata: Record<string, unknown>, callId?: string): ExplorationObservation {
     const kind = toolName as 'grep' | 'glob' | 'repo_map'
     const info = searchPayload(toolName, args, metadata, this.cwd)
     const source = info.source ?? {}
     const query = typeof source.pattern === 'string' ? source.pattern : typeof args.pattern === 'string' ? args.pattern : undefined
-    const searchPath = typeof source.path === 'string' ? source.path : typeof args.path === 'string' ? canonicalPath(this.cwd, args.path) : undefined
-    const include = typeof source.include === 'string' ? source.include : typeof args.include === 'string' ? args.include : undefined
+    const searchPath = typeof source.path === 'string' ? source.path : kind !== 'repo_map' ? canonicalPath(this.cwd, args.path) ?? this.cwd : this.cwd
+    const include = typeof source.include === 'string' ? source.include : typeof args.include === 'string' ? args.include : typeof args.glob === 'string' ? args.glob : undefined
+    const descriptor = this.describeSearchPage(toolName, args)
+    if (descriptor) this.completeSearchAction(callId, descriptor, source)
     const signature = canonicalJson({
       kind,
       query,
       path: searchPath,
       include,
-      focusFiles: kind === 'repo_map' && Array.isArray(args.focusFiles) ? args.focusFiles.map(String).sort() : undefined,
-      focusSymbols: kind === 'repo_map' && Array.isArray(args.focusSymbols) ? args.focusSymbols.map(String).sort() : undefined,
-      offset: Number.isSafeInteger(Number(args.offset)) ? Number(args.offset) : undefined,
+      exclude: Array.isArray(args.exclude) ? uniqueStrings(args.exclude, 64).sort() : typeof args.exclude === 'string' ? args.exclude : undefined,
+      literal: typeof args.literal === 'boolean' ? args.literal : undefined,
+      caseSensitive: typeof args.caseSensitive === 'boolean' ? args.caseSensitive : undefined,
+      hidden: kind === 'glob' ? args.hidden === true : undefined,
+      focusFiles: kind === 'repo_map' && Array.isArray(args.focusFiles) ? args.focusFiles.map(String).map(file => path.resolve(this.cwd, file)).sort() : undefined,
+      focusSymbols: kind === 'repo_map' && Array.isArray(args.focusSymbols) ? uniqueStrings(args.focusSymbols, MAX_SYMBOLS).sort() : undefined,
+      offset: Number.isSafeInteger(Number(args.offset)) && Number(args.offset) >= 0 ? Number(args.offset) : 0,
     })
     const equivalent = this.searches.find(item => item.signature === signature)
     const before = new Set(this.discovered)
@@ -541,6 +740,12 @@ export class ExplorationState {
         ...(query ? { query } : {}),
         ...(searchPath ? { path: searchPath } : {}),
         ...(include ? { include } : {}),
+        ...(descriptor ? { offset: descriptor.offset } : {}),
+        ...(Number.isSafeInteger(Number(source.limit)) && Number(source.limit) > 0 ? { limit: Number(source.limit) } : descriptor?.limit !== undefined ? { limit: descriptor.limit } : {}),
+        ...(Number.isSafeInteger(Number(source.mapTokens)) && Number(source.mapTokens) > 0 ? { tokens: Number(source.mapTokens) } : descriptor?.tokens !== undefined ? { tokens: descriptor.tokens } : {}),
+        ...(source.truncated === true ? { truncated: true } : {}),
+        ...(Number.isSafeInteger(Number(source.nextOffset)) && Number(source.nextOffset) >= 0 ? { nextOffset: Number(source.nextOffset) } : {}),
+        ...(source.outputTruncated === true ? { outputTruncated: true } : {}),
         discoveredFiles: info.discoveredFiles,
         symbols: info.symbols,
         resultKeys: info.resultKeys,

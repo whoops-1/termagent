@@ -18,4 +18,3 @@
 ╰──────────────────────────────────────╯
 esc ↑↓ select   Enter choose   Esc close
 /workspace/project                      
- 

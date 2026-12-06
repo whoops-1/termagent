@@ -1,0 +1,41 @@
+Uiverse UI element license notice
+
+Uiverse states that all UI elements published on its site are made available
+under the MIT License. The loader vocabulary in TermAgent adapts compact
+visual motifs from community examples and does not include Uiverse runtime code
+or dependencies.
+
+MIT License
+
+Copyright (c) the respective component authors identified in the attribution list below
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Attribution for adapted loader motifs:
+- Ripple grid: AlexRuix (example supplied by the TermAgent user).
+- Honeycomb: Boryana Krasteva (example supplied by the TermAgent user).
+- Matrix columns: Shoh2008 (example supplied by the TermAgent user).
+- Box movement: AlexRuix (example supplied by the TermAgent user).
+- Additional terminal, permission, question and verification marks are
+  TermAgent-specific compact CSS adaptations.
+
+References:
+- https://uiverse.io/loaders
+- https://uiverse.io/loaders?theme=dark
+- https://uiverse.io/ (site-wide statement: all UI elements are MIT licensed)

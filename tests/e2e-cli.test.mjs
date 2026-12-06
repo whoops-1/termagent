@@ -37,6 +37,7 @@ test('CLI works end-to-end against a local mock provider', async()=>{
       res.write('data: '+JSON.stringify({choices:[{delta:{content:'Finished'}}]})+'\n\n')
       res.write('data: '+JSON.stringify({choices:[{finish_reason:'stop',delta:{}}]})+'\n\n')
     }
+    res.write('data: [DONE]\n\n')
     res.end()
   })
   await new Promise(r=>server.listen(0,r)); const port=server.address().port
@@ -59,6 +60,7 @@ test('CLI undo/redo restores the agent filesystem turn', async()=>{
         res.write('data: '+JSON.stringify({choices:[{delta:{content:'Finished'}}]})+'\n\n')
         res.write('data: '+JSON.stringify({choices:[{finish_reason:'stop',delta:{}}]})+'\n\n')
       }
+      res.write('data: [DONE]\n\n')
       res.end()
     })
   })
@@ -113,6 +115,7 @@ test('CLI /auto enforces planning, edits, verification, and final completion', a
         : {delta:{content:'Implemented, verified, and completed.'}}
       res.write('data: '+JSON.stringify({choices:[response]})+'\n\n')
       res.write('data: '+JSON.stringify({choices:[{finish_reason:calls<5?'tool_calls':'stop',delta:{}}]})+'\n\n')
+      res.write('data: [DONE]\n\n')
       res.end()
     })
   })

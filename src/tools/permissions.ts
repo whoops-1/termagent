@@ -19,6 +19,17 @@ export type PermissionRequest = {
   action?: PermissionAction
   resources?: string[]
   save?: string[]
+  originSessionId?: string
+  taskId?: string
+  specialistRole?: string
+}
+
+export type PermissionGateOptions = {
+  /** Session whose interaction surface owns this request (parent for detached workers). */
+  interactionSessionId?: string
+  originSessionId?: string
+  taskId?: string
+  specialistRole?: string
 }
 
 export type PermissionRequester = (request: PermissionRequest) => Promise<PermissionChoice>
@@ -31,6 +42,7 @@ function globMatches(pattern: string, value: string) {
 export function defaultPermissionAction(name:string,risk:ToolDefinition['risk']):PermissionAction {
   const lower=name.toLowerCase()
   if(lower==='skill'||lower==='use_skill'||lower==='search_skills') return 'skill'
+  if(lower==='web_search'||lower==='web_fetch') return 'network'
   if(lower==='task'||lower.startsWith('task_')||lower.includes('agent')||lower.startsWith('parallel_')||lower==='background') return 'task'
   if(risk==='shell') return 'shell'
   if(risk==='write') return 'edit'
@@ -93,7 +105,14 @@ export class PermissionGate {
   private approved = new Set<string>()
   private requester?: PermissionRequester
 
-  constructor(private mode: ApprovalMode, private input = process.stdin, private output = process.stdout, private rules: PermissionRule[] = [], private store?: SessionStore) {}
+  constructor(
+    private mode: ApprovalMode,
+    private input = process.stdin,
+    private output = process.stdout,
+    private rules: PermissionRule[] = [],
+    private store?: SessionStore,
+    private options: PermissionGateOptions = {},
+  ) {}
 
   private ruleFor(tool: ToolDefinition, args: any, action:PermissionAction, resource?:string): PermissionRule | undefined {
     const text = JSON.stringify(args ?? {})
@@ -128,14 +147,24 @@ export class PermissionGate {
     const allowed = tools.filter(tool => {
       if (denied.has(tool.name)) return false
       if (this.isStaticallyDenied(tool)) return false
-      const toolRule = [...this.rules].reverse().find(rule => globMatches(rule.tool, tool.name))
-      if (toolRule?.decision === 'deny') return false
-      if (tool.risk === 'read') return true
-      if (this.mode === 'deny') return false
-      if (this.mode === 'auto') return true
-      if (toolRule?.decision === 'allow') return true
-      if ([...this.approved].some(item=>item===tool.name || item.startsWith(`${tool.name}|`))) return true
-      return false
+      const action=tool.permission?.action ?? defaultPermissionAction(tool.name,tool.risk)
+      const toolRule=this.ruleFor(tool,{},action,tool.name)
+      if(toolRule?.decision==='deny') return false
+      if(toolRule?.decision==='allow') return true
+      // Network tools are not available to child agents under global deny,
+      // even when their local mutation risk is read-only. Keep a tool visible
+      // when the operator has an action/tool-scoped allow rule; a resource-
+      // scoped rule is still enforced against the concrete URL by check().
+      if(action==='network' && this.mode==='deny') {
+        const hasNetworkAllow=this.rules.some(rule=>rule.decision==='allow'&&(globMatches(rule.tool,tool.name)||globMatches(rule.tool,action)))
+        if(!hasNetworkAllow)return false
+      }
+      if(tool.risk==='read') return true
+      if(this.mode==='deny') return false
+      // In ask mode, allowedTools is a tool-catalog visibility/admission filter,
+      // not an approval. Keep promptable tools available and let check() broker
+      // each concrete action/resource through the parent interaction surface.
+      return true
     }).map(tool => tool.name)
     return { mode: this.mode, rules, allowedTools: allowed }
   }
@@ -153,7 +182,8 @@ export class PermissionGate {
         const decision: PermissionDecision | undefined = rule?.decision
         if(decision==='deny')throw new Error(`Permission denied by rule for ${tool.name} (${action}${resource&&resource!=='*'?` ${resource}`:''})`)
         if(decision==='allow')continue
-        const forcedAsk=Boolean(request.force)||action==='external_directory'||decision==='ask'
+        const forcedAsk=Boolean(request.force)||action==='external_directory'||action==='network'||decision==='ask'
+        if(action==='network' && this.mode==='deny')throw new Error(`Network permission denied for ${tool.name}`)
         if(!forcedAsk && (tool.risk==='read'||action==='read'||this.mode==='auto'))continue
         if(!forcedAsk && this.mode==='deny')throw new Error(`Permission denied for ${tool.name}`)
         const approvedKey=`${tool.name}|${action}|${resource}|${rule?.tool||'*'}|${rule?.pattern||'*'}`
@@ -164,26 +194,33 @@ export class PermissionGate {
       if(pending.length===0)continue
       if(signal?.aborted)throw new Error(`Permission cancelled for ${tool.name}`)
       const requestId=permissionRequestId(context.sessionID,context.toolCallId,tool,args,action,pending)
-      await this.store?.appendPermissionAsked(context.sessionID,{requestId,sessionID:context.sessionID,tool:tool.name,toolCallId:context.toolCallId,action,resources:pending})
+      const interactionSessionId=this.options.interactionSessionId||context.sessionID
+      const originSessionId=this.options.originSessionId||context.sessionID
+      const interactionMetadata={
+        ...(originSessionId!==interactionSessionId?{originSessionId}:{}),
+        ...(this.options.taskId?{taskId:this.options.taskId}:{}),
+        ...(this.options.specialistRole?{specialistRole:this.options.specialistRole}:{}),
+      }
+      await this.store?.appendPermissionAsked(interactionSessionId,{requestId,sessionID:interactionSessionId,...interactionMetadata,tool:tool.name,toolCallId:context.toolCallId,action,resources:pending})
       let choice:PermissionChoice
       try {
         choice=this.requester
-          ? await this.requester({requestId,sessionId:context.sessionID,tool,args,signal,action,resources:pending,save:request.save})
+          ? await this.requester({requestId,sessionId:interactionSessionId,tool,args,signal,action,resources:pending,save:request.save,...interactionMetadata})
           : await this.askLegacy(tool,args,action,pending)
       } catch(error) {
         if(!this.store)throw error
         const reason=signal?.aborted?'interrupted':/timed out/i.test(error instanceof Error?error.message:String(error))?'timeout':'requester-failed'
         let cancellation
-        try { cancellation=await this.store.cancelPermission(context.sessionID,requestId,reason) }
+        try { cancellation=await this.store.cancelPermission(interactionSessionId,requestId,reason) }
         catch(cancelError) { throw new Error(`Permission wait failed and cancellation could not be persisted: ${cancelError instanceof Error?cancelError.message:String(cancelError)}`,{cause:error}) }
         // A browser/terminal reply may have committed while the wait was
         // rejecting. Honour the durable first writer instead of the race.
-        const state=cancellation.request || await this.store.getInteractionState(context.sessionID,requestId)
+        const state=cancellation.request || await this.store.getInteractionState(interactionSessionId,requestId)
         if(!state || state.kind!=='permission' || state.status!=='resolved' || !state.resolution)throw error
         choice=state.resolution.decision
       }
       if(this.store){
-        const resolution=await this.store.resolvePermission(context.sessionID,requestId,{commandId:`permission:${requestId}`,clientId:'runtime',decision:choice})
+        const resolution=await this.store.resolvePermission(interactionSessionId,requestId,{commandId:`permission:${requestId}`,clientId:'runtime',decision:choice})
         if(resolution.request.kind!=='permission'||resolution.request.status!=='resolved'||!resolution.request.resolution)throw new Error(`Permission denied for ${tool.name}`)
         choice=resolution.request.resolution.decision
       }

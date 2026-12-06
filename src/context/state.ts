@@ -231,8 +231,30 @@ export function renderMachineState(state: ContextMachineState, tokenBudget = 700
   }
   if (state.evidenceLedger) {
     const lspCount = Array.isArray(state.evidenceLedger.lspDiagnostics) ? state.evidenceLedger.lspDiagnostics.length : 0
-    const lsp = lspCount ? ` lsp:${lspCount}` : ''
+    const lspSymbols = Array.isArray(state.evidenceLedger.lspSymbols) ? state.evidenceLedger.lspSymbols : []
+    const lspNavigation = Array.isArray(state.evidenceLedger.lspNavigation) ? state.evidenceLedger.lspNavigation : []
+    const lsp = lspCount || lspSymbols.length || lspNavigation.length
+      ? ` lspDiagnostics:${lspCount} lspSymbols:${lspSymbols.length} lspNavigation:${lspNavigation.length}`
+      : ''
     lines.push(`evidenceLedger=rev:${state.evidenceLedger.progressRevision} files:${state.evidenceLedger.files.length} searches:${state.evidenceLedger.searches.length} symbols:${state.evidenceLedger.symbols.length} verifications:${state.evidenceLedger.verifications.length}${lsp} mutations:${state.evidenceLedger.mutations.length} tasks:${state.evidenceLedger.tasks.length}`)
+    if (lspSymbols.length) {
+      lines.push('lspSymbols= (semantic declarations observed from trusted language servers; candidates, not file inspection)')
+      for (const symbol of lspSymbols.slice(-12)) lines.push(`- ${symbol.name} ${symbol.filePath}${symbol.line ? `:${symbol.line}` : ''}${symbol.kindName ? ` (${symbol.kindName})` : ''}`)
+    }
+    if (lspNavigation.length) {
+      lines.push('lspNavigation=')
+      for (const item of lspNavigation.slice(-8)) lines.push(`- ${item.operation}${item.sourceFilePath ? ` from ${item.sourceFilePath}` : ''} -> ${item.targetFilePaths.slice(0, 8).join(', ') || 'no in-workspace target'} (${item.resultCount} results)`)
+    }
+    if (lspCount) {
+      lines.push('lspDiagnostics= (diagnostic evidence; not a substitute for project verification)')
+      for (const item of state.evidenceLedger.lspDiagnostics.slice(-8)) {
+        lines.push(`- ${item.filePath}: ${item.status} (${item.errorCount} errors, ${item.warningCount} warnings)${item.reason ? ` — ${item.reason}` : ''}`)
+        for (const diagnostic of (Array.isArray(item.diagnostics) ? item.diagnostics : []).slice(0, 2)) {
+          const severity = diagnostic.severity === 1 ? 'error' : diagnostic.severity === 2 ? 'warning' : 'info'
+          lines.push(`  - ${severity}${diagnostic.line ? ` at line ${diagnostic.line}` : ''}: ${diagnostic.message.slice(0, 240)}`)
+        }
+      }
+    }
   }
   lines.push('toolOutputReferences=')
   if (state.toolOutputReferences.length) for (const item of state.toolOutputReferences.slice(-10)) lines.push(`- ${item.callId} ${item.reference}`)
