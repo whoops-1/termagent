@@ -34,6 +34,14 @@ const MAX_MCP_TOOL_OUTPUT_CHARS = 100_000
 
 function asError(error: unknown): Error { return error instanceof Error ? error : new Error(String(error)) }
 function protocolError(message: string): Error { return Object.assign(new Error(message), { code: 'MCP_PROTOCOL_ERROR' }) }
+
+function isProtocolVersionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const e = error as { status?: unknown; message?: unknown; code?: unknown }
+  if (e.status === 400 && typeof e.message === 'string' && /protocol.version|MCP-Protocol-Version/i.test(e.message)) return true
+  if (e.code === -32022) return true
+  return false
+}
 function safeName(value: string): string {
   const clean = value.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '')
   return clean || 'server'
@@ -263,6 +271,7 @@ export class MCPClient {
     }
 
     const canFallback = discoveryAnswered || this.isMethodNotFound(discoveryError) ||
+      isProtocolVersionError(discoveryError) ||
       (this.transport === 'stdio' && this.isProbeTimeout(discoveryError)) ||
       (this.transport === 'stdio' && Boolean(this.exitError))
     if (!canFallback) {
