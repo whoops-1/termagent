@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import os from 'node:os'
 import path from 'node:path'
 import { processGroupAlive, terminateProcessGroup } from '../util/child-process.js'
@@ -247,12 +248,21 @@ export async function createLspProcessRecovery(workspaceRoot: string, options: L
   const rootStat = await fs.stat(canonicalRoot)
   if (!rootStat.isDirectory()) throw new Error('LSP recovery workspace root must be a directory')
 
-  const home = path.resolve(options.homeDirectory || process.env.HOME || os.homedir())
-  const canonicalHome = await fs.realpath(home)
-  const termagentDirectory = await ensurePrivateDirectory(path.join(canonicalHome, '.termagent'), canonicalHome)
-  const stateDirectory = await ensurePrivateDirectory(path.join(termagentDirectory, 'lsp-state'), canonicalHome)
+  let boundaryRoot: string
+  let termagentDirectory: string
+  if (!options.homeDirectory && process.env.TERMAGENT_STATE_ROOT?.trim()) {
+    const stateRoot = resolveRuntimeStateRoot()
+    await fs.mkdir(stateRoot, { recursive: true, mode: 0o700 })
+    termagentDirectory = await fs.realpath(stateRoot)
+    boundaryRoot = termagentDirectory
+  } else {
+    const home = path.resolve(options.homeDirectory || process.env.HOME || os.homedir())
+    boundaryRoot = await fs.realpath(home)
+    termagentDirectory = await ensurePrivateDirectory(path.join(boundaryRoot, '.termagent'), boundaryRoot)
+  }
+  const stateDirectory = await ensurePrivateDirectory(path.join(termagentDirectory, 'lsp-state'), boundaryRoot)
   const workspaceKey = crypto.createHash('sha256').update(canonicalRoot).digest('hex')
-  const workspaceDirectory = await ensurePrivateDirectory(path.join(stateDirectory, workspaceKey), canonicalHome)
+  const workspaceDirectory = await ensurePrivateDirectory(path.join(stateDirectory, workspaceKey), boundaryRoot)
   const recoveryLock = await acquireProcessLock(path.join(workspaceDirectory, 'recovery.lock'), {
     waitMs: options.recoveryWaitMs ?? 10_000,
     operation: 'LSP process recovery',

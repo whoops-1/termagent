@@ -1,3 +1,4 @@
+import { sanitizeDaemonChildEnv } from '../util/child-env.js'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -143,7 +144,7 @@ export async function startManagedShell(manager:TaskManager,options:ManagedShell
     cwd:options.cwd,
     detached:options.detached ?? process.platform!=='win32',
     stdio:[options.stdin === undefined ? 'ignore' : 'pipe',handle.fd,handle.fd],
-    env:process.env,
+    env:sanitizeDaemonChildEnv(process.env),
   })
   if(!child.pid){ await handle.close(); await manager.finish(task.id,{status:'failed',exitCode:1,termination:'spawn-error'}); throw new Error('Shell process did not provide a PID') }
 

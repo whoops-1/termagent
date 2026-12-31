@@ -2,7 +2,11 @@ import process from 'node:process'
 import { promises as fs } from 'node:fs'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
-import { loadConfig } from './config/config.js'
+import { loadConfig, resolveProviderConfig } from './config/config.js'
+import { getProviderAdapter, getProviderDescriptor, listProviderDescriptors } from './providers/registry.js'
+import { describeCredentialSource } from './providers/router.js'
+import { resolveContextLimits } from './context/model-limits.js'
+import { SessionStore } from './session/store.js'
 import { inspectLegacyLayout, migrationStatePath, readMigrationState } from './migration.js'
 import { loadKnownMarketplacesSafe, loadInstalledPlugins, marketplaceStateRoot, installedPluginsRoot } from './plugins/marketplace.js'
 import { loadPluginSecurityPolicy } from './plugins/security.js'
@@ -97,7 +101,30 @@ export async function doctor(cwd = process.cwd()): Promise<DoctorReport> {
 
   try {
     const cfg = await loadConfig(project)
-    check(checks, { group: 'configuration', label: 'Config', status: 'ok', value: path.join(project, '.termagent', 'config.json'), detail: `provider=${cfg.provider}, model=${cfg.model || '(unset)'}` })
+    const resolvedProvider = resolveProviderConfig(cfg)
+    check(checks, { group: 'configuration', label: 'Config', status: 'ok', value: path.join(project, '.termagent', 'config.json'), detail: `provider=${cfg.provider}, model=${resolvedProvider.model || cfg.model || '(unset)'}` })
+    const descriptor = getProviderDescriptor(resolvedProvider.descriptorId || resolvedProvider.provider)
+    const rawAdapterId = resolvedProvider.adapterId || descriptor?.adapterId || resolvedProvider.provider || 'openai-compatible'
+    const adapterId = rawAdapterId === 'openai' ? 'openai-compatible' : rawAdapterId
+    const adapter = getProviderAdapter(adapterId)
+    const limits = resolveContextLimits({ providerConfig: resolvedProvider as any, configuredContextWindow: cfg.maxContextTokens })
+    const credSource = describeCredentialSource(resolvedProvider as any)
+    check(checks, {
+      group: 'configuration',
+      label: 'Provider adapter',
+      status: adapter ? 'ok' : 'error',
+      value: adapter ? `${adapter.id} (${adapter.protocol})` : `unsupported: ${adapterId}`,
+      detail: `credential=${credSource}, context=${limits.contextWindow.toLocaleString()} (${limits.contextSource}), output=${limits.maxOutputTokens.toLocaleString()} (${limits.outputSource}), catalog=${listProviderDescriptors().length} descriptors`,
+      remediation: adapter ? undefined : 'Set provider/adapterId to a registered adapter in .termagent/config.json.',
+    })
+    const lockDiag = new SessionStore(project).stateLockDiagnostics()
+    check(checks, {
+      group: 'storage',
+      label: 'Session lock health',
+      status: lockDiag.timeouts > 0 ? 'warn' : 'ok',
+      value: `acquisitions=${lockDiag.acquisitions}, contentions=${lockDiag.contentions}, timeouts=${lockDiag.timeouts}`,
+      detail: `reclaims=${lockDiag.staleReclaims}, maxWaitMs=${lockDiag.waitMsMax}, maxHoldMs=${lockDiag.holdMsMax}`,
+    })
   } catch (error) {
     check(checks, { group: 'configuration', label: 'Config', status: 'error', value: 'invalid', detail: error instanceof Error ? error.message : String(error), remediation: 'Fix the JSON in .termagent/config.json and rerun /doctor.' })
   }

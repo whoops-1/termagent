@@ -1,3 +1,5 @@
+import { sanitizeDaemonChildEnv } from '../util/child-env.js'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -35,7 +37,7 @@ export class TaskManager {
   private saveQueues=new Map<string,Promise<void>>()
   private providerCredentials=new Map<string,string>()
   private readonly sessionRoot:string
-  constructor(private root=process.env.TERMAGENT_TASK_ROOT||path.join(process.env.HOME||process.cwd(),'.termagent','tasks'), private workerDetached=true, sessionRoot=process.env.TERMAGENT_SESSION_ROOT||path.join(process.env.HOME||process.cwd(),'.termagent','sessions'), private workerEntryPath=new URL('./worker-entry.js',import.meta.url).pathname){this.events=new TaskEventLog(root);this.sessionRoot=sessionRoot}
+  constructor(private root=process.env.TERMAGENT_TASK_ROOT||path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || process.cwd() }),'tasks'), private workerDetached=true, sessionRoot=process.env.TERMAGENT_SESSION_ROOT||path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || process.cwd() }),'sessions'), private workerEntryPath=new URL('./worker-entry.js',import.meta.url).pathname){this.events=new TaskEventLog(root);this.sessionRoot=sessionRoot}
   private file(id:string){return path.join(this.root,`${id}.json`)}
   /** Bind the runtime's canonical session store so in-process task events wake its subscribers. Detached workers retain durable-log polling as the cross-process fallback. */
   setSessionStore(store:import('../session/store.js').SessionStore){
@@ -399,7 +401,7 @@ ${text}`:text}finally{await h.close()}
     const workerToken=crypto.randomBytes(16).toString('hex')
     await this.update(id,{workerToken})
     const workerEntry=this.workerEntryPath
-    const env={...process.env,TERMAGENT_TASK_ROOT:this.root,TERMAGENT_SESSION_ROOT:this.sessionRoot,TERMAGENT_WORKER_TOKEN:workerToken}; delete (env as any).TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD; if(providerCredential)env.TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD='3'; delete (env as any).NODE_TEST_CONTEXT; delete (env as any).NODE_TEST_WORKER_ID
+    const env=sanitizeDaemonChildEnv(process.env,{TERMAGENT_TASK_ROOT:this.root,TERMAGENT_SESSION_ROOT:this.sessionRoot,TERMAGENT_WORKER_TOKEN:workerToken}); delete (env as any).TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD; if(providerCredential)env.TERMAGENT_WORKER_PROVIDER_CREDENTIAL_FD='3'; delete (env as any).NODE_TEST_CONTEXT; delete (env as any).NODE_TEST_WORKER_ID
     const stdio:any=providerCredential?['ignore','ignore','ignore','pipe']:'ignore'
     const child=spawn(process.execPath,[workerEntry,id],{cwd:task.cwd,detached,stdio,env})
     const pid=await new Promise<number>((resolve,reject)=>{

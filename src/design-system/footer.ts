@@ -3,6 +3,19 @@ import type { ColorCapability, Theme } from './types.js'
 
 export type FooterContext = 'prompt' | 'picker' | 'modal' | 'inspector' | 'activity' | 'dock'
 
+function keyPair(key: string, label: string, theme: Theme, capability: ColorCapability) {
+  return `${paint(key, { fg: theme.text, capability })} ${paint(label, { fg: theme.subtle, capability })}`
+}
+
+function compactCwd(cwd: string, maxWidth: number) {
+  if (!cwd) return ''
+  const home = process.env.HOME || ''
+  const friendly = home && cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd
+  if (widthOf(friendly) <= maxWidth) return friendly
+  if (maxWidth <= 4) return clip(friendly, maxWidth)
+  return `…${friendly.slice(-(maxWidth - 1))}`
+}
+
 export function renderFooter(options: {
   width: number
   cwd: string
@@ -12,22 +25,40 @@ export function renderFooter(options: {
   vim?: boolean
   turnActive?: boolean
 }) {
-  const leftLabel = options.turnActive ? 'esc interrupt' : 'esc'
-  const vim = options.vim ? ' · vim' : ''
-  const left = paint(`${leftLabel}${vim}`, { fg: options.theme.muted, capability: options.capability })
-  const hints = options.context === 'inspector'
-    ? '↑↓ scroll   PgUp/PgDn page   Esc close'
+  const { width, theme, capability } = options
+  const wide = width >= 78
+  const medium = width >= 54
+
+  const pairs: Array<[string, string]> = options.context === 'inspector'
+    ? [['↑↓', 'scroll'], ['pgup/dn', 'page'], ['esc', 'close']]
     : options.context === 'picker'
-      ? '↑↓ select   Enter choose   Esc close'
-      : options.context === 'modal'
-        ? '↑↓ select   Enter confirm   Esc cancel'
+      ? [['↑↓', 'select'], ['↵', 'choose'], ['esc', 'close']]
+      : options.context === 'modal' || options.context === 'dock'
+        ? [['↑↓', 'select'], ['↵', 'confirm'], ['esc', 'cancel']]
         : options.context === 'activity'
-          ? 'Ctrl+E reasoning   Ctrl+O details   Tab agents'
-          : options.context === 'dock'
-            ? '↑↓ select   Enter confirm   Esc cancel'
-            : 'Ctrl+P commands   Ctrl+E reasoning   Ctrl+O details'
-  const right = paint(hints, { fg: options.theme.muted, capability: options.capability })
-  const gap = Math.max(1, options.width - widthOf(left) - widthOf(right))
-  const cwd = paint(clip(options.cwd, Math.max(10, options.width)), { fg: options.theme.muted, capability: options.capability })
-  return [padRight(`${left}${' '.repeat(gap)}${right}`, options.width), padRight(cwd, options.width)]
+          ? (wide ? [['tab', 'mode'], ['ctrl+e', 'thought'], ['ctrl+o', 'details']] : [['ctrl+e', 'thought'], ['ctrl+o', 'details']])
+          : wide
+            ? [['tab', 'mode'], ['ctrl+p', 'commands'], ['ctrl+e', 'thought'], ['ctrl+o', 'details']]
+            : medium
+              ? [['tab', 'mode'], ['ctrl+p', 'commands']]
+              : [['ctrl+p', 'cmds']]
+
+  const right = pairs.map(([k, l]) => keyPair(k, l, theme, capability)).join('   ')
+  const rightW = widthOf(right)
+
+  let left: string
+  if (options.turnActive) {
+    const dot = paint('•', { fg: theme.primary, capability })
+    const vim = options.vim ? paint('  vim', { fg: theme.secondary, capability }) : ''
+    left = ` ${dot} ${keyPair('esc', 'interrupt', theme, capability)}${vim}`
+  } else {
+    const leftBudget = Math.max(8, width - rightW - 4)
+    const vimRaw = options.vim ? ' · vim' : ''
+    const pathText = compactCwd(options.cwd, Math.max(6, leftBudget - vimRaw.length))
+    const vimPainted = options.vim ? paint(' · vim', { fg: theme.secondary, capability }) : ''
+    left = ` ${paint(pathText, { fg: theme.subtle, capability })}${vimPainted}`
+  }
+
+  const gap = Math.max(1, width - widthOf(left) - rightW - 1)
+  return [padRight(`${left}${' '.repeat(gap)}${right} `, width)]
 }

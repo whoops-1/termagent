@@ -12,7 +12,11 @@ import { compactMessages } from '../agent/compaction.js'
 import { accountContext, createContextBudget, deriveRepositoryContextBudget, estimateMessagesTokens } from '../context/budget.js'
 import { contextLimitsFor, repositoryBudgetFor } from '../context/runtime-budget.js'
 import { projectionHash } from '../context/state.js'
-import { createProvider, getProviderDescriptor, listProviderAdapters, listProviderDescriptorCatalog } from '../providers/registry.js'
+import { createProvider, getProviderDescriptor, listProviderAdapters, listProviderDescriptorCatalog, validateProviderEndpoint } from '../providers/registry.js'
+import { describeCredentialSource, type ProviderRouter } from '../providers/router.js'
+import { resolveModelCapabilities } from '../providers/model-metadata.js'
+import { ProjectKnowledgeStore } from '../context/knowledge.js'
+import { classifyProviderError } from '../providers/errors.js'
 import { getPublicProviderCatalog } from '../providers/public-catalog.js'
 import { aggregateProviderUsageEvents, latestProviderUsageFromEvents, type ProviderUsageReport } from '../providers/types.js'
 import { createProviderRouteAuthority } from '../providers/authority.js'
@@ -56,15 +60,18 @@ import { installPlugin, listPluginStates, removePlugin, setPluginEnabled } from 
 import { getMarketplace, loadKnownMarketplaces, refreshMarketplace, removeMarketplace, reconcileMarketplaces, getMarketplaceAutoUpdate, setMarketplaceAutoUpdate } from '../plugins/marketplace.js'
 import { listSkillDescriptors, getSkillDetails } from '../skills/catalog.js'
 import { addSkillRegistry, getSkillRegistry, installSkillFromRegistry, listInstalledRegistrySkills, listRegistrySkills, listSkillRegistries, refreshSkillRegistry, removeSkillRegistry, uninstallRegistrySkill } from '../skills/registry.js'
-import type { PluginManagerSnapshot, PluginUIPlugin, MarketplaceUI } from './tui/plugin-manager.js'
+import type { PluginManagerMode } from './tui/plugin-manager.js'
+import { createExtensionsHubCallbacks } from './tui/extensions-hub.js'
 import { PluginHookManager } from '../plugins/hooks.js'
 import { reconcilePluginStateOnStartup } from '../plugins/reconcile.js'
 import { autoUpdatePluginsInBackground } from '../plugins/updates.js'
 import { interpolateCommandTemplate } from '../agent/interpolation.js'
 import { PromptEditor, defaultCompletionItems, defaultCompletions, type CompletionItem, type EditorShortcut } from './input.js'
 import { connectProviderProfile, listProviderConnectProfiles, providerConnectMethodLabel, resolveProviderConnectMethod, type ProviderConnectMethod } from './provider-connect.js'
+import { parseProviderAddCommand } from './provider-add-parser.js'
+import { mergeModelCatalogue, resolveCatalogProviderId } from './provider-model-picker.js'
 import type { ProviderProfileCatalog, ProviderProfileWrite } from '../protocol/api.js'
-import { TerminalUI } from './ui.js'
+import { TerminalUI, type LspStatusSnapshot } from './ui.js'
 import { listThemes, loadThemeCatalog, THEMES } from '../design-system/theme.js'
 import { renderEffectPickerRows } from '../design-system/effects.js'
 import { renderBannerStyleRows } from '../design-system/banner.js'
@@ -260,7 +267,7 @@ export async function start(cwd=process.cwd(),resume?:string){
  if(ui){
    gate.setRequester(request => ui.requestPermission(request))
    ui.hydrate(messages)
-   ui.setTodos(todoState)
+   ui.setTodos(todoState); ui.setLspStatus(projectUiLspStatus(lspRuntime))
    ui.setContextUsage(estimateMessagesTokens(messages), contextLimitsFor(provider,cfg).contextWindow, true)
    ui.enter()
  } else banner(`${cfg.provider}:${providerCfg.model}`,cwd)
@@ -442,44 +449,17 @@ export async function start(cwd=process.cwd(),resume?:string){
      return `Removed ${name}.`
    }
  }
- const getPluginManagerSnapshot=async():Promise<PluginManagerSnapshot>=>{
-   const [states, known, freshSkills, activeComponents] = await Promise.all([
-     listPluginStates(),
-     loadKnownMarketplaces(),
-     listSkillDescriptors(cwd),
-     loadInstalledPluginComponents({includeDisabled:true}),
-   ])
-   const componentCounts=new Map<string,{commands:number;agents:number;skills:number;mcp:number;hooks:number}>()
-   for(const plugin of activeComponents.commands){const c=componentCounts.get(plugin.plugin.pluginId)||{commands:0,agents:0,skills:0,mcp:0,hooks:0};c.commands++;componentCounts.set(plugin.plugin.pluginId,c)}
-   for(const plugin of activeComponents.agents){const c=componentCounts.get(plugin.plugin.pluginId)||{commands:0,agents:0,skills:0,mcp:0,hooks:0};c.agents++;componentCounts.set(plugin.plugin.pluginId,c)}
-   for(const server of Object.values(activeComponents.mcpServers)){const c=componentCounts.get(server.pluginId)||{commands:0,agents:0,skills:0,mcp:0,hooks:0};c.mcp++;componentCounts.set(server.pluginId,c)}
-   for(const specs of Object.values(activeComponents.hooks)){for(const spec of specs||[]){const c=componentCounts.get(spec.pluginId)||{commands:0,agents:0,skills:0,mcp:0,hooks:0};c.hooks++;componentCounts.set(spec.pluginId,c)}}
-   for(const skill of freshSkills){if(skill.pluginId){const c=componentCounts.get(skill.pluginId)||{commands:0,agents:0,skills:0,mcp:0,hooks:0};c.skills++;componentCounts.set(skill.pluginId,c)}}
-   const plugins:PluginUIPlugin[]=states.map(state=>({
-     ...state,
-     enabled: state.enabled !== false,
-     components: componentCounts.get(state.id)||{commands:0,agents:0,skills:0,mcp:0,hooks:0},
-   }))
-   const marketplaces:MarketplaceUI[]=[]
-   for(const [name,state] of Object.entries(known)){
-     try{
-       const data=await getMarketplace(name)
-       marketplaces.push({name:data.marketplace.name,owner:data.marketplace.owner.name,description:data.marketplace.metadata?.description,source:data.state.source,status:data.state.status,lastUpdated:data.state.lastUpdated,revision:data.state.revision,digest:data.state.digest,plugins:data.marketplace.plugins,installLocation:data.installLocation})
-     }catch(error){
-       marketplaces.push({name,owner:'unknown',source:state.source,status:'broken',lastUpdated:state.lastUpdated,revision:state.revision,digest:state.digest,plugins:[],installLocation:state.installLocation})
-     }
-   }
-   return {plugins,marketplaces,skills:freshSkills}
- }
- const pluginManagerCallbacks={
-   refresh:getPluginManagerSnapshot,
-   togglePlugin:async(marketplace:string,plugin:string,enabled:boolean)=>{await setPluginEnabled(marketplace,plugin,enabled)},
-   removePlugin:async(marketplace:string,plugin:string)=>{await removePlugin(marketplace,plugin)},
-   installPlugin:async(marketplace:string,plugin:string,confirmed:boolean)=>{const result=await installPlugin(marketplace,plugin,{thirdPartyConfirmed:confirmed,onProgress:(message)=>ui?.setStatus(message)});return {message:result.status,requiresConfirmation:result.error?.includes('confirmation')||false}},
-   refreshMarketplace:async(name:string)=>{await refreshMarketplace(name,(event)=>ui?.setStatus(event.type==='fetch'?`fetching ${event.source}`:event.type==='validate'?`validating ${event.marketplace}`:`ready ${event.marketplace}`))},
-   removeMarketplace:async(name:string)=>{await removeMarketplace(name)},
-   skillDetails:async(id:string)=>getSkillDetails(cwd,id),
- }
+ const pluginManagerCallbacks=createExtensionsHubCallbacks({
+   cwd,
+   setStatus:(message)=>ui?.setStatus(message),
+   mcp:{
+     list:async()=>mcp.list(),
+     connect:async(name)=>{const s=await mcp.connect(name); return `${s.name}: ${s.state} · ${s.toolCount} tool(s)`},
+     disconnect:async(name)=>{const s=await mcp.disconnect(name); return `${s.name}: ${s.state}`},
+     reconnect:async(name)=>{const s=await mcp.reconnect(name); return `${s.name}: ${s.state} · ${s.toolCount} tool(s)`},
+     remove:async(name)=>{await mcp.remove(name); return `Removed MCP server ${name}.`},
+   },
+ })
 
  const resumeSession=async(id:string)=>{
    const loaded=await store.load(id); session=loaded.meta; messages=loaded.messages; usageTelemetry.latest=latestProviderUsageFromEvents(loaded.events)
@@ -619,6 +599,7 @@ export async function start(cwd=process.cwd(),resume?:string){
     ui?.setInput('', 0)
     ui?.addUser(input)
     if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /clear  /quit');return false}
+    if(input==='/mcp' && ui){ await ui.openPluginManager(pluginManagerCallbacks,'mcp'); return false }
     if(input==='/mcp' || input.startsWith('/mcp ')){
       const args=input.slice(4).trim().split(/\s+/).filter(Boolean)
       const action=(args.shift()||'list').toLowerCase()
@@ -750,30 +731,82 @@ available: showcase, split, signal, minimal`);return false}
       }finally{process.off('SIGINT',onSigint)}
       return false
     }
-    if(input==='/models'){
-      const names=Object.keys(cfg.providers||{})
-      if(interactive && names.length){
-        editor.openRowPalette(names.map(name=>{
-          const profile=(cfg.providers||{})[name] as any
-          return {
-            id:`provider-profile:${name}`,
-            label:`${name} :: ${profile?.model||'unconfigured'}`,
-            value:name,
-            detail:profile?.variants?`${Object.keys(profile.variants).length} variant(s)`:undefined,
-            badge:profile?.provider||'provider',
+    if(input==='/models' || input==='/models --refresh'){
+      const forceRefresh = input.includes('--refresh')
+      const activeProfileName = cfg.providers?.[cfg.provider] ? cfg.provider : undefined
+      const activeProfile = activeProfileName ? cfg.providers?.[activeProfileName] : undefined
+      const providerLabel = activeProfileName || providerCfg.descriptorId || providerCfg.provider || provider.id
+      const catalogProviderId = resolveCatalogProviderId(providerCfg.descriptorId || providerCfg.provider || provider.id)
+      const loadCatalogue = async (refresh = false) => {
+        let discovered: Array<{ id: string; label?: string; contextWindow?: number; maxOutputTokens?: number; family?: string; capabilities?: Record<string, unknown> }> = []
+        let liveNote = ''
+        try {
+          const adapter = createProvider(providerCfg)
+          const desc = listProviderAdapters().find(item => item.id === adapter.adapterId)
+          if (desc?.capabilities.modelDiscovery === 'supported' && typeof adapter.listModels === 'function') {
+            const controller = new AbortController()
+            const timer = setTimeout(() => controller.abort(), 12_000)
+            try {
+              discovered = await adapter.listModels(controller.signal)
+              liveNote = `${discovered.length} live`
+            } finally { clearTimeout(timer) }
           }
-        }), 'palette', async value=>{
-          const name=String(value)
-          try{
-            applyProviderTarget(name)
-            output(`active model: ${providerCfg.model} (${providerCfg.provider||cfg.provider})`)
-          }catch(error){
-            output(error instanceof Error?error.message:'Unable to select provider profile.','error')
-          }
+        } catch (err) {
+          liveNote = `live unavailable (${(err instanceof Error ? err.message : String(err)).slice(0, 70)})`
+        }
+        let catalogModels: Array<{ id: string; name?: string; contextWindow?: number; outputTokens?: number; family?: string; capabilities?: object }> = []
+        if (catalogProviderId) {
+          try {
+            const cat = await getPublicProviderCatalog({ providerId: catalogProviderId, limit: 150, refresh })
+            catalogModels = cat.models || []
+          } catch {}
+        }
+        const models = mergeModelCatalogue({ activeModel: providerCfg.model || provider.model, discovered, catalog: catalogModels })
+        const note = [liveNote, catalogModels.length ? `${catalogModels.length} catalog` : ''].filter(Boolean).join(' · ')
+        return { models, note }
+      }
+      if (interactive && ui) {
+        await ui.openModelPicker({
+          providerLabel,
+          activeModel: providerCfg.model || provider.model,
+          load: (refresh) => loadCatalogue(Boolean(refresh || forceRefresh)),
+          select: async (modelId: string) => {
+            if (activeProfileName && activeProfile) {
+              await saveProviderProfile(cwd, {
+                name: activeProfileName,
+                provider: activeProfile.descriptorId || activeProfile.provider,
+                descriptorId: activeProfile.descriptorId,
+                adapterId: activeProfile.adapterId,
+                model: modelId,
+                baseUrl: activeProfile.baseUrl,
+                ...(activeProfile.apiKeyEnv ? { apiKeyEnv: activeProfile.apiKeyEnv } : {}),
+                ...(activeProfile.authMethod ? { authMethod: activeProfile.authMethod } : {}),
+                ...(activeProfile.headers ? { headers: activeProfile.headers } : {}),
+              }, activeProfileName)
+              cfg = await loadConfig(cwd)
+              providerCfg = resolveProviderConfig(cfg)
+            } else {
+              providerCfg = { ...providerCfg, model: modelId }
+            }
+            provider = buildProvider()
+            registry.add(taskTool(provider, store, registry, tasks, provider.config))
+            registry.add(backgroundAgentTool(tasks, provider, providerCfg))
+            registry.add(parallelAgentTool(tasks, provider, providerCfg))
+            ui?.setModel(providerCfg.model, activeProfileName || providerCfg.provider)
+            return `Active model switched to ${modelId}.`
+          },
         })
         return false
       }
-      output([`active: ${provider.model} (${provider.id})`,...names.map(n=>`${n}: ${(cfg.providers||{})[n]?.model||'unconfigured'} @ ${(cfg.providers||{})[n]?.baseUrl||''}`),...Object.entries(cfg.routing||{}).filter(([,v])=>v).map(([r,v])=>`route ${r}: ${v}`)].join('\n'));return false
+      const { models, note } = await loadCatalogue(forceRefresh)
+      output(`Model catalogue · ${providerLabel} · ${models.length} models${note ? ` (${note})` : ''}`)
+      for (const m of models.slice(0, 60)) {
+        const marker = m.active ? ' ← active' : ''
+        const ctx = m.contextWindow ? ` · ${Math.round(m.contextWindow / 1000)}k` : ''
+        output(`  ${m.id}${marker}${ctx} · ${m.source}`)
+      }
+      if (models.length > 60) output(`  … ${models.length - 60} more models`)
+      return false
     }
     if(input==='/details'){if(ui) ui.openLatestToolDetails(); else output('tool details are only available in interactive mode');return false}
     if(input==='/vim'){const enabled=!editor.isVimMode();editor.setVimMode(enabled);ui?.setVimMode(enabled);output(`vim mode: ${enabled?'enabled':'disabled'}`);return false}
@@ -857,8 +890,170 @@ available: showcase, split, signal, minimal`);return false}
       await switchSession(child,`branched from checkpoint ${checkpointId}${args.includes('--restore')?' · workspace restored':' · workspace unchanged'}`)
       return false
     }
-    if(input.startsWith('/provider ')){const name=input.slice(10).trim();const p=cfg.providers?.[name];if(!p)throw new Error(`Unknown provider profile: ${name}`);providerCfg={...p,apiKey:p.apiKey||process.env[p.apiKeyEnv||'']};provider=buildProvider();registry.add(taskTool(provider,store,registry,tasks,provider.config));registry.add(backgroundAgentTool(tasks,provider,providerCfg));registry.add(parallelAgentTool(tasks,provider,providerCfg));ui?.setModel(providerCfg.model,name);output(`provider switched to ${name}`);return false}
-    if(input==='/plugins'){if(!ui) {output('plugin manager is only available in interactive mode','warn');return false} await ui.openPluginManager(pluginManagerCallbacks,'plugins'); return false}
+    if(input==='/status'){
+      const limits=contextLimitsFor(provider,cfg)
+      const caps=resolveModelCapabilities(providerCfg)
+      const diag=typeof (provider as Partial<ProviderRouter>).diagnostics==='function'?(provider as ProviderRouter).diagnostics():undefined
+      const enabledCaps=Object.entries(caps.capabilities).filter(([,v])=>v===true).map(([k])=>k)
+      const lock=store.stateLockDiagnostics()
+      output([
+        `Session ${session.id} · ${providerCfg.provider||provider.id}:${providerCfg.model||provider.model}`,
+        `Adapter: ${providerCfg.adapterId||provider.adapterId||providerCfg.provider||provider.id}${providerCfg.protocol||provider.protocol?` (${providerCfg.protocol||provider.protocol})`:''} · auth=${describeCredentialSource(providerCfg)}`,
+        `Limits: context ${limits.contextWindow.toLocaleString()} (${limits.contextSource}) · output ${limits.maxOutputTokens.toLocaleString()} (${limits.outputSource})`,
+        `Capabilities (${caps.provenance.source}): ${enabledCaps.length?enabledCaps.join(', '):'none'}`,
+        ...(diag?[`Routing: fallbacks=${diag.fallbacks} · errors=${diag.errors}${diag.lastError?` · lastError=${diag.lastError.category}`:''}`]:[]),
+        `Locks: acquisitions=${lock.acquisitions} · contentions=${lock.contentions} · timeouts=${lock.timeouts}`,
+      ].join('\n'))
+      return false
+    }
+    if(input==='/memory' || input.startsWith('/memory ')){
+      const rest=input.slice(7).trim()
+      const parts=rest.split(/\s+/).filter(Boolean)
+      const action=(parts[0]||'list').toLowerCase()
+      const store=new ProjectKnowledgeStore(cwd)
+      if(action==='list'){
+        const records=await store.list({includeStale:true,includeInvalidated:parts.includes('--all')})
+        if(!records.length) output('No durable project knowledge records stored in this workspace.')
+        else output(records.map(rec=>`${rec.id} · ${rec.kind} · ${rec.status} · ${rec.title}${rec.tags.length?` [${rec.tags.join(', ')}]`:''}`).join('\n'))
+        return false
+      }
+      if(action==='check'){
+        const report=await store.checkInvalidations()
+        if(!report.markedStale.length) output(`Checked ${report.checked} knowledge records: all active records are fresh.`)
+        else output(`Checked ${report.checked} records; marked ${report.markedStale.length} stale:\n`+report.markedStale.map(item=>`- ${item.id} (${item.trigger}): ${item.reason}`).join('\n'))
+        return false
+      }
+      if(action==='derived'){
+        const facts=await store.collectDerivedRepoFacts()
+        if(!facts.length) output('No repository-derived instruction facts found.')
+        else output(facts.map(fact=>`[repo-derived · ${fact.scope}] ${fact.sourcePath} (${fact.sha256.slice(0,12)})`).join('\n'))
+        return false
+      }
+      if(action==='export'){
+        const target=parts[1]
+        if(!target) throw new Error('Usage: /memory export <file.json>')
+        const resolved=path.resolve(cwd, target)
+        const bundle=await store.exportKnowledge({includeInvalidated:parts.includes('--all')})
+        await fs.mkdir(path.dirname(resolved),{recursive:true})
+        await fs.writeFile(resolved, `${JSON.stringify(bundle,null,2)}\n`, { encoding: 'utf8', mode: 0o600 })
+        output(`Exported ${bundle.recordCount} durable knowledge records to ${path.relative(cwd, resolved) || target} (checksum ${bundle.checksum.slice(0,12)}).`)
+        return false
+      }
+      if(action==='import'){
+        const target=parts.find((p,i)=>i>0 && !p.startsWith('--'))
+        if(!target) throw new Error('Usage: /memory import <file.json> [--dry-run] [--replace]')
+        const resolved=path.resolve(cwd, target)
+        const bundle=JSON.parse(await fs.readFile(resolved,'utf8'))
+        const result=await store.importKnowledge(bundle,{dryRun:parts.includes('--dry-run'),mode:parts.includes('--replace')?'replace':'merge',actor:'cli'})
+        output(`${result.dryRun?'[DRY RUN] ':''}Import (${result.mode}): +${result.added.length} added, ~${result.updated.length} updated, =${result.unchanged.length} unchanged, -${result.removed.length} removed (total=${result.totalAfter})${result.backupId?` · backup=${result.backupId}`:''}`)
+        return false
+      }
+      if(action==='backups'){
+        const backups=await store.listBackups()
+        if(!backups.length) output('No knowledge import backups available.')
+        else output(backups.map(b=>`${b.backupId} · ${b.recordCount} records · ${b.reason}`).join('\n'))
+        return false
+      }
+      if(action==='rollback'){
+        const backupId=parts[1]
+        if(!backupId) throw new Error('Usage: /memory rollback <backupId>')
+        const res=await store.rollbackImport(backupId)
+        output(`Rolled back project knowledge to ${res.restoredBackupId} (${res.recordCount} records restored).`)
+        return false
+      }
+      throw new Error('Usage: /memory [list|check|derived|export <file>|import <file> [--dry-run] [--replace]|backups|rollback <backupId>]')
+    }
+    if(input.startsWith('/provider ')){
+      const rest=input.slice(10).trim()
+      const parts=rest.split(/\s+/).filter(Boolean)
+      const action=(parts[0]||'').toLowerCase()
+      if(action==='add'){
+        const parsed=parseProviderAddCommand(rest.replace(/^add\s*/i,''))
+        const draftWithKey=parsed.apiKey?{...parsed.draft,apiKey:parsed.apiKey}:parsed.draft
+        await saveProviderProfile(cwd,draftWithKey)
+        if(parsed.activate) await setActiveProviderProfile(cwd,parsed.draft.name)
+        cfg=await loadConfig(cwd)
+        if(parsed.activate){
+          providerCfg=resolveProviderConfig(cfg)
+          provider=buildProvider()
+          registry.add(taskTool(provider,store,registry,tasks,provider.config))
+          registry.add(backgroundAgentTool(tasks,provider,providerCfg))
+          registry.add(parallelAgentTool(tasks,provider,providerCfg))
+          ui?.setModel(providerCfg.model,parsed.draft.name)
+        }
+        output(`Saved provider profile ${parsed.draft.name} (${parsed.draft.provider} · ${parsed.draft.model})${parsed.activate?' · active':''}.`)
+        return false
+      }
+      if(action==='list'){
+        const snapshot=await listProviderProfiles(cwd, cfg)
+        if(!snapshot.profiles.length) output('No saved provider profiles. Use /provider in an interactive terminal to add one.')
+        else output(snapshot.profiles.map(item=>`${item.name}${item.name===snapshot.activeName?' ← active':''} · ${item.providerId||item.provider}/${item.adapterId||item.provider} · ${item.model||'(unset)'} · auth=${item.authMethod||'default'}`).join('\n'))
+        return false
+      }
+      if(action==='status'){
+        const limits=contextLimitsFor(provider,cfg)
+        const caps=resolveModelCapabilities(providerCfg)
+        const diag=typeof (provider as Partial<ProviderRouter>).diagnostics==='function'?(provider as ProviderRouter).diagnostics():undefined
+        const enabledCaps=Object.entries(caps.capabilities).filter(([,v])=>v===true).map(([k])=>k)
+        output([
+          `Active: ${providerCfg.providerId||providerCfg.provider||provider.id} · model=${providerCfg.model||provider.model} · adapter=${providerCfg.adapterId||provider.adapterId||providerCfg.provider||provider.id}`,
+          `Auth: ${describeCredentialSource(providerCfg)}${providerCfg.accountId?` · account=${providerCfg.accountId}`:''}`,
+          `Limits: context ${limits.contextWindow.toLocaleString()} (${limits.contextSource}) · output ${limits.maxOutputTokens.toLocaleString()} (${limits.outputSource})`,
+          `Capabilities (${caps.provenance.source}): ${enabledCaps.length?enabledCaps.join(', '):'none'}`,
+          ...(diag?[`Routing: fallbacks=${diag.fallbacks} · errors=${diag.errors}${diag.lastError?` · lastError=${diag.lastError.category} (${diag.lastError.reason})`:''}`]:[]),
+        ].join('\n'))
+        return false
+      }
+      if(action==='remove' || action==='rm'){
+        const target=parts.slice(1).join(' ').trim()
+        if(!target) throw new Error('Usage: /provider remove <profile>')
+        await removeProviderProfile(target, cwd)
+        output(`Removed provider profile ${target}.`)
+        return false
+      }
+      if(action==='test'){
+        const target=parts.slice(1).join(' ').trim()
+        const targetCfg=target?cfg.providers?.[target]:providerCfg
+        if(!targetCfg) throw new Error(`Unknown provider profile: ${target}`)
+        try{
+          if(targetCfg.baseUrl) validateProviderEndpoint(targetCfg.baseUrl)
+          const resolved={...targetCfg,apiKey:targetCfg.apiKey||process.env[targetCfg.apiKeyEnv||'']}
+          const instance=createProvider(resolved)
+          if(instance.listModels){
+            const discovered=await instance.listModels(new AbortController().signal)
+            output(`Provider ${target||resolved.provider} OK · ${discovered.length} models discovered`)
+          } else {
+            output(`Provider ${target||resolved.provider} config & adapter valid (model discovery not supported by adapter).`)
+          }
+        }catch(error){
+          const classified=classifyProviderError(error)
+          throw new Error(`Provider test failed (${classified.category}): ${classified.reason}`)
+        }
+        return false
+      }
+      const name=action==='use'?parts.slice(1).join(' ').trim():rest
+      if(!name) throw new Error('Usage: /provider [list|add <name> --provider <id> --model <m> [--url <u>|--account-id <id>] [--api-key <k>|--api-key-env <E>] [--header K:V] [--use]|use <name>|remove <name>|status|test [name]|connect [profile] [method]]')
+      const p=cfg.providers?.[name]
+      if(!p) throw new Error(`Unknown provider profile: ${name}`)
+      providerCfg={...p,apiKey:p.apiKey||process.env[p.apiKeyEnv||'']}
+      provider=buildProvider()
+      registry.add(taskTool(provider,store,registry,tasks,provider.config))
+      registry.add(backgroundAgentTool(tasks,provider,providerCfg))
+      registry.add(parallelAgentTool(tasks,provider,providerCfg))
+      ui?.setModel(providerCfg.model,name)
+      output(`provider switched to ${name}`)
+      return false
+    }
+    if(input==='/plugins' || input.startsWith('/plugins ')){
+      if(!ui) {output('plugin manager is only available in interactive mode','warn');return false}
+      const parts=input.slice('/plugins'.length).trim().split(/\s+/).filter(Boolean)
+      const first=(parts[0]||'').toLowerCase()
+      const modeMap:Record<string,PluginManagerMode>={plugins:'plugins',marketplaces:'marketplaces',marketplace:'marketplaces',skills:'skills',discover:'discover',popular:'discover',mcp:'mcp'}
+      const mode:PluginManagerMode=modeMap[first]||'plugins'
+      const query=modeMap[first]?parts.slice(1).join(' '):parts.join(' ')
+      await ui.openPluginManager(pluginManagerCallbacks,mode,query)
+      return false
+    }
     if(input==='/marketplace-auto-update' || input.startsWith('/marketplace-auto-update ')){
       const parts=input.slice('/marketplace-auto-update'.length).trim().split(/\s+/).filter(Boolean)
       const name=parts[0]||''
@@ -1135,7 +1330,7 @@ async function providerRun(provider:any,registry:any,store:any,session:any,messa
    let explorationSnapshot:any
    let explorationTelemetry:any
    const publishExploration=()=>ui?.setExploration(explorationSnapshot,explorationTelemetry)
-   await agent.run({sessionId:session.id,messages,cwd,instructions,repositoryContext,skillsContext,prompt:input,onReasoning:(s:string)=>{ui?.appendReasoning(s)},onText:(s:string)=>{ui?.appendAssistant(s);if(!ui)process.stdout.write(s)},onTool:(n:string,a:any)=>{ui?.startTool(n,a);if(!ui)toolStart(n,a)},onToolResult:(n:string,o:string,m:any)=>{ui?.endTool(n,o,m);if(!ui)toolEnd(n,o)},onQuestion,onTodo:(items:any[])=>ui?.setTodos(items),onUsage:(usage:ProviderUsageReport)=>{if(usageTelemetry)usageTelemetry.latest=usage;ui?.setContextUsage(usage.contextTokens??usage.inputTokens,usage.contextWindow||cfg.maxContextTokens||128000,false)},onContextEstimate:(tokens:number,limit:number)=>ui?.setContextUsage(tokens,limit,true),onExplorationState:(snapshot:any)=>{explorationSnapshot=snapshot;publishExploration()},onExplorationTelemetry:(snapshot:any)=>{explorationTelemetry=snapshot;publishExploration()},autonomous,mode,customAgent,signal:controller.signal,skillDiscoverySuppressed:Boolean(explicitSkill),explicitSkill,allowedTools,lspDocuments}  as any)
+   await agent.run({sessionId:session.id,messages,cwd,instructions,repositoryContext,skillsContext,prompt:input,onReasoning:(s:string)=>{ui?.appendReasoning(s)},onText:(s:string)=>{ui?.appendAssistant(s);if(!ui)process.stdout.write(s)},onTool:(n:string,a:any)=>{ui?.startTool(n,a);if(ui&&lspDocuments)ui.setLspStatus(projectUiLspStatus({documents:lspDocuments,trust:{serverIds:lspDocuments.manager.list().map(s=>s.id),projectConfigIgnored:false}}));if(!ui)toolStart(n,a)},onToolResult:(n:string,o:string,m:any)=>{ui?.endTool(n,o,m);if(ui&&lspDocuments)ui.setLspStatus(projectUiLspStatus({documents:lspDocuments,trust:{serverIds:lspDocuments.manager.list().map(s=>s.id),projectConfigIgnored:false}}));if(!ui)toolEnd(n,o)},onQuestion,onTodo:(items:any[])=>ui?.setTodos(items),onUsage:(usage:ProviderUsageReport)=>{if(usageTelemetry)usageTelemetry.latest=usage;ui?.setContextUsage(usage.contextTokens??usage.inputTokens,usage.contextWindow||cfg.maxContextTokens||128000,false)},onContextEstimate:(tokens:number,limit:number)=>ui?.setContextUsage(tokens,limit,true),onExplorationState:(snapshot:any)=>{explorationSnapshot=snapshot;publishExploration()},onExplorationTelemetry:(snapshot:any)=>{explorationTelemetry=snapshot;publishExploration()},autonomous,mode,customAgent,signal:controller.signal,skillDiscoverySuppressed:Boolean(explicitSkill),explicitSkill,allowedTools,lspDocuments}  as any)
    ui?.clearStatus()
  } catch(e){
    if(controller.signal.aborted){ ui?.system('interrupted','warn'); return }
@@ -1183,4 +1378,54 @@ function formatUsageModalities(value:any):string{
     if(entries.length)groups.push(`${label} ${entries.map(([name,count])=>`${name}:${count.toLocaleString()}`).join(',')}`)
   }
   return groups.length?` · modalities ${groups.join('; ')}`:''
+}
+
+function projectUiLspStatus(runtime?: { documents?: import('../lsp/documents.js').LspDocumentCoordinator; trust: { serverIds: string[]; projectConfigIgnored: boolean } }): LspStatusSnapshot {
+  if (!runtime || !runtime.documents || !runtime.trust.serverIds.length) {
+    return {
+      enabled: false,
+      state: 'disabled',
+      servers: [],
+      errorCount: 0,
+      warningCount: 0,
+      message: runtime?.trust.projectConfigIgnored ? 'Project LSP untrusted' : 'LSPs are disabled',
+    }
+  }
+  const snapshots = runtime.documents.manager.list()
+  const diagnostics = runtime.documents.diagnostics()
+  const byServer = new Map<string, { errors: number; warnings: number }>()
+  let errorCount = 0
+  let warningCount = 0
+  for (const diag of diagnostics) {
+    errorCount += diag.errorCount
+    warningCount += diag.warningCount
+    const prev = byServer.get(diag.serverId) || { errors: 0, warnings: 0 }
+    prev.errors += diag.errorCount
+    prev.warnings += diag.warningCount
+    byServer.set(diag.serverId, prev)
+  }
+  const servers: LspStatusSnapshot['servers'] = snapshots.map(snap => {
+    const counts = byServer.get(snap.id)
+    const rawState = String(snap.state)
+    const mappedState: LspStatusSnapshot['servers'][number]['state'] =
+      rawState === 'failed' || rawState === 'error' ? 'error'
+      : rawState === 'running' || rawState === 'ready' ? 'ready'
+      : rawState === 'starting' ? 'starting'
+      : rawState === 'stopped' ? 'stopped'
+      : 'idle'
+    return {
+      id: snap.id,
+      state: mappedState,
+      errors: counts?.errors ?? 0,
+      warnings: counts?.warnings ?? 0,
+    }
+  })
+  const state = servers.some(s => s.state === 'error')
+    ? 'error'
+    : servers.some(s => s.state === 'ready')
+      ? 'ready'
+      : servers.some(s => s.state === 'starting')
+        ? 'starting'
+        : 'idle'
+  return { enabled: true, state, servers, errorCount, warningCount }
 }

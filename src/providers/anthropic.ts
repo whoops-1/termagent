@@ -6,6 +6,14 @@ import { ProviderHttpError, ProviderStreamError, responseHeaders } from './error
 import { discoverAnthropicModels } from './model-discovery.js'
 import { googleVertexProjectLocation, googleVertexAnthropicModelPath } from './google-vertex.js'
 import { discoverGoogleVertexPublisherModels } from './google-vertex-platform.js'
+import { applySafeCustomHeaders } from './openai-compatible.js'
+import {
+  ANTHROPIC_MIN_THINKING_BUDGET,
+  effortToThinkingBudget,
+  fitThinkingBudget,
+  planCacheBreakpoints,
+  validateResponseFormat,
+} from './cache-policy.js'
 
 export class AnthropicProvider implements ProviderAdapter {
   readonly id = 'anthropic'
@@ -34,6 +42,7 @@ export class AnthropicProvider implements ProviderAdapter {
     const body = Object.fromEntries(countFields.filter(key => generated[key] !== undefined).map(key => [key, generated[key]]))
     let url = this.cfg.baseUrl.replace(/\/$/, '') + '/messages/count_tokens'
     let headers: Record<string, string> = { 'content-type': 'application/json', 'x-api-key': this.cfg.apiKey || '', 'anthropic-version': '2023-06-01' }
+    applySafeCustomHeaders(headers, this.cfg.headers)
     if (isVertex) {
       const { project, location, root } = googleVertexProjectLocation(this.cfg)
       const token = await this.cfg.resolveAuthToken!(signal)
@@ -75,13 +84,19 @@ export class AnthropicProvider implements ProviderAdapter {
   async *stream(messages:ChatMessage[],tools:ReturnType<ToolRegistry['schemas']>,signal:AbortSignal):AsyncGenerator<StreamEvent>{
     const isVertex = this.cfg.descriptorId === 'google-vertex-anthropic'
     if (!this.cfg.apiKey && (!isVertex || !this.cfg.resolveAuthToken)) throw new Error('No Anthropic API key or Google Vertex ADC identity configured.')
+    const baseBody = buildAnthropicRequest(this.cfg, messages, tools)
+    const explicitMaxTokens = this.cfg.maxOutputTokens || this.cfg.maxTokens
+    const defaultMaxTokens = typeof baseBody.thinking?.budget_tokens === 'number'
+      ? Math.max(4096, baseBody.thinking.budget_tokens + 1024)
+      : 4096
     const body:any = {
-      ...buildAnthropicRequest(this.cfg, messages, tools),
-      max_tokens: this.cfg.maxOutputTokens || this.cfg.maxTokens || 4096,
+      ...baseBody,
+      max_tokens: explicitMaxTokens || defaultMaxTokens,
       stream: true,
     }
     let url = this.cfg.baseUrl.replace(/\/$/,'')+'/messages'
     let headers: Record<string, string> = {'content-type':'application/json','x-api-key':this.cfg.apiKey || '', 'anthropic-version':'2023-06-01'}
+    applySafeCustomHeaders(headers, this.cfg.headers)
     if (isVertex) {
       const { project, location, root } = googleVertexProjectLocation(this.cfg)
       const token = await this.cfg.resolveAuthToken!(signal)
@@ -89,6 +104,7 @@ export class AnthropicProvider implements ProviderAdapter {
       body.anthropic_version = 'vertex-2023-10-16'
       url = `${root}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}${googleVertexAnthropicModelPath(this.cfg.model, 'streamRawPredict')}`
       headers = { 'content-type':'application/json', authorization:`Bearer ${token}`, 'anthropic-version':'2023-06-01', 'x-goog-user-project':project }
+      applySafeCustomHeaders(headers, this.cfg.headers)
     }
     const res=await fetch(url,{method:'POST',headers,body:JSON.stringify(body),signal})
     if(!res.ok){const body=await res.text();throw new ProviderHttpError(res.status,body,responseHeaders(res))}; if(!res.body)throw new Error('Anthropic returned no stream')
@@ -133,7 +149,7 @@ export class AnthropicProvider implements ProviderAdapter {
   }
 }
 
-function buildAnthropicRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
+export function buildAnthropicRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
   const systemMessage = messages.find(message => message.role === 'system')
   if (systemMessage?.images?.length || systemMessage?.documents?.length) throw new Error('Anthropic Messages system prompts support text only; move attachments to a user message.')
   const system = systemMessage?.content || ''
@@ -189,13 +205,77 @@ ${text}` }
     content.push(...lowerMedia(message))
     return { role: 'user', content: [{ type: 'tool_result', tool_use_id: message.tool_call_id || '', content: content.length ? content : '' }] }
   })
-  const anthropicTools = tools.map((tool: any) => ({ name: tool.function.name, description: tool.function.description, input_schema: tool.function.parameters }))
-  const body: Record<string, any> = { model: cfg.model, messages: input }
-  if (system) body.system = system
-  if (anthropicTools.length) body.tools = anthropicTools
-  if (cfg.reasoningEffort) {
-    body.thinking = { type: 'enabled', budget_tokens: Math.max(1024, cfg.reasoningEffort === 'low' ? 1024 : cfg.reasoningEffort === 'medium' ? 4096 : cfg.reasoningEffort === 'high' ? 8192 : 16384) }
+  const anthropicTools: Array<Record<string, any>> = tools.map((tool: any) => ({
+    name: tool.function.name,
+    description: tool.function.description,
+    input_schema: tool.function.parameters,
+  }))
+  const cachePlan = planCacheBreakpoints({
+    policy: cfg.cache,
+    toolCount: anthropicTools.length,
+    systemCount: system ? 1 : 0,
+    messageRoles: input.map(item => String(item.role || '')),
+  })
+  const cacheControl = cachePlan
+    ? { type: 'ephemeral', ...(cachePlan.hint.ttl ? { ttl: cachePlan.hint.ttl } : {}) }
+    : undefined
+
+  if (cachePlan?.markLastTool && anthropicTools.length > 0 && cacheControl) {
+    anthropicTools[anthropicTools.length - 1] = {
+      ...anthropicTools[anthropicTools.length - 1],
+      cache_control: cacheControl,
+    }
   }
+  if (cachePlan && cacheControl) {
+    for (const msgIdx of cachePlan.messageIndices) {
+      const target = input[msgIdx]
+      if (!target) continue
+      if (typeof target.content === 'string') {
+        target.content = [{ type: 'text', text: target.content, cache_control: cacheControl }]
+      } else if (Array.isArray(target.content) && target.content.length > 0) {
+        const lastIdx = target.content.length - 1
+        const lastPart = target.content[lastIdx]
+        if (lastPart && typeof lastPart === 'object') {
+          target.content[lastIdx] = { ...lastPart, cache_control: cacheControl }
+        }
+      }
+    }
+  }
+
+  const body: Record<string, any> = { model: cfg.model, messages: input }
+  if (system) {
+    body.system = cachePlan && cachePlan.systemIndices.length > 0 && cacheControl
+      ? [{ type: 'text', text: system, cache_control: cacheControl }]
+      : system
+  }
+  if (anthropicTools.length) body.tools = anthropicTools
+
+  const explicitMaxTokens = cfg.maxOutputTokens || cfg.maxTokens
+  if (cfg.thinkingMode === 'adaptive') {
+    body.thinking = { type: 'adaptive' }
+    if (cfg.reasoningEffort) {
+      body.output_config = { ...(isRecord(body.output_config) ? body.output_config : {}), effort: cfg.reasoningEffort }
+    }
+  } else if (cfg.thinkingMode !== 'disabled' && (cfg.thinkingBudgetTokens !== undefined || cfg.reasoningEffort)) {
+    const requested = cfg.thinkingBudgetTokens ?? effortToThinkingBudget(cfg.reasoningEffort!)
+    const fitted = explicitMaxTokens
+      ? fitThinkingBudget(requested, explicitMaxTokens, ANTHROPIC_MIN_THINKING_BUDGET)
+      : Math.max(ANTHROPIC_MIN_THINKING_BUDGET, Math.floor(requested))
+    if (fitted !== undefined) {
+      body.thinking = { type: 'enabled', budget_tokens: fitted }
+    }
+  }
+
+  if (cfg.responseFormat) {
+    const format = validateResponseFormat(cfg.responseFormat)
+    if (format.type === 'json_schema') {
+      body.output_config = {
+        ...(isRecord(body.output_config) ? body.output_config : {}),
+        format: { type: 'json_schema', schema: format.schema },
+      }
+    }
+  }
+
   if (cfg.extra && typeof cfg.extra === 'object') Object.assign(body, cfg.extra)
   return body
 }

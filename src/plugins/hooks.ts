@@ -1,3 +1,4 @@
+import { sanitizeDaemonChildEnv } from '../util/child-env.js'
 import { promises as fs } from 'node:fs'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
@@ -49,7 +50,7 @@ async function executeOne(spec:PluginHookSpec,ctx:HookContext,gate:PermissionGat
   await gate.check(tool,{event:ctx.event,command},new AbortController().signal)
   if(spec.statusMessage) onStatus?.(spec.statusMessage)
   await new Promise<void>((resolve,reject)=>{
-    const child=spawn('sh',['-c',command],{cwd:spec.pluginRoot,env:{...process.env,CLAUDE_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ID:spec.pluginId,TERMAGENT_HOOK_EVENT:ctx.event},stdio:['pipe','pipe','pipe']})
+    const child=spawn('sh',['-c',command],{cwd:spec.pluginRoot,env:sanitizeDaemonChildEnv(process.env,{CLAUDE_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ID:spec.pluginId,TERMAGENT_HOOK_EVENT:ctx.event}),stdio:['pipe','pipe','pipe']})
     let err=''; child.stderr.on('data',(b:any)=>{err+=b.toString().slice(0,8000)})
     child.stdin.end(JSON.stringify(ctx)+'\n')
     const timer=setTimeout(()=>{child.kill('SIGTERM');reject(new Error(`plugin hook timed out after ${spec.timeout}s`))},Math.round((spec.timeout||30)*1000))

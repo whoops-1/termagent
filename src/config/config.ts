@@ -6,6 +6,7 @@ import type { ProviderProfileMetadata } from '../providers/descriptors.js'
 import { createProviderCredential, getProviderCredentialSecret, removeProviderCredential } from '../providers/credentials.js'
 import { getProviderDescriptor } from '../providers/registry.js'
 import { resolveProviderOAuthAccessToken } from '../providers/oauth.js'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 
 export type ApprovalMode='ask'|'auto'|'deny'
 export interface ProviderVariant{reasoningEffort?:'low'|'medium'|'high'|'max';temperature?:number;maxTokens?:number;extra?:Record<string,unknown>}
@@ -123,7 +124,7 @@ async function migrateLegacyProviderKeys(filePath:string|undefined,file:Partial<
 }
 
 export async function loadConfig(cwd:string):Promise<Config>{
- const defaults=environmentDefaults(); const candidates=[path.join(cwd,'.termagent','config.json'),path.join(process.env.HOME||cwd,'.termagent','config.json')];let file:Partial<Config>={};let sourcePath:string|undefined
+ const defaults=environmentDefaults(); const globalConfig=path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || cwd }),'config.json'); const candidates=[path.join(cwd,'.termagent','config.json'),globalConfig];let file:Partial<Config>={};let sourcePath:string|undefined
  for(const p of candidates)if(await exists(p)){try{file=JSON.parse(await fs.readFile(p,'utf8'));sourcePath=p}catch(e){throw new Error(`Invalid config: ${p}: ${(e as Error).message}`)}break}
  await migrateLegacyProviderKeys(sourcePath,file)
  const merged={...defaults,...file}; merged.trustedProviderPlugins=normalizeTrustedProviderPlugins(file.trustedProviderPlugins); if(file.ui) merged.ui={...defaults.ui,...file.ui}; if(file.postEditVerification) merged.postEditVerification={...defaults.postEditVerification,...file.postEditVerification}; if(file.providers){merged.providers={...defaults.providers,...file.providers}; for(const profile of Object.values(merged.providers)){if(profile.credentialRef&&!profile.apiKey){if(profile.authMethod==='oauth'||profile.authMethod==='device-code'){const descriptor=getProviderDescriptor(profile.descriptorId||profile.provider);const tokenConfig=profile.authMethod==='device-code'?descriptor?.deviceCode:descriptor?.oauth;profile.apiKey=tokenConfig?await resolveProviderOAuthAccessToken(profile.credentialRef,tokenConfig):undefined}else{profile.apiKey=await getProviderCredentialSecret(profile.credentialRef)}}}} if(file.routing) merged.routing={...defaults.routing,...file.routing}; if(file.mcp) merged.mcp={...defaults.mcp,...file.mcp}; return merged
@@ -135,7 +136,7 @@ export function resolveProviderConfig(cfg:Config,name?:string):ProviderProfile{
 }
 
 export async function saveUIPreferences(cwd:string, patch:UIPreferences):Promise<void>{
- const candidates=[path.join(cwd,'.termagent','config.json'),path.join(process.env.HOME||cwd,'.termagent','config.json')];
+ const candidates=[path.join(cwd,'.termagent','config.json'),path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || cwd }),'config.json')];
  let filePath=candidates[0]!; let raw:Record<string,unknown>={};
  for(const candidate of candidates){ if(await exists(candidate)){ filePath=candidate; raw=JSON.parse(await fs.readFile(candidate,'utf8')) as Record<string,unknown>; break } }
  const current=raw.ui&&typeof raw.ui==='object'&&!Array.isArray(raw.ui)?raw.ui as Record<string,unknown>:{ };

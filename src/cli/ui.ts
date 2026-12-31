@@ -12,6 +12,21 @@ import type { DiffResult } from '../diff/render.js'
 import { within } from '../util/fs.js'
 import type { ProviderManagerProfile, ProviderManagerSnapshot, ProviderProfileDraft } from '../providers/manager.js'
 import { getProviderDescriptor, listProviderDescriptors } from '../providers/registry.js'
+import {
+  buildCloudflareBaseUrl,
+  buildDraftForDescriptor,
+  buildProviderPickerItems,
+  expandBaseUrlInput,
+  extractCloudflareIdsFromBaseUrl,
+  filterModelCatalogue,
+  filterProviderPickerItems,
+  formatContextWindow,
+  formatHeadersInput,
+  isCloudflareProviderId,
+  parseHeadersInput,
+  type ModelCatalogueEntry,
+  type ProviderPickerItem,
+} from './provider-model-picker.js'
 import type { TodoItem } from '../tools/todo.js'
 import { PluginManagerController, type PluginManagerCallbacks, type PluginManagerMode, type PluginManagerSnapshot } from './tui/plugin-manager.js'
 import { detectColorCapability } from '../design-system/ansi.js'
@@ -39,6 +54,7 @@ import { normalizeDiffMetadata, parseDiffDocument, renderDiffFile, renderDiffFil
 import type { BannerStyle, ColorCapability, Theme } from '../design-system/types.js'
 import { HitTargetRegistry } from '../design-system/hit-targets.js'
 import { TranscriptRenderCache, type TranscriptRenderResult } from '../design-system/transcript-cache.js'
+import { renderSidebar, type LspStatusSnapshot, type SidebarModel } from '../design-system/sidebar.js'
 
 type Entry =
   | { kind: 'user'; text: string }
@@ -104,21 +120,44 @@ type ProviderManagerCallbacks = {
   remove: (name: string) => string | void | Promise<string | void>
 }
 
-type ProviderManagerField = 'name' | 'provider' | 'model' | 'baseUrl' | 'apiKey'
+type ProviderManagerField = 'name' | 'provider' | 'model' | 'accountId' | 'gatewayId' | 'baseUrl' | 'apiKey' | 'headers'
+
+type ProviderManagerFormValues = ProviderProfileDraft & { headersText?: string; accountId?: string; gatewayId?: string }
 
 type PendingProviderManager = {
   callbacks: ProviderManagerCallbacks
   profiles: ProviderManagerProfile[]
   activeName?: string
-  screen: 'menu' | 'set' | 'edit' | 'remove' | 'form' | 'confirm-remove'
+  screen: 'list' | 'form' | 'confirm-remove'
+  query: string
   selected: number
   formField: number
-  formFields: ProviderProfileDraft
+  formFields: ProviderManagerFormValues
   formCursors: Record<ProviderManagerField, number>
   existingName?: string
   removeName?: string
   error?: string
   message?: string
+  resolve: (value: string | undefined) => void
+}
+
+export type ModelPickerCallbacks = {
+  providerLabel: string
+  activeModel?: string
+  load: (refresh?: boolean) => Promise<{ models: ModelCatalogueEntry[]; note?: string }>
+  select: (modelId: string) => string | void | Promise<string | void>
+}
+
+type PendingModelPicker = {
+  callbacks: ModelPickerCallbacks
+  providerLabel: string
+  activeModel?: string
+  models: ModelCatalogueEntry[]
+  query: string
+  selected: number
+  loading: boolean
+  note?: string
+  error?: string
   resolve: (value: string | undefined) => void
 }
 
@@ -291,6 +330,23 @@ function compactPath(cwd: string) {
   return cwd
 }
 
+async function readGitBranch(cwd: string): Promise<string | undefined> {
+  let current = path.resolve(cwd)
+  for (let i = 0; i < 6; i++) {
+    try {
+      const head = (await fs.readFile(path.join(current, '.git', 'HEAD'), 'utf8')).trim()
+      if (head.startsWith('ref: ')) return head.slice(5).replace(/^refs\/heads\//, '')
+      return head.slice(0, 7) || undefined
+    } catch {}
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return undefined
+}
+
+export type { LspStatusSnapshot }
+
 export class TerminalUI {
   private entries: Entry[] = []
   private input: InputState = { value: '', cursor: 0 }
@@ -316,6 +372,8 @@ export class TerminalUI {
   private promptFocused = false
   private renderQueued = false
   private renderTimer: ReturnType<typeof setTimeout> | undefined
+  private reasoningRenderTimer: ReturnType<typeof setTimeout> | undefined
+  private lastReasoningRenderAt = 0
   private previousFrame: string[] = []
   private lastSize = { width: 0, height: 0 }
   private permissionEscape = ''
@@ -328,6 +386,9 @@ export class TerminalUI {
   private pluginManagerInputBuffer = ''
   private providerManagerEscape = ''
   private providerManagerEscapeTimer: ReturnType<typeof setTimeout> | undefined
+  private modelPicker: PendingModelPicker | null = null
+  private modelPickerEscape = ''
+  private modelPickerEscapeTimer: ReturnType<typeof setTimeout> | undefined
   private inspector: InspectorState | null = null
   private inspectorEscape = ''
   private inspectorEscapeTimer: ReturnType<typeof setTimeout> | undefined
@@ -356,6 +417,15 @@ export class TerminalUI {
   private activeTools = 0
   private explorationTool = ''
   private explorationToolArgs: unknown
+  private gitBranch: string | undefined
+  private lspStatus: LspStatusSnapshot = {
+    enabled: false,
+    state: 'disabled',
+    servers: [],
+    errorCount: 0,
+    warningCount: 0,
+    message: 'LSPs are disabled',
+  }
 
   constructor(private readonly options: UIOptions) {
     this.output = options.output ?? process.stdout
@@ -376,6 +446,7 @@ export class TerminalUI {
     this.output.write(`${CSI}?1049h${CSI}H${CSI}2J${CSI}?25l${CSI}?7l${CSI}?1000h${CSI}?1006h${CSI}1 q`)
     this.output.on?.('resize', this.onResize)
     this.lastSize = { width: 0, height: 0 }
+    void this.refreshGitBranch()
     this.previousFrame = []
     this.promptFocused = true
     this.startupUntil = Date.now() + 900
@@ -411,7 +482,7 @@ export class TerminalUI {
 
   setInput(value: string, cursor = value.length) {
     this.input = { value, cursor: clamp(cursor, 0, Array.from(value).length) }
-    this.promptFocused = !this.permission && !this.question && !this.providerManager && !this.pluginManager && !this.inspector
+    this.promptFocused = !this.permission && !this.question && !this.providerManager && !this.modelPicker && !this.pluginManager && !this.inspector
     this.scheduleRender()
   }
 
@@ -558,9 +629,22 @@ export class TerminalUI {
     this.scheduleRender()
   }
   getMotionMode() { return this.motionMode }
+  private async refreshGitBranch() {
+    const branch = await readGitBranch(this.options.cwd)
+    if (branch !== this.gitBranch) {
+      this.gitBranch = branch
+      if (this.active && this.entries.length > 0 && (this.output.columns || 80) >= 116) this.scheduleRender()
+    }
+  }
+
   setExploration(snapshot: ExplorationStateSnapshot | undefined, telemetry: ExplorationTelemetrySnapshot | undefined) {
     this.explorationSnapshot = snapshot
     this.explorationTelemetry = telemetry
+    this.scheduleRender()
+  }
+
+  setLspStatus(status: LspStatusSnapshot) {
+    this.lspStatus = status
     this.scheduleRender()
   }
 
@@ -625,7 +709,30 @@ export class TerminalUI {
     }
     if (last.kind === 'assistant') { last.reasoning = `${last.reasoning || ''}${text}`; this.bumpEntry(last) }
     this.setActivity('reasoning', 'reasoning')
-    this.scheduleRender()
+    this.scheduleReasoningRender()
+  }
+
+  private scheduleReasoningRender() {
+    if (!this.active) return
+    const minIntervalMs = this.isThinkingVisible() ? 80 : 200
+    const now = Date.now()
+    const elapsed = now - this.lastReasoningRenderAt
+    if (elapsed >= minIntervalMs) {
+      if (this.reasoningRenderTimer) {
+        clearTimeout(this.reasoningRenderTimer)
+        this.reasoningRenderTimer = undefined
+      }
+      this.lastReasoningRenderAt = now
+      this.scheduleRender()
+      return
+    }
+    if (!this.reasoningRenderTimer) {
+      this.reasoningRenderTimer = setTimeout(() => {
+        this.reasoningRenderTimer = undefined
+        this.lastReasoningRenderAt = Date.now()
+        this.scheduleRender()
+      }, Math.max(16, minIntervalMs - elapsed))
+    }
   }
 
   startAssistant() {
@@ -654,13 +761,17 @@ export class TerminalUI {
   }
 
   endAgentTurn() {
+    if (this.reasoningRenderTimer) {
+      clearTimeout(this.reasoningRenderTimer)
+      this.reasoningRenderTimer = undefined
+    }
     this.turnAbort = null
     this.turnActive = false
     this.turnEscape = ''
     const tail = this.entries[this.entries.length - 1]
     if (tail?.kind === 'assistant' && !tail.text && !tail.reasoning) this.entries.pop()
     if (this.turnEscapeTimer) { clearTimeout(this.turnEscapeTimer); this.turnEscapeTimer = undefined }
-    this.promptFocused = !this.inspector && !this.pluginManager && !this.providerManager && !this.permission && !this.question
+    this.promptFocused = !this.inspector && !this.pluginManager && !this.providerManager && !this.modelPicker && !this.permission && !this.question
     this.hideCursor()
     this.setActivity('idle', '')
     this.explorationTool = ''
@@ -692,7 +803,7 @@ export class TerminalUI {
 
   /** Keep exactly one TTY input owner for the active editor/turn/inspector state. */
   private syncTurnInputOwnership() {
-    if (!this.inputStream.isTTY || this.permission || this.question || this.providerManager || this.pluginManager) return
+    if (!this.inputStream.isTTY || this.permission || this.question || this.providerManager || this.modelPicker || this.pluginManager) return
     this.inputStream.off('data', this.onTurnInput)
     this.inputStream.off('data', this.onInspectorData)
     if (this.editorReading) return
@@ -851,6 +962,7 @@ export class TerminalUI {
   isPermissionActive() { return this.permission !== null }
   isQuestionActive() { return this.question !== null }
   isProviderManagerActive() { return this.providerManager !== null }
+  isModelPickerActive() { return this.modelPicker !== null }
   isPluginManagerActive() { return this.pluginManager !== null }
   isInspectorActive() { return this.inspector !== null }
   setEditorReading(active: boolean) {
@@ -901,27 +1013,30 @@ export class TerminalUI {
     if (!this.active || !this.inputStream.isTTY) return undefined
     this.closeInspector(false)
     this.cancelPluginManager()
+    this.cancelModelPicker()
     if (this.permission) this.cancelPermission('deny')
     if (this.question) this.cancelQuestion()
     this.completion = null
     const snapshot = await callbacks.refresh()
     return await new Promise<string | undefined>((resolve) => {
-      const initial: ProviderProfileDraft = {
+      const initial: ProviderManagerFormValues = {
         name: '',
         provider: listProviderDescriptors()[0]?.id || 'openai-compatible',
         model: '',
         baseUrl: 'https://api.openai.com/v1',
         apiKey: '',
+        headersText: '',
       }
       this.providerManager = {
         callbacks,
         profiles: [...snapshot.profiles],
         activeName: snapshot.activeName,
-        screen: 'menu',
+        screen: 'list',
+        query: '',
         selected: 0,
         formField: 0,
         formFields: initial,
-        formCursors: { name: 0, provider: 0, model: 0, baseUrl: initial.baseUrl.length, apiKey: 0 },
+        formCursors: { name: 0, provider: 0, model: 0, accountId: 0, gatewayId: 0, baseUrl: initial.baseUrl.length, apiKey: 0, headers: 0 },
         resolve,
       }
       this.promptFocused = false
@@ -936,6 +1051,154 @@ export class TerminalUI {
       this.render()
       this.inputStream.on('data', this.onProviderManagerData)
     })
+  }
+
+  async openModelPicker(callbacks: ModelPickerCallbacks): Promise<string | undefined> {
+    if (!this.active || !this.inputStream.isTTY) return undefined
+    this.closeInspector(false)
+    this.cancelPluginManager()
+    this.cancelProviderManager()
+    if (this.permission) this.cancelPermission('deny')
+    if (this.question) this.cancelQuestion()
+    this.completion = null
+    return await new Promise<string | undefined>((resolve) => {
+      const pending: PendingModelPicker = {
+        callbacks,
+        providerLabel: callbacks.providerLabel,
+        activeModel: callbacks.activeModel,
+        models: callbacks.activeModel ? [{ id: callbacks.activeModel, source: 'active', active: true }] : [],
+        query: '',
+        selected: 0,
+        loading: true,
+        resolve,
+      }
+      this.modelPicker = pending
+      this.promptFocused = false
+      this.modelPickerEscape = ''
+      this.setActivity('idle', '')
+      this.status = ''
+      if (this.inputStream.isTTY) {
+        this.inputStream.setRawMode?.(true)
+        this.inputStream.resume()
+        this.inputStream.setEncoding('utf8')
+      }
+      this.render()
+      this.inputStream.on('data', this.onModelPickerData)
+      void this.loadModelPickerData(false)
+    })
+  }
+
+  private async loadModelPickerData(refresh: boolean) {
+    const pending = this.modelPicker
+    if (!pending) return
+    pending.loading = true
+    pending.error = undefined
+    this.scheduleRender()
+    try {
+      const res = await pending.callbacks.load(refresh)
+      if (this.modelPicker !== pending) return
+      pending.models = res.models
+      pending.note = res.note
+      pending.loading = false
+      const filtered = filterModelCatalogue(pending.models, pending.query)
+      pending.selected = Math.min(pending.selected, Math.max(0, filtered.length - 1))
+      this.scheduleRender()
+    } catch (error) {
+      if (this.modelPicker !== pending) return
+      pending.loading = false
+      pending.error = error instanceof Error ? error.message : String(error)
+      this.scheduleRender()
+    }
+  }
+
+  private closeModelPicker(message?: string) {
+    const pending = this.modelPicker
+    if (!pending) return
+    this.inputStream.off('data', this.onModelPickerData)
+    if (this.modelPickerEscapeTimer) { clearTimeout(this.modelPickerEscapeTimer); this.modelPickerEscapeTimer = undefined }
+    this.modelPicker = null
+    this.modelPickerEscape = ''
+    if (this.inputStream.isTTY) {
+      this.inputStream.setRawMode?.(false)
+      this.inputStream.pause?.()
+    }
+    this.promptFocused = !this.turnActive
+    if (message) this.system(message)
+    pending.resolve(message)
+    this.scheduleRender()
+  }
+
+  private cancelModelPicker() {
+    if (this.modelPicker) this.closeModelPicker()
+  }
+
+  private onModelPickerData = (chunk: string | Uint8Array) => {
+    const pending = this.modelPicker
+    if (!pending) return
+    const text = typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)
+    for (const ch of text) {
+      if (!this.modelPicker) return
+      if (this.modelPickerEscape) {
+        if (this.modelPickerEscapeTimer) { clearTimeout(this.modelPickerEscapeTimer); this.modelPickerEscapeTimer = undefined }
+        this.modelPickerEscape += ch
+        const seq = this.modelPickerEscape
+        if (seq === `${CSI}A`) { this.moveModelPicker(-1); this.modelPickerEscape = ''; continue }
+        if (seq === `${CSI}B`) { this.moveModelPicker(1); this.modelPickerEscape = ''; continue }
+        if (seq === `${CSI}5~`) { this.moveModelPicker(-8); this.modelPickerEscape = ''; continue }
+        if (seq === `${CSI}6~`) { this.moveModelPicker(8); this.modelPickerEscape = ''; continue }
+        if (seq.length > 10) this.modelPickerEscape = ''
+        continue
+      }
+      if (ch === '\x1b') {
+        this.modelPickerEscape = '\x1b'
+        this.modelPickerEscapeTimer = setTimeout(() => {
+          if (this.modelPickerEscape === '\x1b') {
+            this.modelPickerEscape = ''
+            if (pending.query) { pending.query = ''; pending.selected = 0; this.scheduleRender() }
+            else this.closeModelPicker()
+          }
+        }, 70)
+        continue
+      }
+      if (ch === '\x03') { this.cancelModelPicker(); return }
+      if (ch === '\x12') { void this.loadModelPickerData(true); continue }
+      if (ch === '\x15') { pending.query = ''; pending.selected = 0; this.scheduleRender(); continue }
+      if (ch === '\x7f' || ch === '\b') {
+        if (pending.query) {
+          const chars = Array.from(pending.query)
+          chars.pop()
+          pending.query = chars.join('')
+          pending.selected = 0
+          this.scheduleRender()
+        }
+        continue
+      }
+      if (ch === '\r' || ch === '\n') {
+        const filtered = filterModelCatalogue(pending.models, pending.query)
+        const chosen = filtered[pending.selected]
+        if (chosen) {
+          void Promise.resolve(pending.callbacks.select(chosen.id))
+            .then(msg => this.closeModelPicker(msg || `Active model: ${chosen.id}`))
+            .catch(err => { pending.error = err instanceof Error ? err.message : String(err); this.scheduleRender() })
+        }
+        continue
+      }
+      if (ch >= ' ' && widthOf(ch) > 0) {
+        pending.query += ch
+        pending.selected = 0
+        pending.error = undefined
+        this.scheduleRender()
+      }
+    }
+  }
+
+  private moveModelPicker(delta: number) {
+    const pending = this.modelPicker
+    if (!pending) return
+    const filtered = filterModelCatalogue(pending.models, pending.query)
+    if (!filtered.length) return
+    pending.selected = (pending.selected + delta + filtered.length) % filtered.length
+    this.scheduleRender()
   }
   async openPluginManager(callbacks: PluginManagerCallbacks, mode: PluginManagerMode = 'plugins', initialQuery = ''): Promise<string | undefined> {
     if (!this.active || !this.inputStream.isTTY || this.turnActive) return undefined
@@ -1046,6 +1309,11 @@ export class TerminalUI {
 
       if (remainder.startsWith(`${CSI}A`)) { void runKey('up'); i += 3; continue }
       if (remainder.startsWith(`${CSI}B`)) { void runKey('down'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}C`)) { void runKey('right'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}D`)) { void runKey('left'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}H`)) { void runKey('home'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}F`)) { void runKey('end'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}Z`)) { void runKey('shift-tab'); i += 3; continue }
       if (remainder.startsWith(`${CSI}5~`)) { void runKey('pageup'); i += 4; continue }
       if (remainder.startsWith(`${CSI}6~`)) { void runKey('pagedown'); i += 4; continue }
 
@@ -1080,6 +1348,7 @@ export class TerminalUI {
       }
       if (ch === '\x03') { this.closePluginManager('Plugin manager cancelled.'); i++; continue }
       if (ch === '\x7f' || ch === '\b') { void runKey('backspace'); i++; continue }
+      if (ch === '\t') { void runKey('tab'); i++; continue }
       if (ch === '\r' || ch === '\n') { void runKey('enter'); i++; continue }
       if (ch === ' ') { void runKey(' '); i++; continue }
       if (ch.length === 1) { void runKey(ch); i++; continue }
@@ -1108,6 +1377,13 @@ export class TerminalUI {
     if (this.providerManager) this.closeProviderManager()
   }
 
+  private providerPickerFilteredItems(): ProviderPickerItem[] {
+    const pending = this.providerManager
+    if (!pending) return []
+    const all = buildProviderPickerItems(pending.profiles, pending.activeName, listProviderDescriptors())
+    return filterProviderPickerItems(all, pending.query)
+  }
+
   private async refreshProviderManager() {
     const pending = this.providerManager
     if (!pending) return
@@ -1116,7 +1392,8 @@ export class TerminalUI {
       if (!this.providerManager) return
       pending.profiles = [...snapshot.profiles]
       pending.activeName = snapshot.activeName
-      pending.selected = Math.min(pending.selected, Math.max(0, pendingScreenLength(pending.screen, pending.profiles) - 1))
+      const items = this.providerPickerFilteredItems()
+      pending.selected = Math.min(pending.selected, Math.max(0, items.length - 1))
       pending.error = undefined
       this.scheduleRender()
     } catch (error) {
@@ -1126,7 +1403,14 @@ export class TerminalUI {
   }
 
   private providerFormFields(): ProviderManagerField[] {
-    return ['name', 'provider', 'model', 'baseUrl', 'apiKey']
+    const provider = this.providerManager?.formFields.provider
+    if (provider === 'cloudflare-ai-gateway') {
+      return ['name', 'provider', 'model', 'accountId', 'gatewayId', 'baseUrl', 'apiKey', 'headers']
+    }
+    if (isCloudflareProviderId(provider)) {
+      return ['name', 'provider', 'model', 'accountId', 'baseUrl', 'apiKey', 'headers']
+    }
+    return ['name', 'provider', 'model', 'baseUrl', 'apiKey', 'headers']
   }
 
   private providerTypeOptions() {
@@ -1135,7 +1419,8 @@ export class TerminalUI {
 
   private providerFormValue(field: ProviderManagerField) {
     if (!this.providerManager) return ''
-    return this.providerManager.formFields[field] ?? ''
+    if (field === 'headers') return this.providerManager.formFields.headersText ?? ''
+    return String(this.providerManager.formFields[field] ?? '')
   }
 
   private providerDefaultBaseUrl(provider: string) {
@@ -1145,8 +1430,19 @@ export class TerminalUI {
   private setProviderFormValue(field: ProviderManagerField, value: string, cursor = value.length) {
     const pending = this.providerManager
     if (!pending) return
-    pending.formFields[field] = value
+    if (field === 'headers') pending.formFields.headersText = value
+    else pending.formFields[field] = value
     pending.formCursors[field] = Math.max(0, Math.min(cursor, Array.from(value).length))
+    if ((field === 'accountId' || field === 'gatewayId') && isCloudflareProviderId(pending.formFields.provider)) {
+      const nextUrl = buildCloudflareBaseUrl(
+        pending.formFields.provider,
+        pending.formFields.accountId,
+        pending.formFields.gatewayId,
+        pending.formFields.baseUrl,
+      )
+      pending.formFields.baseUrl = nextUrl
+      pending.formCursors.baseUrl = nextUrl.length
+    }
   }
 
   private selectProviderType(delta: number) {
@@ -1157,11 +1453,60 @@ export class TerminalUI {
     const next = options[(current + delta + options.length) % options.length]!
     const oldDefault = this.providerDefaultBaseUrl(pending.formFields.provider)
     pending.formFields.provider = next
+    pending.formFields.descriptorId = next
     pending.formCursors.provider = 0
-    if (!pending.formFields.baseUrl || pending.formFields.baseUrl === oldDefault) {
+    if (isCloudflareProviderId(next)) {
+      const cf = extractCloudflareIdsFromBaseUrl(pending.formFields.baseUrl, next)
+      const acc = pending.formFields.accountId || cf.accountId || (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim()
+      const gw = pending.formFields.gatewayId || cf.gatewayId || (process.env.CLOUDFLARE_GATEWAY_ID || '').trim()
+      pending.formFields.accountId = acc
+      pending.formFields.gatewayId = gw
+      pending.formCursors.accountId = acc.length
+      pending.formCursors.gatewayId = gw.length
+      pending.formFields.baseUrl = buildCloudflareBaseUrl(next, acc, gw)
+      pending.formCursors.baseUrl = pending.formFields.baseUrl.length
+    } else if (!pending.formFields.baseUrl || pending.formFields.baseUrl === oldDefault) {
       pending.formFields.baseUrl = this.providerDefaultBaseUrl(next)
       pending.formCursors.baseUrl = pending.formFields.baseUrl.length
     }
+    const maxIndex = Math.max(0, this.providerFormFields().length - 1)
+    if (pending.formField > maxIndex) pending.formField = maxIndex
+    this.scheduleRender()
+  }
+
+  private openProviderEditForm(profile: ProviderManagerProfile) {
+    const pending = this.providerManager
+    if (!pending) return
+    const headersText = formatHeadersInput((profile as { headers?: Record<string, string> }).headers)
+    const providerId = profile.descriptorId || profile.adapterId || profile.provider
+    const cf = extractCloudflareIdsFromBaseUrl(profile.baseUrl, providerId)
+    pending.formFields = {
+      name: profile.name,
+      provider: providerId,
+      descriptorId: profile.descriptorId,
+      adapterId: profile.adapterId,
+      model: profile.model || '',
+      accountId: cf.accountId,
+      gatewayId: cf.gatewayId,
+      baseUrl: profile.baseUrl || '',
+      apiKey: '',
+      apiKeyEnv: profile.apiKeyEnv,
+      headersText,
+    }
+    pending.formCursors = {
+      name: profile.name.length,
+      provider: 0,
+      model: (profile.model || '').length,
+      accountId: cf.accountId.length,
+      gatewayId: cf.gatewayId.length,
+      baseUrl: (profile.baseUrl || '').length,
+      apiKey: 0,
+      headers: headersText.length,
+    }
+    pending.existingName = profile.name
+    pending.formField = 0
+    pending.error = undefined
+    pending.screen = 'form'
     this.scheduleRender()
   }
 
@@ -1170,63 +1515,41 @@ export class TerminalUI {
     if (!pending) return
     pending.error = undefined
     try {
-      if (pending.screen === 'menu') {
-        const actions = ['set', 'edit', 'add', 'remove', 'done'] as const
-        const action = actions[pending.selected]
-        if (action === 'done') { this.closeProviderManager(); return }
-        pending.selected = 0
-        if (action === 'set' || action === 'edit' || action === 'remove') {
-          pending.screen = action
-          pending.selected = 0
-          this.scheduleRender()
-          return
-        }
-        const firstProvider = listProviderDescriptors()[0]
-        pending.formFields = { name: '', provider: firstProvider?.id || 'openai-compatible', model: '', baseUrl: firstProvider?.defaultBaseUrl || '', apiKey: '' }
-        pending.formCursors = { name: 0, provider: 0, model: 0, baseUrl: pending.formFields.baseUrl.length, apiKey: 0 }
-        pending.existingName = undefined
-        pending.formField = 0
-        pending.screen = 'form'
-        this.scheduleRender()
-        return
-      }
-
-      if (pending.screen === 'set') {
-        const options = [{ name: '__environment__' } as any, ...pending.profiles]
-        const option = options[pending.selected]
-        if (!option) return
-        if (option.name === '__environment__') {
+      if (pending.screen === 'list') {
+        const items = this.providerPickerFilteredItems()
+        const item = items[pending.selected]
+        if (!item) return
+        if (item.kind === 'environment') {
           const message = await pending.callbacks.setActive('__environment__')
-          await this.refreshProviderManager()
-          pending.message = message || 'Using environment/default provider.'
-          this.scheduleRender()
+          this.closeProviderManager(message || 'Using environment/default provider.')
           return
         }
-        const message = await pending.callbacks.setActive(option.name)
-        await this.refreshProviderManager()
-        pending.message = message || `Active provider: ${option.name}`
-        this.scheduleRender()
-        return
-      }
-
-      if (pending.screen === 'edit') {
-        const profile = pending.profiles[pending.selected]
-        if (!profile) return
-        pending.formFields = { name: profile.name, provider: profile.descriptorId || profile.adapterId || profile.provider, model: profile.model, baseUrl: profile.baseUrl, apiKey: '' }
-        pending.formCursors = { name: profile.name.length, provider: 0, model: profile.model.length, baseUrl: profile.baseUrl.length, apiKey: 0 }
-        pending.existingName = profile.name
-        pending.formField = 0
+        if (item.kind === 'profile') {
+          const message = await pending.callbacks.setActive(item.name)
+          this.closeProviderManager(message || `Active provider: ${item.name}`)
+          return
+        }
+        const draft = buildDraftForDescriptor(item.descriptor, pending.profiles.map(pr => pr.name))
+        const isCf = isCloudflareProviderId(draft.provider)
+        const cfAccountId = isCf ? (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() : ''
+        const cfGatewayId = draft.provider === 'cloudflare-ai-gateway' ? (process.env.CLOUDFLARE_GATEWAY_ID || '').trim() : ''
+        const initialBaseUrl = isCf
+          ? buildCloudflareBaseUrl(draft.provider, cfAccountId, cfGatewayId, draft.baseUrl)
+          : draft.baseUrl
+        pending.formFields = { ...draft, baseUrl: initialBaseUrl, accountId: cfAccountId, gatewayId: cfGatewayId, headersText: '' }
+        pending.formCursors = {
+          name: draft.name.length,
+          provider: 0,
+          model: draft.model.length,
+          accountId: cfAccountId.length,
+          gatewayId: cfGatewayId.length,
+          baseUrl: initialBaseUrl.length,
+          apiKey: 0,
+          headers: 0,
+        }
+        pending.existingName = undefined
+        pending.formField = isCf && !cfAccountId ? 3 : (initialBaseUrl && !initialBaseUrl.includes('{') && !initialBaseUrl.includes('YOUR_') ? 2 : 3)
         pending.screen = 'form'
-        this.scheduleRender()
-        return
-      }
-
-      if (pending.screen === 'remove') {
-        const profile = pending.profiles[pending.selected]
-        if (!profile) return
-        pending.removeName = profile.name
-        pending.selected = 0
-        pending.screen = 'confirm-remove'
         this.scheduleRender()
         return
       }
@@ -1238,47 +1561,57 @@ export class TerminalUI {
           const message = await pending.callbacks.remove(name)
           await this.refreshProviderManager()
           pending.message = message || `Removed provider: ${name}`
-          pending.screen = 'menu'
+          pending.screen = 'list'
           pending.selected = 0
           pending.removeName = undefined
           this.scheduleRender()
         } else {
-          pending.screen = 'remove'
-          pending.selected = 0
+          pending.screen = 'list'
+          pending.removeName = undefined
           this.scheduleRender()
         }
         return
       }
 
       if (pending.screen === 'form') {
-        const fields = this.providerFormFields()
-        const field = fields[pending.formField]!
-        if (field !== 'provider') {
-          if (pending.formField < fields.length - 1) {
-            pending.formField++
-            this.scheduleRender()
-            return
+        let rawBaseUrl = pending.formFields.baseUrl
+        if (isCloudflareProviderId(pending.formFields.provider)) {
+          const acc = (pending.formFields.accountId || '').trim()
+          const gw = (pending.formFields.gatewayId || '').trim()
+          if (acc) {
+            rawBaseUrl = buildCloudflareBaseUrl(pending.formFields.provider, acc, gw, rawBaseUrl)
           }
-        } else {
-          if (pending.formField < fields.length - 1) {
-            pending.formField++
-            this.scheduleRender()
-            return
+          if (rawBaseUrl.includes('YOUR_ACCOUNT_ID')) {
+            throw new Error('Cloudflare Account ID is required.')
+          }
+          if (pending.formFields.provider === 'cloudflare-ai-gateway' && rawBaseUrl.includes('YOUR_GATEWAY_ID')) {
+            throw new Error('Cloudflare Gateway ID is required.')
           }
         }
+        const expandedBaseUrl = expandBaseUrlInput(rawBaseUrl, pending.formFields.provider)
         if (!pending.formFields.name.trim()) throw new Error('Provider name is required.')
         if (!pending.formFields.model.trim()) throw new Error('Model is required.')
-        if (!pending.formFields.baseUrl.trim()) throw new Error('Base URL is required.')
-        const message = await pending.callbacks.save({ ...pending.formFields }, pending.existingName)
+        if (!expandedBaseUrl) throw new Error('Base URL is required.')
+        const parsedHeaders = parseHeadersInput(pending.formFields.headersText || '')
+        const { headersText: _ignored, accountId: _acc, gatewayId: _gw, ...restDraft } = pending.formFields
+        const finalDraft: ProviderProfileDraft = {
+          ...restDraft,
+          baseUrl: expandedBaseUrl,
+          ...(parsedHeaders ? { headers: parsedHeaders } : {}),
+        }
+        const isNew = !pending.existingName
+        const message = await pending.callbacks.save(finalDraft, pending.existingName)
+        if (isNew) {
+          await pending.callbacks.setActive(finalDraft.name)
+          this.closeProviderManager(message || `Connected and activated ${finalDraft.name} (${finalDraft.model}).`)
+          return
+        }
         await this.refreshProviderManager()
-        pending.message = message || `Saved provider: ${pending.formFields.name}`
-        pending.screen = 'menu'
+        pending.message = message || `Saved provider: ${finalDraft.name}`
+        pending.screen = 'list'
         pending.selected = 0
         pending.formField = 0
         pending.existingName = undefined
-        const firstProvider = listProviderDescriptors()[0]
-        pending.formFields = { name: '', provider: firstProvider?.id || 'openai-compatible', model: '', baseUrl: firstProvider?.defaultBaseUrl || '', apiKey: '' }
-        pending.formCursors = { name: 0, provider: 0, model: 0, baseUrl: pending.formFields.baseUrl.length, apiKey: 0 }
         this.scheduleRender()
       }
     } catch (error) {
@@ -1299,6 +1632,8 @@ export class TerminalUI {
         const seq = this.providerManagerEscape
         if (seq === `${CSI}A`) { this.providerManagerMove(-1); this.providerManagerEscape = ''; continue }
         if (seq === `${CSI}B`) { this.providerManagerMove(1); this.providerManagerEscape = ''; continue }
+        if (seq === `${CSI}5~`) { this.providerManagerMove(-8); this.providerManagerEscape = ''; continue }
+        if (seq === `${CSI}6~`) { this.providerManagerMove(8); this.providerManagerEscape = ''; continue }
         if (seq === `${CSI}C`) {
           if (this.providerManager?.screen === 'form') {
             const field = this.providerFormFields()[pending.formField]!
@@ -1367,17 +1702,46 @@ export class TerminalUI {
         continue
       }
       if (ch === '\x03') { this.cancelProviderManager(); return }
-      if (ch === '\x15' && pending.screen === 'form') {
-        const field = this.providerFormFields()[pending.formField]!
-        if (field !== 'provider') {
-          this.setProviderFormValue(field, '', 0)
+      if (ch === '\x05' && pending.screen === 'list') {
+        const item = this.providerPickerFilteredItems()[pending.selected]
+        if (item?.kind === 'profile') this.openProviderEditForm(item.profile)
+        continue
+      }
+      if (ch === '\x04' && pending.screen === 'list') {
+        const item = this.providerPickerFilteredItems()[pending.selected]
+        if (item?.kind === 'profile') {
+          pending.removeName = item.name
+          pending.selected = 0
+          pending.screen = 'confirm-remove'
           this.scheduleRender()
+        }
+        continue
+      }
+      if (ch === '\x15') {
+        if (pending.screen === 'list') {
+          pending.query = ''
+          pending.selected = 0
+          this.scheduleRender()
+        } else if (pending.screen === 'form') {
+          const field = this.providerFormFields()[pending.formField]!
+          if (field !== 'provider') {
+            this.setProviderFormValue(field, '', 0)
+            this.scheduleRender()
+          }
         }
         continue
       }
       if (ch === '\t') { this.providerManagerMove(1); continue }
       if (ch === '\x7f' || ch === '\b') {
-        if (pending.screen === 'form') {
+        if (pending.screen === 'list') {
+          if (pending.query) {
+            const chars = Array.from(pending.query)
+            chars.pop()
+            pending.query = chars.join('')
+            pending.selected = 0
+            this.scheduleRender()
+          }
+        } else if (pending.screen === 'form') {
           const field = this.providerFormFields()[pending.formField]!
           if (field !== 'provider') {
             const current = this.providerFormValue(field)
@@ -1409,26 +1773,29 @@ export class TerminalUI {
         }
         continue
       }
-      if (ch === ' ' && pending.screen !== 'form') { void this.submitProviderManagerSelection(); continue }
-      if (pending.screen !== 'form' && (ch === 'j' || ch === 'k')) { this.providerManagerMove(ch === 'j' ? 1 : -1); continue }
-      if (pending.screen !== 'form' && ch === 'h') { this.providerManagerMove(-1); continue }
-      if (pending.screen !== 'form' && ch === 'l') { this.providerManagerMove(1); continue }
-      if (ch >= '1' && ch <= '9') {
-        const idx = Number(ch) - 1
-        const max = pending.screen === 'menu' ? 5 : pending.screen === 'set' ? pending.profiles.length + 1 : pending.screen === 'edit' || pending.screen === 'remove' ? pending.profiles.length : pending.screen === 'confirm-remove' ? 2 : 0
-        if (idx < max) { pending.selected = idx; this.scheduleRender(); continue }
+      if (pending.screen === 'list') {
+        if (ch >= ' ' && widthOf(ch) > 0) {
+          pending.query += ch
+          pending.selected = 0
+          pending.error = undefined
+          this.scheduleRender()
+        }
+        continue
+      }
+      if (pending.screen === 'confirm-remove') {
+        if (ch === '1' || ch === 'y' || ch === 'Y') { pending.selected = 0; void this.submitProviderManagerSelection(); continue }
+        if (ch === '2' || ch === 'n' || ch === 'N') { pending.selected = 1; void this.submitProviderManagerSelection(); continue }
+        continue
       }
       if (pending.screen === 'form') {
         const field = this.providerFormFields()[pending.formField]!
-        if (field === 'provider') {
-          // Provider types are changed with left/right arrows. Printable characters remain literal.
-        } else if (ch >= ' ' && widthOf(ch) > 0) {
+        if (field !== 'provider' && ch >= ' ' && widthOf(ch) > 0) {
           const chars = Array.from(this.providerFormValue(field))
           const cursor = pending.formCursors[field] ?? chars.length
           chars.splice(cursor, 0, ch)
           this.setProviderFormValue(field, chars.join(''), cursor + 1)
+          this.scheduleRender()
         }
-        this.scheduleRender()
       }
     }
   }
@@ -1436,11 +1803,14 @@ export class TerminalUI {
   private providerManagerMove(delta: number) {
     const pending = this.providerManager
     if (!pending) return
-    const max = pendingScreenLength(pending.screen, pending.profiles)
     if (pending.screen === 'form') {
-      pending.formField = (pending.formField + delta + this.providerFormFields().length) % this.providerFormFields().length
-    } else if (max > 0) {
-      pending.selected = (pending.selected + delta + max) % max
+      const count = this.providerFormFields().length
+      pending.formField = (pending.formField + delta + count) % count
+    } else if (pending.screen === 'confirm-remove') {
+      pending.selected = (pending.selected + delta + 2) % 2
+    } else {
+      const items = this.providerPickerFilteredItems()
+      if (items.length > 0) pending.selected = (pending.selected + delta + items.length) % items.length
     }
     pending.error = undefined
     this.scheduleRender()
@@ -1449,10 +1819,20 @@ export class TerminalUI {
   private providerManagerBack() {
     const pending = this.providerManager
     if (!pending) return
-    if (pending.screen === 'menu') { this.closeProviderManager(); return }
-    if (pending.screen === 'form') { pending.screen = pending.existingName ? 'edit' : 'menu'; pending.selected = 0; pending.error = undefined; this.scheduleRender(); return }
-    if (pending.screen === 'confirm-remove') { pending.screen = 'remove'; pending.selected = 0; this.scheduleRender(); return }
-    pending.screen = 'menu'; pending.selected = 0; pending.error = undefined; this.scheduleRender()
+    if (pending.screen === 'list') {
+      if (pending.query) {
+        pending.query = ''
+        pending.selected = 0
+        this.scheduleRender()
+        return
+      }
+      this.closeProviderManager()
+      return
+    }
+    pending.screen = 'list'
+    pending.error = undefined
+    pending.removeName = undefined
+    this.scheduleRender()
   }
 
   async requestRemotePermission(request: {
@@ -1928,21 +2308,25 @@ export class TerminalUI {
     const sizeChanged = width !== this.lastSize.width || height !== this.lastSize.height
     this.lastSize = { width, height }
 
-    const footerLines = 2
-    const completionActive = Boolean(this.completion?.items.length) && !this.inspector && !this.permission && !this.question && !this.providerManager && !this.pluginManager
+    const footerLines = 1
+    const completionActive = Boolean(this.completion?.items.length) && !this.inspector && !this.permission && !this.question && !this.providerManager && !this.modelPicker && !this.pluginManager
     const showSplash = this.entries.length === 0 && !this.turnActive && !completionActive
-    let headerLines = showSplash ? this.header(width) : this.compactHeader(width)
     const inspectorActive = Boolean(this.inspector)
-    const modalActive = inspectorActive || Boolean(this.providerManager || this.pluginManager)
-    const inputInner = promptTextWidth(width)
-    const preview = layoutTextInput(this.input.value, this.input.cursor, inputInner, width < 48 ? 3 : 6)
-    const inputRows = Math.max(1, Math.min(width < 48 ? 3 : 6, preview.totalRows))
+    const modalActive = inspectorActive || Boolean(this.providerManager || this.modelPicker || this.pluginManager)
+    const showSidebar = !showSplash && !modalActive && width >= 112 && height >= 16
+    const sidebarWidth = showSidebar ? Math.min(34, Math.max(28, Math.floor(width * 0.25))) : 0
+    const mainWidth = showSidebar ? width - sidebarWidth - 1 : width
+
+    let headerLines = showSplash ? this.header(mainWidth) : this.compactHeader(mainWidth)
+    const inputInner = promptTextWidth(mainWidth)
+    const preview = layoutTextInput(this.input.value, this.input.cursor, inputInner, mainWidth < 48 ? 3 : 6)
+    const inputRows = Math.max(1, Math.min(mainWidth < 48 ? 3 : 6, preview.totalRows))
     const composerMeta = this.composerMeta()
     const composerPreview = renderComposer({
-      width,
+      width: mainWidth,
       inputLines: preview.rows.map(row => row.text),
       inputCursor: { row: preview.cursorRow, column: preview.cursorColumn },
-      showCursor: this.promptFocused && !this.permission && !this.question && !this.providerManager && !this.pluginManager && !this.inspector,
+      showCursor: this.promptFocused && !this.permission && !this.question && !this.providerManager && !this.modelPicker && !this.pluginManager && !this.inspector,
       hiddenAbove: preview.hiddenAbove,
       hiddenBelow: preview.hiddenBelow,
       meta: composerMeta,
@@ -1950,31 +2334,31 @@ export class TerminalUI {
       capability: this.colorCapability,
     })
     const composerRows = composerPreview.length
-    const queuePreview = !modalActive ? renderQueuePanel({ width, items: this.queueItems, theme: this.theme, capability: this.colorCapability }) : []
+    const queuePreview = !modalActive ? renderQueuePanel({ width: mainWidth, items: this.queueItems, theme: this.theme, capability: this.colorCapability }) : []
     const queueRows = queuePreview.length
-    const permissionRows = this.permission ? this.permissionBox(width).length : 0
-    const questionRows = this.question ? this.questionBox(width).length : 0
+    const permissionRows = this.permission ? this.permissionBox(mainWidth).length : 0
+    const questionRows = this.question ? this.questionBox(mainWidth).length : 0
     const dockRows = permissionRows + questionRows
     const providerManagerRows = this.providerManager ? this.providerManagerBox(width).length : 0
     const pluginManagerRows = this.pluginManager ? height : 0
     const liveRows = !modalActive && !this.permission && !this.question && this.isLiveActivity() ? 1 : 0
     const statusRows = !modalActive && !this.permission && !this.question && this.status ? 1 : 0
     const completionRows = !modalActive && this.completionFlashUntil > Date.now() ? 1 : 0
-    const startupRows = !modalActive && this.startupUntil > Date.now() ? 1 : 0
-    const todoRows = !modalActive ? this.todoPanelLines(width).length : 0
-    const explorationPreview = !modalActive ? this.explorationPanelRows(width, height) : []
+    const startupRows = showSplash && !modalActive && this.startupUntil > Date.now() ? 1 : 0
+    const todoRows = !modalActive && !showSidebar ? this.todoPanelLines(mainWidth).length : 0
+    const explorationPreview = !modalActive ? this.explorationPanelRows(mainWidth, height) : []
     const explorationRows = explorationPreview.length
     const nonMenuRows = composerRows + queueRows + explorationRows + todoRows + dockRows + liveRows + statusRows + completionRows + startupRows
     // Keep the splash banner only when the viewport can still afford the
     // minimum live body. Otherwise the banner pushes the composer/footer
     // below the terminal edge on short mobile sessions (for example 56x20).
     if (showSplash && headerLines.length > 1) {
-      const minBodyRows = width >= 60 ? 1 : 3
+      const minBodyRows = mainWidth >= 60 ? 1 : 3
       const fits = height - headerLines.length - footerLines - nonMenuRows >= minBodyRows
-      if (!fits) headerLines = this.compactHeader(width)
+      if (!fits) headerLines = this.compactHeader(mainWidth)
     }
     const menuBudget = Math.max(1, height - headerLines.length - footerLines - nonMenuRows)
-    const menuPreview = !modalActive && this.completion?.items.length ? this.commandMenu(width, menuBudget) : []
+    const menuPreview = !modalActive && this.completion?.items.length ? this.commandMenu(mainWidth, menuBudget) : []
     const menuRows = menuPreview.length
     const bottomRows = this.providerManager ? providerManagerRows
       : this.pluginManager ? pluginManagerRows
@@ -1986,51 +2370,61 @@ export class TerminalUI {
     let screen: string[] = []
     if (this.inspector) {
       screen = this.renderInspectorScreen(width, height)
-    } else if (this.pluginManager || this.providerManager) {
+    } else if (this.pluginManager || this.providerManager || this.modelPicker) {
       screen = this.renderBlockingModalScreen(width, height)
     } else {
       screen.push(...headerLines)
-      if (startupRows) screen.push(this.startupRow(width))
+      if (startupRows) screen.push(this.startupRow(mainWidth))
       if (explorationRows) screen.push(...explorationPreview)
-      const body = this.bodyLines(width)
+      const body = this.bodyLines(mainWidth)
       const maxScroll = Math.max(0, body.length - bodyHeight)
       this.scrollOffset = clamp(this.scrollOffset, 0, maxScroll)
       const startRow = Math.max(0, body.length - bodyHeight - this.scrollOffset)
       const visible = body.slice(startRow, startRow + bodyHeight)
       while (visible.length < bodyHeight) visible.unshift('')
       const shown = visible.slice(0, bodyHeight)
-      if (maxScroll > 0 && shown.length) shown[shown.length - 1] = appendScrollRail(shown[shown.length - 1]!, this.scrollOffset / maxScroll, width)
+      if (maxScroll > 0 && shown.length) shown[shown.length - 1] = appendScrollRail(shown[shown.length - 1]!, this.scrollOffset / maxScroll, mainWidth)
       screen.push(...shown)
 
       if (this.completion?.items.length) {
         const menuTop = screen.length
         screen.push(...menuPreview)
-        this.registerCompletionTargets(width, menuTop, menuBudget)
+        this.registerCompletionTargets(mainWidth, menuTop, menuBudget)
       }
-      if (todoRows) screen.push(...this.todoPanelLines(width))
-      if (this.permission) screen.push(...this.permissionBox(width))
-      else if (this.question) screen.push(...this.questionBox(width))
-      if (!this.permission && !this.question && this.isLiveActivity()) screen.push(this.activityRow(width))
-      if (!this.permission && !this.question && this.status) screen.push(this.statusRow(width))
-      if (completionRows) screen.push(this.completionRow(width))
+      if (todoRows) screen.push(...this.todoPanelLines(mainWidth))
+      if (this.permission) screen.push(...this.permissionBox(mainWidth))
+      else if (this.question) screen.push(...this.questionBox(mainWidth))
+      if (!this.permission && !this.question && this.isLiveActivity()) screen.push(this.activityRow(mainWidth))
+      if (!this.permission && !this.question && this.status) screen.push(this.statusRow(mainWidth))
+      if (completionRows) screen.push(this.completionRow(mainWidth))
       if (queueRows) {
         const queueTop = screen.length
         screen.push(...queuePreview)
-        this.registerQueueTargets(width, queueTop)
+        this.registerQueueTargets(mainWidth, queueTop)
       }
       screen.push(...composerPreview)
-      const footer = this.footer(width)
+      const footer = this.footer(mainWidth)
       screen.push(...footer)
       if (this.turnActive && !this.inspector && !this.permission && !this.question) {
         this.hitTargets.register({
           id: 'interrupt',
           x: 0,
           y: Math.max(0, height - footer.length),
-          width: Math.max(1, widthOf('esc interrupt')),
+          width: Math.max(1, widthOf(' • esc interrupt')),
           height: 1,
           priority: 100,
           allowWhileBusy: true,
           onActivate: () => { this.interruptTurn() },
+        })
+      }
+      if (showSidebar) {
+        while (screen.length < height) screen.push('')
+        const sidebar = this.renderSidebarRail(sidebarWidth, height)
+        const divider = paint('│', { fg: this.theme.border, bg: this.theme.background, capability: this.colorCapability })
+        screen = screen.slice(0, height).map((leftRow, idx) => {
+          const fittedLeft = padRow(clip(leftRow || '', mainWidth), mainWidth)
+          const rightRow = sidebar[idx] ?? paint(' '.repeat(sidebarWidth), { bg: this.theme.panel, capability: this.colorCapability })
+          return `${fittedLeft}${divider}${rightRow}`
         })
       }
     }
@@ -2059,14 +2453,86 @@ export class TerminalUI {
 
   private renderBlockingModalScreen(width: number, height: number) {
     if (this.pluginManager) return this.renderPluginManagerScreen(width, height)
-    const content = this.providerManagerBox(width).map(stripModalChrome).map(line => line.replace(/^\s*│\s?/, ''))
+    if (this.modelPicker) return this.renderModelPickerScreen(width, height)
+    const pending = this.providerManager!
+    const content = this.providerManagerContent(Math.min(86, width - 6), Math.max(8, height - 10))
+    const title = pending.screen === 'form'
+      ? (pending.existingName ? `Edit provider · ${pending.existingName}` : `Connect ${providerLabel(pending.formFields.provider)}`)
+      : pending.screen === 'confirm-remove'
+        ? 'Remove provider'
+        : 'Connect a provider'
+    const activeProfile = pending.activeName ? pending.profiles.find(pr => pr.name === pending.activeName) : undefined
+    const subtitle = pending.screen === 'list'
+      ? `Active: ${activeProfile ? `${activeProfile.name} (${activeProfile.model || 'unset'})` : 'environment/default'} · ${pending.profiles.length} saved`
+      : pending.screen === 'form'
+        ? 'Enter advances fields · blank API key keeps existing secret'
+        : `Remove saved profile "${pending.removeName || ''}"`
+    const footer = pending.screen === 'list'
+      ? 'Type to filter · ↑↓ move · Enter select/connect · Ctrl+E edit · Ctrl+D remove · Esc close'
+      : pending.screen === 'form'
+        ? '↑↓/Tab field · ←→ provider · Ctrl+U clear · Enter next/save · Esc back'
+        : '↑↓ select · Enter confirm · Esc cancel'
     return renderDialogFrame({
       width,
       height,
-      title: 'Provider manager',
-      subtitle: 'Manage saved provider profiles.',
+      title,
+      subtitle,
       content,
-      footer: '↑↓ select · Enter choose · Esc back',
+      footer,
+      theme: this.theme,
+      capability: this.colorCapability,
+      tone: pending.screen === 'confirm-remove' ? 'warning' : 'info',
+      maxWidth: Math.min(92, width - 2),
+      preserveAnsi: true,
+    })
+  }
+
+  private renderModelPickerScreen(width: number, height: number) {
+    const pending = this.modelPicker!
+    const inner = Math.min(86, Math.max(24, width - 8))
+    const filtered = filterModelCatalogue(pending.models, pending.query)
+    const content: string[] = []
+    const searchDisplay = pending.query
+      ? `${BOLD}${CYAN}Search:${RESET} ${paintCursor(clip(pending.query, inner - 10), Array.from(pending.query).length)}`
+      : `${BOLD}${CYAN}Search:${RESET} ${DIM}Type to filter models by ID, family, or capability…${RESET}`
+    content.push(searchDisplay)
+    if (pending.note) content.push(`${DIM}${clip(pending.note, inner)}${RESET}`)
+    content.push('')
+    const maxVisible = Math.max(5, Math.min(16, height - 13))
+    if (pending.loading && !filtered.length) {
+      content.push(`${DIM}Discovering models for ${pending.providerLabel}…${RESET}`)
+    } else if (!filtered.length) {
+      content.push(`${DIM}No models match "${pending.query}". Press Esc to clear filter or Ctrl+R to refresh.${RESET}`)
+    } else {
+      let start = Math.max(0, pending.selected - Math.floor(maxVisible / 2))
+      if (start + maxVisible > filtered.length) start = Math.max(0, filtered.length - maxVisible)
+      const slice = filtered.slice(start, start + maxVisible)
+      for (let i = 0; i < slice.length; i++) {
+        const idx = start + i
+        const entry = slice[i]!
+        const selected = idx === pending.selected
+        const marker = selected ? `${GREEN}›${RESET}` : ' '
+        const activeDot = entry.active ? `${GREEN}●${RESET} ` : '  '
+        const ctx = formatContextWindow(entry.contextWindow)
+        const caps = entry.capabilities?.length ? entry.capabilities.slice(0, 3).join(',') : ''
+        const metaParts = [ctx, caps, entry.source === 'live' ? 'live' : entry.source === 'catalog' ? 'catalog' : ''].filter(Boolean)
+        const meta = metaParts.length ? `  ${DIM}${metaParts.join(' · ')}${RESET}` : ''
+        const idText = `${selected ? BOLD : ''}${entry.id}${RESET}`
+        const rowText = `${marker} ${activeDot}${idText}${meta}`
+        content.push(selected ? paintOptionBackground(clip(rowText, inner), this.theme, this.colorCapability) : clip(rowText, inner))
+      }
+      if (filtered.length > maxVisible) {
+        content.push(`${DIM}… showing ${start + 1}-${start + slice.length} of ${filtered.length} models${RESET}`)
+      }
+    }
+    if (pending.error) content.push(`${RED}${clip(pending.error, inner)}${RESET}`)
+    return renderDialogFrame({
+      width,
+      height,
+      title: `Select model · ${pending.providerLabel}`,
+      subtitle: `${filtered.length} of ${pending.models.length} models · active: ${pending.activeModel || '(unset)'}${pending.loading ? ' · loading…' : ''}`,
+      content,
+      footer: 'Type to filter · ↑↓ move · Enter select · Ctrl+R refresh · Esc close',
       theme: this.theme,
       capability: this.colorCapability,
       tone: 'info',
@@ -2077,51 +2543,48 @@ export class TerminalUI {
 
   private renderInspectorScreen(width: number, height: number) {
     const inspector = this.inspector!
+    const dialogMaxWidth = Math.min(96, Math.max(44, width - 2))
+    const dialogInnerWidth = Math.max(24, dialogMaxWidth - 4)
+    const contentHeight = Math.max(4, height - 7)
     const content: string[] = inspector.kind === 'reasoning'
-      ? this.reasoningInspectorLines(width)
+      ? this.reasoningInspectorLines(dialogInnerWidth, contentHeight, inspector)
       : inspector.kind === 'tool'
-        ? this.toolInspectorLines(width, inspector)
-        : this.diffInspectorLines(width, height, inspector)
+        ? this.toolInspectorLines(dialogInnerWidth, inspector, contentHeight)
+        : this.diffInspectorLines(dialogInnerWidth, contentHeight, inspector)
 
-    const header = this.inspectorSubtitle(inspector, width)
+    const header = this.inspectorSubtitle(inspector, dialogInnerWidth)
     return renderDialogFrame({
       width,
       height,
       title: this.inspectorTitle(inspector),
       subtitle: header,
       content,
-      footer: this.inspectorFooter(inspector, width).trim(),
+      footer: this.inspectorFooter(inspector, dialogInnerWidth).trim(),
       theme: this.theme,
       capability: this.colorCapability,
       tone: inspector.kind === 'diff' ? 'info' : inspector.kind === 'tool' ? 'normal' : 'info',
-      maxWidth: Math.min(92, width - 2),
+      maxWidth: dialogMaxWidth,
       preserveAnsi: true,
     })
   }
 
   private renderPluginManagerScreen(width: number, height: number) {
     const manager = this.pluginManager!
-    const raw = manager.render(width, height)
-    const mode = manager.getMode()
-    const title = mode === 'plugins' ? 'Plugin manager' : mode === 'marketplaces' ? 'Marketplace browser' : 'Skill browser'
-    const visible = raw.slice(4, Math.max(4, raw.length - 1))
-      .map(stripPluginManagerChrome)
-      .filter(line => line.trim().length > 0)
+    const dialogMaxWidth = Math.min(96, Math.max(44, width - 2))
+    const innerWidth = Math.max(36, dialogMaxWidth - 4)
+    const innerHeight = Math.max(8, height - 7)
+    const content = manager.renderDialogContent(innerWidth, innerHeight)
     return renderDialogFrame({
       width,
       height,
-      title,
-      subtitle: mode === 'plugins'
-        ? 'Installed components and activation state.'
-        : mode === 'marketplaces'
-          ? 'Browse registered sources and available plugins.'
-          : 'Search and inspect discovered skills.',
-      content: visible,
-      footer: raw.length ? stripPluginManagerChrome(raw[raw.length - 1]!).trim() : '',
+      title: content.title,
+      subtitle: content.subtitle,
+      content: content.lines,
+      footer: content.footer,
       theme: this.theme,
       capability: this.colorCapability,
       tone: 'info',
-      maxWidth: Math.min(92, width - 2),
+      maxWidth: dialogMaxWidth,
       preserveAnsi: true,
     })
   }
@@ -2154,32 +2617,54 @@ export class TerminalUI {
       : padFooter('↑↓ scroll   ←→ file   Esc back', width)
   }
 
-  private reasoningInspectorLines(width: number) {
+  private sliceInspectorLines(lines: string[], contentHeight: number, inspector: { scroll: number }) {
+    const maxWindow = Math.max(1, contentHeight)
+    if (lines.length <= maxWindow) {
+      inspector.scroll = 0
+      return lines
+    }
+    const maxScroll = Math.max(0, lines.length - maxWindow)
+    inspector.scroll = Math.max(0, Math.min(inspector.scroll, maxScroll))
+    const hasTop = inspector.scroll > 0
+    const bodySlots = Math.max(1, maxWindow - (hasTop ? 1 : 0))
+    const hasBottom = inspector.scroll + bodySlots < lines.length
+    const finalSlots = Math.max(1, maxWindow - (hasTop ? 1 : 0) - (hasBottom ? 1 : 0))
+    const visible = lines.slice(inspector.scroll, inspector.scroll + finalSlots)
+    if (hasTop) visible.unshift(`${DIM}  ↑ ${inspector.scroll} more rows${RESET}`)
+    if (inspector.scroll + finalSlots < lines.length) {
+      visible.push(`${DIM}  ↓ ${lines.length - (inspector.scroll + finalSlots)} more rows${RESET}`)
+    }
+    return visible
+  }
+
+  private reasoningInspectorLines(innerWidth: number, contentHeight: number, inspector: Extract<InspectorState, { kind: 'reasoning' }>) {
     const entry = [...this.entries].reverse().find(e => e.kind === 'assistant' && Boolean(e.reasoning))
     if (!entry || entry.kind !== 'assistant') return [`  ${DIM}No reasoning available.${RESET}`]
+    const wrapBudget = Math.max(12, innerWidth - 2)
     const lines: string[] = []
     lines.push(`  ${DIM}${entry.reasoning!.length.toLocaleString()} characters${RESET}`)
     lines.push('')
-    for (const line of wrapText(entry.reasoning || '', Math.max(10, width - 6))) lines.push(`  ${line}`)
-    return lines
+    for (const line of wrapText(entry.reasoning || '', wrapBudget)) lines.push(`  ${line}`)
+    return this.sliceInspectorLines(lines, contentHeight, inspector)
   }
 
-  private toolInspectorLines(width: number, inspector: Extract<InspectorState, { kind: 'tool' }>) {
+  private toolInspectorLines(innerWidth: number, inspector: Extract<InspectorState, { kind: 'tool' }>, contentHeight?: number) {
     const entry = this.entries[inspector.index]
     if (!entry || entry.kind !== 'tool') return [`  ${DIM}Tool call no longer exists.${RESET}`]
+    const wrapBudget = Math.max(12, innerWidth - 4)
     const lines: string[] = []
     const status = statusDescriptor(entry.waiting ? 'waiting' : entry.running ? 'working' : 'done').label
     lines.push(`  ${BOLD}${entry.name}${RESET}  ${DIM}${status}${entry.durationMs != null ? ` · ${(entry.durationMs / 1000).toFixed(2)}s` : ''}${RESET}`)
     lines.push('')
     lines.push(`  ${CYAN}Arguments${RESET}`)
-    for (const line of wrapText(entry.args, Math.max(10, width - 6)).slice(0, 80)) lines.push(`    ${DIM}${line}${RESET}`)
+    for (const line of wrapText(entry.args, wrapBudget).slice(0, 400)) lines.push(`    ${DIM}${line}${RESET}`)
     if (entry.output) {
       lines.push('')
       lines.push(`  ${CYAN}Output${RESET}`)
-      const outLines = wrapText(entry.output, Math.max(10, width - 6))
-      const visible = outLines.slice(0, 160)
+      const outLines = wrapText(entry.output, wrapBudget)
+      const visible = outLines.slice(0, 800)
       for (const line of visible) lines.push(`    ${DIM}${line}${RESET}`)
-      if (outLines.length > visible.length) lines.push(`    ${DIM}… output truncated${RESET}`)
+      if (outLines.length > visible.length) lines.push(`    ${DIM}… output truncated (${outLines.length - visible.length} more lines)${RESET}`)
     }
     const diff = (entry.name === 'write_file' || entry.name === 'edit_file') ? normalizeToolDiff(entry.metadata) : null
     if (diff) {
@@ -2187,10 +2672,10 @@ export class TerminalUI {
       lines.push(`  ${CYAN}Changes${RESET} · ${BOLD}${diff.path || 'file'}${RESET} ${GREEN}+${diff.additions}${RESET} ${RED}-${diff.deletions}${RESET}`)
       lines.push(`    ${DIM}Press d to open the diff inspector.${RESET}`)
     }
-    return lines
+    return contentHeight != null ? this.sliceInspectorLines(lines, contentHeight, inspector) : lines
   }
 
-  private diffInspectorLines(width: number, height: number, inspector: Extract<InspectorState, { kind: 'diff' }>) {
+  private diffInspectorLines(innerWidth: number, contentHeight: number, inspector: Extract<InspectorState, { kind: 'diff' }>) {
     if (inspector.view === 'list') {
       if (!inspector.files.length) return [`  ${DIM}No changed files.${RESET}`]
       const rows: string[] = []
@@ -2199,30 +2684,28 @@ export class TerminalUI {
         const marker = selected ? `${GREEN}›${RESET}` : ' '
         const stats = file.binary ? `${DIM}binary${RESET}` : `${GREEN}+${file.additions}${RESET} ${RED}-${file.deletions}${RESET}`
         const status = file.status && !file.binary && file.status !== 'modified' ? ` ${DIM}${file.status}${RESET}` : ''
-        rows.push(`  ${marker} ${selected ? BOLD : ''}${clip(file.path, Math.max(12, width - 34))}${RESET} ${stats}${status}`)
+        const pathBudget = Math.max(12, innerWidth - 22)
+        const wrappedPath = wrapText(file.path, pathBudget)
+        wrappedPath.forEach((segment, segIdx) => {
+          if (segIdx === 0) rows.push(`  ${marker} ${selected ? BOLD : ''}${segment}${RESET} ${stats}${status}`)
+          else rows.push(`    ${selected ? BOLD : ''}${segment}${RESET}`)
+        })
       })
-      return rows
+      return this.sliceInspectorLines(rows, contentHeight, inspector)
     }
 
     const file = inspector.files[inspector.selected]
     if (!file) return [`  ${DIM}No file selected.${RESET}`]
 
     const contentRows = renderDiffFile({
-      width: Math.max(24, width - 2),
+      width: Math.max(24, innerWidth),
       file,
       theme: this.theme,
       capability: this.colorCapability,
-      view: this.diffViewForWidth(width),
-      maxRows: Math.max(1, height + 80),
+      view: this.diffViewForWidth(innerWidth),
+      maxRows: Math.max(1, contentHeight + 80),
     })
-    const maxWindow = Math.max(1, height - 7)
-    const maxScroll = Math.max(0, contentRows.length - maxWindow)
-    inspector.scroll = Math.min(inspector.scroll, maxScroll)
-    const windowStart = inspector.scroll
-    const visible = contentRows.slice(windowStart, windowStart + maxWindow)
-    if (windowStart > 0) visible.unshift(padRow(`${DIM}  ↑ ${windowStart} more rows${RESET}`, width))
-    if (windowStart + maxWindow < contentRows.length) visible.push(padRow(`${DIM}  ↓ ${contentRows.length - windowStart - maxWindow} more rows${RESET}`, width))
-    return visible
+    return this.sliceInspectorLines(contentRows, contentHeight, inspector)
   }
 
   private diffViewForWidth(width: number): DiffView {
@@ -2441,14 +2924,23 @@ export class TerminalUI {
     const capability = this.colorCapability
     const reasoningVisible = this.isThinkingVisible()
     const diffView = this.diffViewForWidth(width)
-    for (const entry of this.entries) {
+    for (let idx = 0; idx < this.entries.length; idx++) {
+      const entry = this.entries[idx]!
+      const prevEntry = idx > 0 ? this.entries[idx - 1] : undefined
+      if (prevEntry?.kind === 'tool' && entry.kind === 'assistant') {
+        lines.push('')
+      }
       const key = `${width}|${themeKey}|${capability}|${reasoningVisible ? 'reasoning' : 'collapsed'}|${diffView}`
       const rendered: TranscriptRenderResult<string> = this.transcriptCache.getOrRender(entry, key, this.entryRevision(entry), () => {
         if (entry.kind === 'user') {
           return { lines: renderUserTurn({ text: entry.text, width, theme: this.theme, capability }) }
         }
         if (entry.kind === 'assistant') {
-          return { lines: renderAssistantTurn({ text: entry.text, reasoning: entry.reasoning, width, theme: this.theme, capability, reasoningVisible }) }
+          const isStreamingLast = this.turnActive && entry === this.entries[this.entries.length - 1]
+          const meta = !isStreamingLast && entry.text
+            ? { mode: this.options.mode, model: this.options.model }
+            : undefined
+          return { lines: renderAssistantTurn({ text: entry.text, reasoning: entry.reasoning, width, theme: this.theme, capability, reasoningVisible, meta }) }
         }
         if (entry.kind === 'tool') {
           const diffFiles = entry.running || entry.waiting ? [] : normalizeToolDiffFiles(entry.metadata)
@@ -2589,19 +3081,71 @@ export class TerminalUI {
 
   private header(width: number) {
     const version = this.options.version ?? '1.19.0'
-    const banner = renderBanner({ width, version, theme: this.theme, capability: this.colorCapability, style: this.bannerStyle, effect: this.motionMode === 'reduced' ? 'off' : this.bannerEffect, frame: this.motionMode === 'full' ? animationFrame(Date.now(), Math.max(16, this.motionIntervalMs() || 120)) : 0, animations: this.motionMode === 'full' })
-    if (width >= 52) {
-      const mode = this.options.mode ? this.options.mode[0]!.toUpperCase() + this.options.mode.slice(1) : 'Build'
-      const meta = `${mode} · ${this.options.model || 'unconfigured'} ${this.options.provider || 'provider'}`
-      banner.push(padRow(paint(clip(meta, Math.max(1, width - 2)), { fg: this.theme.muted, capability: this.colorCapability }), width))
-    }
-    return banner
+    return renderBanner({
+      width,
+      version,
+      theme: this.theme,
+      capability: this.colorCapability,
+      style: this.bannerStyle,
+      effect: this.motionMode === 'reduced' ? 'off' : this.bannerEffect,
+      frame: this.motionMode === 'full' ? animationFrame(Date.now(), Math.max(16, this.motionIntervalMs() || 120)) : 0,
+      animations: this.motionMode === 'full',
+    })
   }
 
   private compactHeader(width: number) {
-    const version = this.options.version ?? '1.19.0'
-    const label = `${paint('>_', { fg: this.theme.primary, capability: this.colorCapability, attrs: { bold: true } })} ${paint('TermAgent', { fg: this.theme.text, capability: this.colorCapability, attrs: { bold: true } })} ${paint(`v${version}`, { fg: this.theme.muted, capability: this.colorCapability })}`
-    return [padRow(clip(label, width), width)]
+    const cap = this.colorCapability
+    const titleRaw = (this.options.title || 'TermAgent').trim()
+    const pct = this.contextLimit > 0 ? Math.min(100, Math.round((this.contextTokens / this.contextLimit) * 100)) : 0
+    const rightRaw = this.contextTokens > 0
+      ? `${this.contextTokens.toLocaleString()}  ${pct}%`
+      : `v${this.options.version ?? '1.19.0'}`
+    const leftBudget = Math.max(8, width - rightRaw.length - 8)
+    const clippedTitle = clip(titleRaw, leftBudget)
+    const rail = paint('┃', { fg: this.theme.primary, bg: this.theme.panel, capability: cap })
+    const mark = paint(' ■ ', { fg: this.theme.primary, bg: this.theme.panel, capability: cap })
+    const titlePainted = paint(clippedTitle, { fg: this.theme.text, bg: this.theme.panel, capability: cap, attrs: { bold: true } })
+    const rightPainted = paint(`${rightRaw} `, { fg: this.theme.subtle, bg: this.theme.panel, capability: cap })
+    const gapLen = Math.max(1, width - 1 - 3 - widthOf(clippedTitle) - rightRaw.length - 1)
+    const gap = paint(' '.repeat(gapLen), { bg: this.theme.panel, capability: cap })
+    return [
+      `${rail}${mark}${titlePainted}${gap}${rightPainted}`,
+      '',
+    ]
+  }
+
+  private sidebarModel(): SidebarModel {
+    const exploration = (this.explorationSnapshot && this.explorationTelemetry)
+      ? buildExplorationHUDModel(this.explorationSnapshot, this.explorationTelemetry, this.activeTool?.name, this.turnActive)
+      : undefined
+    return {
+      title: this.entries.length ? this.options.title : undefined,
+      version: this.options.version ?? '1.19.0',
+      cwd: this.options.cwd,
+      gitBranch: this.gitBranch,
+      mode: this.options.mode || 'build',
+      model: this.options.model || 'unconfigured',
+      provider: this.options.provider || 'provider',
+      turnActive: this.turnActive,
+      exploration,
+      lsp: this.lspStatus,
+      contextTokens: this.contextTokens,
+      contextLimit: this.contextLimit,
+      contextEstimated: this.contextEstimated,
+      todos: this.todos.map(item => ({ id: item.id, task: item.task, status: item.status })),
+      queuedCount: this.queueItems.length,
+      activeTools: this.activeTools,
+    }
+  }
+
+  private renderSidebarRail(width: number, height: number) {
+    return renderSidebar({
+      width,
+      height,
+      model: this.sidebarModel(),
+      theme: this.theme,
+      capability: this.colorCapability,
+    })
   }
 
   private startupRow(width: number) {
@@ -2805,73 +3349,89 @@ export class TerminalUI {
   }
 
   private providerManagerBox(width: number) {
-    const pending = this.providerManager!
-    const rows: string[] = []
-    const inner = Math.max(22, width - 6)
-    const line = (content: string, bg = BG2) => padRow(`${bg}${content}${RESET}`, width)
-    rows.push(line(`${BORDER}│${RESET}${BOLD}${CYAN}◆ Provider manager${RESET}`))
-    rows.push(line(`${BORDER}│${RESET}  ${DIM}Configure providers saved in .termagent/config.json${RESET}`))
+    return this.providerManagerContent(Math.min(86, Math.max(24, width - 8)), 14)
+  }
 
-    if (pending.screen === 'menu') {
-      const active = pending.activeName ? pending.profiles.find(p => p.name === pending.activeName) : undefined
-      const activeText = active ? `${active.name} · ${providerLabel(active.descriptorId || active.provider)} · ${active.model}` : 'environment/default'
-      rows.push(line(`${BORDER}│${RESET}  ${BOLD}Active:${RESET} ${clip(activeText, inner - 12)}`))
-      if (pending.message) rows.push(line(`${BORDER}│${RESET}  ${GREEN}${clip(pending.message, inner - 4)}${RESET}`))
-      const options = [
-        ['1', 'Set provider', 'Choose the active saved provider.'],
-        ['2', 'Edit provider', 'Change provider type, model, URL, or key.'],
-        ['3', 'Add provider', 'Create a new saved provider profile.'],
-        ['4', 'Remove provider', 'Delete a saved provider profile.'],
-        ['5', 'Done', 'Return to chat.'],
-      ]
-      options.forEach((o, i) => {
-        const selected = pending.selected === i
-        rows.push(line(`${selected ? `${GREEN}›${RESET}` : ' '} ${BOLD}[${o[0]}] ${o[1]}${RESET} ${DIM}${clip(o[2], inner - 16)}${RESET}`, selected ? SELECT : BG2))
-      })
-    } else if (pending.screen === 'set' || pending.screen === 'edit' || pending.screen === 'remove') {
-      const title = pending.screen === 'set' ? 'Set active provider' : pending.screen === 'edit' ? 'Edit provider' : 'Remove provider'
-      rows.push(line(`${BORDER}│${RESET}${BOLD}${title}${RESET}`))
-      if (!pending.profiles.length) rows.push(line(`${BORDER}│${RESET}  ${DIM}No saved provider profiles.${RESET}`))
-      const profiles = pending.screen === 'set' ? [{ name: '__environment__', provider: '', model: 'Use environment/default', baseUrl: '', apiKeyConfigured: false } as ProviderManagerProfile, ...pending.profiles] : pending.profiles
-      profiles.forEach((p, i) => {
-        const selected = pending.selected === i
-        const active = p.name === pending.activeName
-        const label = p.name === '__environment__' ? 'Environment / default' : p.name
-        const suffix = p.name === '__environment__' ? p.model : `${providerLabel(p.descriptorId || p.provider)} · ${p.model}`
-        const cred = p.authMethod === 'cloud-identity' ? ' · cloud identity ready' : p.apiKeyConfigured ? ' · key configured' : ''
-        rows.push(line(`${selected ? `${GREEN}›${RESET}` : ' '} ${BOLD}[${Math.min(9, i + 1)}] ${clip(label, Math.max(8, inner - 28))}${RESET} ${active ? `${GREEN}●${RESET}` : ' '} ${DIM}${clip(`${suffix}${cred}`, Math.max(8, inner - 30))}${RESET}`, selected ? SELECT : BG2))
-        if (p.name !== '__environment__' && width >= 72) rows.push(line(`${BORDER}│${RESET}      ${DIM}${clip(p.baseUrl, inner - 8)}${RESET}`))
-      })
-      rows.push(line(`${BORDER}│${RESET}${DIM}  ↑↓ select · Enter choose · Esc back${RESET}`))
+  private providerManagerContent(inner: number, maxRows: number): string[] {
+    const pending = this.providerManager!
+    const content: string[] = []
+
+    if (pending.screen === 'list') {
+      const searchDisplay = pending.query
+        ? `${BOLD}${CYAN}Search:${RESET} ${paintCursor(clip(pending.query, inner - 10), Array.from(pending.query).length)}`
+        : `${BOLD}${CYAN}Search:${RESET} ${DIM}Type to filter saved profiles or 29+ providers…${RESET}`
+      content.push(searchDisplay)
+      if (pending.message) content.push(`${GREEN}${clip(pending.message, inner)}${RESET}`)
+      content.push('')
+
+      const items = this.providerPickerFilteredItems()
+      if (!items.length) {
+        content.push(`${DIM}No providers match "${pending.query}". Press Esc to clear filter.${RESET}`)
+      } else {
+        const visibleCount = Math.max(5, Math.min(14, maxRows - 2))
+        let start = Math.max(0, pending.selected - Math.floor(visibleCount / 2))
+        if (start + visibleCount > items.length) start = Math.max(0, items.length - visibleCount)
+        const slice = items.slice(start, start + visibleCount)
+        let lastCategory = ''
+        for (let i = 0; i < slice.length; i++) {
+          const idx = start + i
+          const item = slice[i]!
+          if (item.category !== lastCategory) {
+            if (lastCategory) content.push('')
+            content.push(`${DIM}${BOLD}${item.category.toUpperCase()}${RESET}`)
+            lastCategory = item.category
+          }
+          const selected = idx === pending.selected
+          const marker = selected ? `${GREEN}›${RESET}` : ' '
+          const dot = item.kind !== 'descriptor' && item.active ? `${GREEN}●${RESET} ` : item.kind === 'profile' ? `${CYAN}○${RESET} ` : '  '
+          const row = `${marker} ${dot}${selected ? BOLD : ''}${item.label}${RESET}  ${DIM}${item.subtitle}${RESET}`
+          content.push(selected ? paintOptionBackground(clip(row, inner), this.theme, this.colorCapability) : clip(row, inner))
+        }
+        if (items.length > visibleCount) {
+          content.push(`${DIM}… showing ${start + 1}-${start + slice.length} of ${items.length} providers${RESET}`)
+        }
+      }
     } else if (pending.screen === 'confirm-remove') {
-      rows.push(line(`${BORDER}│${RESET}${BOLD}${YELLOW}◆ Remove provider?${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${BOLD}${clip(pending.removeName || 'unknown', inner - 8)}${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${DIM}This removes the saved profile from your TermAgent config.${RESET}`))
-      const options = [['1', 'Remove'], ['2', 'Cancel']]
-      options.forEach((o, i) => {
+      content.push(`${BOLD}${YELLOW}Remove saved provider "${pending.removeName || 'unknown'}"?${RESET}`)
+      content.push(`${DIM}This removes the profile from your TermAgent config.${RESET}`)
+      content.push('')
+      const options = ['[1] Remove', '[2] Cancel']
+      options.forEach((label, i) => {
         const selected = pending.selected === i
-        rows.push(line(`${selected ? `${GREEN}›${RESET}` : ' '} ${BOLD}[${o[0]}] ${o[1]}${RESET}`, selected ? SELECT : BG2))
+        const row = `${selected ? `${GREEN}›${RESET}` : ' '} ${selected ? BOLD : ''}${label}${RESET}`
+        content.push(selected ? paintOptionBackground(row, this.theme, this.colorCapability) : row)
       })
-      rows.push(line(`${BORDER}│${RESET}${DIM}  ↑↓ select · Enter confirm · Esc back${RESET}`))
     } else {
       const fields = this.providerFormFields()
-      rows.push(line(`${BORDER}│${RESET}${BOLD}${pending.existingName ? 'Edit provider' : 'Add provider'}${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${DIM}Blank API key keeps the existing key when editing.${RESET}`))
+      const labels: Record<ProviderManagerField, string> = {
+        name: 'Name',
+        provider: 'Provider',
+        model: 'Model',
+        accountId: 'Account ID',
+        gatewayId: 'Gateway ID',
+        baseUrl: 'Base URL',
+        apiKey: 'API key',
+        headers: 'Headers (optional)',
+      }
       fields.forEach((field, i) => {
         const selected = pending.formField === i
-        const labels: Record<string, string> = { name: 'Name', provider: 'Type', model: 'Model', baseUrl: 'Base URL', apiKey: 'API key' }
-        let value = pending.formFields[field] ?? ''
-        if (field === 'apiKey') value = value ? '•'.repeat(Math.min(28, value.length)) : '(unchanged / not set)'
-        if (field === 'provider') value = `${value}  ←→`
-        else if (selected && value && !value.startsWith('(')) {
-          value = paintCursor(value, pending.formCursors[field] ?? Array.from(value).length)
-        }
-        rows.push(line(`${selected ? `${GREEN}›${RESET}` : ' '} ${BOLD}${labels[field]}:${RESET} ${clip(value, inner - 14)}`, selected ? SELECT : BG2))
+        let value = this.providerFormValue(field)
+        if (field === 'apiKey') value = value ? '•'.repeat(Math.min(28, value.length)) : (pending.existingName ? '(leave blank to keep)' : '(optional if env set)')
+        else if (field === 'accountId' && !value && !selected) value = '(Cloudflare Account ID — auto-fills Base URL)'
+        else if (field === 'gatewayId' && !value && !selected) value = '(Cloudflare Gateway ID)'
+        else if (field === 'headers' && !value && !selected) value = '(e.g. cf-aig-gateway-id:default)'
+        else if (field === 'provider') value = `${providerLabel(value)} (${value})  ←→`
+        else if (selected) value = paintCursor(value, pending.formCursors[field] ?? Array.from(value).length)
+        const row = `${selected ? `${GREEN}›${RESET}` : ' '} ${BOLD}${labels[field]}:${RESET} ${clip(value, Math.max(12, inner - labels[field].length - 6))}`
+        content.push(selected ? paintOptionBackground(row, this.theme, this.colorCapability) : row)
       })
-      rows.push(line(`${BORDER}│${RESET}${DIM}  ↑↓/Tab field · ←→ type · Ctrl+U clear · Enter next/save · Backspace/Delete · Esc back${RESET}`))
     }
-    if (pending.error) rows.push(line(`${BORDER}│${RESET}${RED}${clip(pending.error, inner - 4)}${RESET}`))
-    return rows
+
+    if (pending.error) {
+      content.push('')
+      content.push(`${RED}${clip(pending.error, inner)}${RESET}`)
+    }
+    return content
   }
 
   private questionBox(width: number) {
@@ -2946,13 +3506,7 @@ function stripModalChrome(value: string) {
     .replace(/\x1b\[0m\x1b\[48;5;(235|236)m/g, '\x1b[0m')
 }
 
-function pendingScreenLength(screen: PendingProviderManager['screen'], profiles: ProviderManagerProfile[]) {
-  if (screen === 'menu') return 5
-  if (screen === 'set') return profiles.length + 1
-  if (screen === 'edit' || screen === 'remove') return profiles.length
-  if (screen === 'confirm-remove') return 2
-  return 1
-}
+
 
 function appendScrollRail(row: string, ratio: number, width: number) {
   const plain = visibleAnsiWidth(row)

@@ -22,7 +22,7 @@ test('14J-A registers the existing adapters with explicit protocol contracts', (
   assert.equal(getProviderAdapter('anthropic').protocol, 'anthropic-messages')
   assert.equal(getProviderAdapter('gemini').protocol, 'gemini-native')
   assert.equal(getProviderAdapter('amazon-bedrock').protocol, 'bedrock-converse')
-  assert.deepEqual(listProviderDescriptors().map(item => item.id).sort(), ['amazon-bedrock', 'anthropic', 'azure-openai', 'gemini', 'google-vertex-anthropic', 'google-vertex-gemini', 'llama-cpp', 'lmstudio', 'ollama', 'openai-compatible', 'vllm'])
+  assert.deepEqual(listProviderDescriptors().map(item => item.id).sort(), ['amazon-bedrock', 'anthropic', 'azure-openai', 'cerebras', 'chutes', 'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'cohere', 'deepseek', 'fireworks', 'gemini', 'google-vertex-anthropic', 'google-vertex-gemini', 'groq', 'huggingface', 'llama-cpp', 'lmstudio', 'mistral', 'moonshot', 'novita', 'nvidia', 'ollama', 'openai', 'openai-compatible', 'openrouter', 'perplexity', 'together', 'vllm', 'xai'])
   assert.equal(getProviderDescriptor('anthropic').vendorId, 'anthropic')
   assert.equal(getProviderDescriptor('gemini').vendorId, 'google')
 })

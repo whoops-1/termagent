@@ -4,6 +4,7 @@ import { widthOf } from './text-input.js'
 import { background, foreground } from '../../design-system/ansi.js'
 import { getTheme } from '../../design-system/theme.js'
 import type { ColorCapability, Theme } from '../../design-system/types.js'
+import { buildDiscoverItems } from './extensions-hub.js'
 
 const RESET = '\x1b[0m'
 const DIM = '\x1b[2m'
@@ -35,10 +36,60 @@ export type MarketplaceUI = {
   installLocation: string
 }
 
+export type SkillRegistryUI = {
+  id: string
+  url: string
+  stale?: boolean
+  error?: string
+  skillCount: number
+  lastFetchedAt?: string
+}
+
+export type DiscoverItemUI = {
+  id: string
+  kind: 'skills-sh' | 'popular-skill' | 'registry-skill' | 'marketplace-plugin'
+  name: string
+  title: string
+  description: string
+  category: string
+  tags: string[]
+  trust: string
+  badge: string
+  sourceLabel: string
+  version?: string
+  installed: boolean
+  slug?: string
+  registryId?: string
+  skillId?: string
+  marketplace?: string
+  pluginName?: string
+  skillsShSource?: string
+  skillsShSkillId?: string
+  skillsShUrl?: string
+  installs?: number
+}
+
+export type MCPServerUI = {
+  name: string
+  transport: 'stdio' | 'http'
+  state: string
+  toolCount: number
+  resourceCount?: number
+  promptCount?: number
+  enabled?: boolean
+  plugin?: boolean
+  protocolEra?: string
+  error?: string
+  serverInfo?: { name?: string; version?: string }
+}
+
 export type PluginManagerSnapshot = {
   plugins: PluginUIPlugin[]
   marketplaces: MarketplaceUI[]
   skills: SkillDescriptor[]
+  discover?: DiscoverItemUI[]
+  mcp?: MCPServerUI[]
+  skillRegistries?: SkillRegistryUI[]
 }
 
 export type PluginManagerCallbacks = {
@@ -49,9 +100,17 @@ export type PluginManagerCallbacks = {
   refreshMarketplace: (name: string) => Promise<void>
   removeMarketplace: (name: string) => Promise<void>
   skillDetails: (id: string) => Promise<SkillDetails | undefined>
+  installPopularSkill?: (slug: string) => Promise<{ message?: string }>
+  installSkillsSh?: (source: string, skillId: string) => Promise<{ message?: string }>
+  searchSkillsSh?: (query: string) => Promise<DiscoverItemUI[]>
+  installRegistrySkill?: (registryId: string, skillId: string, confirmed: boolean) => Promise<{ message?: string }>
+  toggleMcp?: (name: string, connect: boolean) => Promise<{ message?: string }>
+  reconnectMcp?: (name: string) => Promise<{ message?: string }>
+  removeMcp?: (name: string) => Promise<{ message?: string }>
 }
 
-export type PluginManagerMode = 'plugins' | 'marketplaces' | 'skills'
+export type PluginManagerMode = 'plugins' | 'marketplaces' | 'skills' | 'discover' | 'mcp'
+const TAB_ORDER: readonly PluginManagerMode[] = ['plugins', 'marketplaces', 'skills', 'discover', 'mcp']
 type View = 'list' | 'detail' | 'confirm-trust' | 'confirm-remove'
 
 type Row = { label: string; secondary?: string; value?: string }
@@ -112,6 +171,16 @@ function stateLabel(plugin: PluginUIPlugin): { text: string; tone: string } {
   return { text: 'ENABLED', tone: GREEN }
 }
 
+function mcpStateBadge(server: MCPServerUI): { text: string; dot: string; tone: string } {
+  const s = (server.state || '').toLowerCase()
+  if (s === 'connected' || s === 'ready') return { text: 'CONNECTED', dot: '●', tone: GREEN }
+  if (s === 'connecting' || s === 'reconnecting' || s === 'starting') return { text: 'CONNECTING', dot: '◐', tone: YELLOW }
+  if (s === 'needs_auth' || s === 'auth_required' || s === 'unauthorized') return { text: 'AUTH', dot: '→', tone: YELLOW }
+  if (s === 'failed' || s === 'error') return { text: 'FAILED', dot: '✗', tone: RED }
+  if (s === 'disabled' || server.enabled === false) return { text: 'DISABLED', dot: '○', tone: DIM }
+  return { text: s ? s.toUpperCase() : 'IDLE', dot: '○', tone: DIM }
+}
+
 export class PluginManagerController {
   private mode: PluginManagerMode
   private view: View = 'list'
@@ -120,88 +189,152 @@ export class PluginManagerController {
   private searching = false
   private busy = false
   private message = ''
-  private messageTone: 'dim' | 'warn' | 'error' = 'dim'
+  private messageTone: 'info' | 'warn' | 'error' = 'info'
   private selectedSkillDetails?: SkillDetails
-  private trustTarget?: { marketplace: string; plugin: string; action: 'install' | 'update' }
-  private removeTarget?: { marketplace: string; plugin: string; marketplaceRemove?: boolean }
   private marketplacePluginSelected = 0
   private marketplacePluginDetail = false
   private pluginSearch = ''
+  private liveDiscoverResults: DiscoverItemUI[] = []
+  private liveDiscoverQuery = ''
+  private trustTarget?: {
+    kind: 'plugin' | 'registry-skill' | 'skills-sh'
+    marketplace?: string
+    plugin?: string
+    registryId?: string
+    skillId?: string
+    skillsShSource?: string
+    skillsShSkillId?: string
+    action: 'install' | 'update'
+  }
+  private removeTarget?: {
+    kind: 'plugin' | 'marketplace' | 'mcp'
+    marketplace?: string
+    plugin?: string
+    mcpName?: string
+  }
   private snapshot: PluginManagerSnapshot
   private lastHeight = 24
   private readonly theme: Theme
   private readonly capability: ColorCapability
 
   constructor(private readonly callbacks: PluginManagerCallbacks, snapshot: PluginManagerSnapshot, mode: PluginManagerMode = 'plugins', initialQuery = '', theme?: Theme, capability?: ColorCapability) {
-    this.theme = theme ?? getTheme()
-    this.capability = capability ?? 'ansi16'
     this.snapshot = snapshot
     this.mode = mode
     this.query = initialQuery
+    this.theme = theme ?? getTheme()
+    this.capability = capability ?? 'truecolor'
   }
 
-  getMode() { return this.mode }
-  isBusy() { return this.busy }
-  isSearching() { return this.searching }
-  getQuery() { return this.query }
-  getSelectedIndex() { return this.selected }
-  // List items begin on terminal row 5: title, counts, subtitle, separator.
-  // Mouse row coordinates are 1-based.
-  getSelectedRowTop() { return 5 }
+  private c(hex: string, bg = false): string {
+    return bg ? background(hex, this.capability) : foreground(hex, this.capability)
+  }
 
-  async refresh(message = 'Refreshed') {
-    this.busy = true
-    try {
-      this.snapshot = await this.callbacks.refresh()
-      this.selected = Math.min(this.selected, Math.max(0, this.rows().length - 1))
-      this.selectedSkillDetails = undefined
-      this.marketplacePluginSelected = Math.min(this.marketplacePluginSelected, Math.max(0, this.currentMarketplacePluginRows().length - 1))
-      this.setMessage(message, 'dim')
-    } catch (error) {
-      this.setMessage(error instanceof Error ? error.message : String(error), 'error')
-    } finally {
-      this.busy = false
+  private get bg(): string { return this.c(this.theme.surface, true) }
+  private get bg2(): string { return this.c(this.theme.surface, true) }
+  private get border(): string { return this.c(this.theme.border) }
+  private get selectBg(): string { return this.c(this.theme.selection, true) }
+  private get accent(): string { return this.c(this.theme.accent) }
+  private get ok(): string { return this.c(this.theme.success) }
+  private get warn(): string { return this.c(this.theme.warning) }
+  private get err(): string { return this.c(this.theme.error) }
+  private get textColor(): string { return this.c(this.theme.text) }
+  private get muted(): string { return this.c(this.theme.muted) }
+
+  getMode(): PluginManagerMode { return this.mode }
+  getSelectedIndex(): number { return this.selected }
+  getQuery(): string { return this.query }
+  isSearching(): boolean { return this.searching }
+
+  private allDiscoverItems(): DiscoverItemUI[] {
+    const base = this.snapshot.discover || buildDiscoverItems(this.snapshot.plugins, this.snapshot.marketplaces, this.snapshot.skills)
+    if (!this.liveDiscoverResults.length || !this.query.trim()) return base
+    const seen = new Set<string>()
+    const merged: DiscoverItemUI[] = []
+    for (const item of [...this.liveDiscoverResults, ...base]) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      merged.push(item)
     }
+    return merged
   }
 
-  private setMessage(message: string, tone: 'dim' | 'warn' | 'error' = 'dim') {
-    this.message = message
+  private allMcpServers(): MCPServerUI[] {
+    return this.snapshot.mcp || []
+  }
+
+  private setMessage(text: string, tone: 'info' | 'warn' | 'error' = 'info') {
+    this.message = text
     this.messageTone = tone
   }
 
-  private sourcePlugins(): PluginUIPlugin[] {
-    return [...this.snapshot.plugins].sort((a, b) => a.id.localeCompare(b.id))
+  private switchMode(next: PluginManagerMode) {
+    this.mode = next
+    this.view = 'list'
+    this.query = ''
+    this.pluginSearch = ''
+    this.selected = 0
+    this.marketplacePluginSelected = 0
+    this.marketplacePluginDetail = false
+    this.selectedSkillDetails = undefined
+    this.liveDiscoverResults = []
+    this.liveDiscoverQuery = ''
   }
 
   private filteredPlugins(): PluginUIPlugin[] {
-    const query = normalize(this.query)
-    const all = this.sourcePlugins()
-    if (!query) return all
-    return all.filter(p => normalize(`${p.id} ${p.plugin} ${p.marketplace} ${p.version ?? ''} ${p.status} ${p.error ?? ''}`).includes(query))
+    const q = normalize(this.query)
+    return [...this.snapshot.plugins]
+      .filter(p => !q || normalize(`${p.plugin} ${p.marketplace} ${p.status} ${p.version || ''} ${p.error || ''}`).includes(q))
+      .sort((a, b) => a.plugin.localeCompare(b.plugin) || a.marketplace.localeCompare(b.marketplace))
   }
 
   private filteredMarketplaces(): MarketplaceUI[] {
-    const query = normalize(this.query)
-    const all = [...this.snapshot.marketplaces].sort((a, b) => a.name.localeCompare(b.name))
-    if (!query) return all
-    return all.filter(m => normalize(`${m.name} ${m.owner} ${m.description ?? ''} ${sourceLabel(m.source)}`).includes(query))
+    const q = normalize(this.query)
+    return [...this.snapshot.marketplaces]
+      .filter(m => !q || normalize(`${m.name} ${m.owner} ${m.description || ''} ${sourceLabel(m.source)} ${m.plugins.map(p => `${p.name} ${p.description || ''} ${(p.tags || []).join(' ')}`).join(' ')}`).includes(q))
+      .sort((a, b) => a.name.localeCompare(b.name))
   }
 
   private filteredSkills(): SkillDescriptor[] {
-    const query = normalize(this.query)
-    const all = [...this.snapshot.skills].sort((a, b) => a.id.localeCompare(b.id))
-    if (!query) return all
-    return all.filter(s => normalize(`${s.id} ${s.name} ${s.description} ${s.pluginId ?? ''}`).includes(query))
+    const q = normalize(this.query)
+    return [...this.snapshot.skills]
+      .filter(s => !q || normalize(`${s.id} ${s.name} ${s.description} ${s.source} ${s.pluginId || ''} ${s.marketplace || ''} ${s.category || ''} ${(s.tags || []).join(' ')}`).includes(q))
+      .sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  private filteredDiscover(): DiscoverItemUI[] {
+    const q = normalize(this.query)
+    return [...this.allDiscoverItems()]
+      .filter(item => !q || normalize(`${item.name} ${item.title} ${item.description} ${item.category} ${item.tags.join(' ')} ${item.sourceLabel} ${item.badge}`).includes(q))
+  }
+
+  private filteredMcp(): MCPServerUI[] {
+    const q = normalize(this.query)
+    return [...this.allMcpServers()]
+      .filter(s => !q || normalize(`${s.name} ${s.transport} ${s.state} ${s.error || ''}`).includes(q))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  private rows(): unknown[] {
+    if (this.mode === 'plugins') return this.filteredPlugins()
+    if (this.mode === 'marketplaces') return this.filteredMarketplaces()
+    if (this.mode === 'skills') return this.filteredSkills()
+    if (this.mode === 'discover') return this.filteredDiscover()
+    return this.filteredMcp()
+  }
+
+  private clampSelection() {
+    const length = this.rows().length
+    if (length === 0) { this.selected = 0; return }
+    this.selected = Math.max(0, Math.min(this.selected, length - 1))
+  }
+
+  private currentMarketplace(): MarketplaceUI | undefined {
+    return this.filteredMarketplaces()[this.selected]
   }
 
   private marketplacePluginRows(marketplace: MarketplaceUI): MarketplacePluginEntry[] {
-    const query = normalize(this.pluginSearch)
-    const all = [...marketplace.plugins].sort((a, b) => a.name.localeCompare(b.name))
-    if (!query) return all
-    return all.filter(p => normalize(`${p.name} ${p.description ?? ''} ${p.category ?? ''} ${(p.tags ?? []).join(' ')} ${pluginSourceLabel(p)}`).includes(query))
-  }
-  private currentMarketplace(): MarketplaceUI | undefined {
-    return this.filteredMarketplaces()[this.selected]
+    const q = normalize(this.pluginSearch)
+    return marketplace.plugins.filter(p => !q || normalize(`${p.name} ${p.description || ''} ${p.category || ''} ${(p.tags || []).join(' ')}`).includes(q))
   }
 
   private currentMarketplacePluginRows(): MarketplacePluginEntry[] {
@@ -209,310 +342,656 @@ export class PluginManagerController {
     return marketplace ? this.marketplacePluginRows(marketplace) : []
   }
 
-  private pluginDetailRows(entry: MarketplacePluginEntry, marketplace: MarketplaceUI): Row[] {
-    const installed = this.snapshot.plugins.find(p => p.id === `${entry.name}@${marketplace.name}`)
-    const state = installed ? stateLabel(installed).text : 'NOT INSTALLED'
-    return [
-      { label: 'State', secondary: state },
-      { label: 'Marketplace', secondary: marketplace.name },
-      { label: 'Source', secondary: pluginSourceLabel(entry) },
-      { label: 'Version', secondary: entry.version ?? 'unknown' },
-      ...(entry.category ? [{ label: 'Category', secondary: entry.category }] : []),
-      ...(entry.tags?.length ? [{ label: 'Tags', secondary: entry.tags.join(', ') }] : []),
-      ...(entry.description ? [{ label: 'About', secondary: entry.description }] : []),
+  async refresh(preserveMessage?: string) {
+    this.busy = true
+    try {
+      this.snapshot = await this.callbacks.refresh()
+      this.clampSelection()
+      if (preserveMessage) this.setMessage(preserveMessage, 'info')
+      else this.setMessage('Refreshed extensions hub')
+    } catch (error) {
+      this.setMessage(error instanceof Error ? error.message : String(error), 'error')
+    } finally {
+      this.busy = false
+    }
+  }
+
+  private tabCounts(): Record<PluginManagerMode, number> {
+    return {
+      plugins: this.snapshot.plugins.length,
+      marketplaces: this.snapshot.marketplaces.length,
+      skills: this.snapshot.skills.length,
+      discover: this.allDiscoverItems().length,
+      mcp: this.allMcpServers().length,
+    }
+  }
+
+  private renderTabBar(width: number): string {
+    const counts = this.tabCounts()
+    const tabs: Array<{ mode: PluginManagerMode; key: string; label: string; short: string }> = [
+      { mode: 'plugins', key: '1', label: 'Plugins', short: 'Plg' },
+      { mode: 'marketplaces', key: '2', label: 'Marketplaces', short: 'Mkt' },
+      { mode: 'skills', key: '3', label: 'Skills', short: 'Skl' },
+      { mode: 'discover', key: '4', label: 'Discover', short: 'Dsc' },
+      { mode: 'mcp', key: '5', label: 'MCP', short: 'MCP' },
     ]
+    const fullPlain = tabs.map(t => ` ${t.key} ${t.label} (${counts[t.mode]}) `).join('·')
+    const compact = widthOf(fullPlain) > width
+    const parts = tabs.map(tab => {
+      const count = counts[tab.mode]
+      const text = compact ? `${tab.key} ${tab.short}(${count})` : `${tab.key} ${tab.label} (${count})`
+      if (tab.mode === this.mode) {
+        return `${this.selectBg}${BOLD}${this.accent} ${text} ${RESET}`
+      }
+      return `${this.muted} ${text} ${RESET}`
+    })
+    return parts.join(`${this.muted}·${RESET}`)
   }
 
-  private rows(): Row[] {
+  private renderSearchBar(width: number): string {
+    const activeQuery = (this.mode === 'marketplaces' && this.view === 'detail' && !this.marketplacePluginDetail)
+      ? this.pluginSearch
+      : this.query
+    const placeholder = this.mode === 'discover'
+      ? 'Press / to search skills.sh (Enter for live search)…'
+      : this.mode === 'mcp'
+        ? 'Press / to filter MCP servers…'
+        : this.mode === 'skills'
+          ? 'Press / to search installed skills…'
+          : this.mode === 'marketplaces'
+            ? 'Press / to search marketplaces…'
+            : 'Press / to search installed plugins…'
+    if (this.searching) {
+      return `${this.accent}${BOLD}/${RESET} ${this.textColor}${clip(activeQuery, Math.max(8, width - 8))}${RESET}${this.accent}▌${RESET}`
+    }
+    if (activeQuery) {
+      return `${this.accent}/${RESET} ${this.textColor}${clip(activeQuery, Math.max(8, width - 16))}${RESET} ${this.muted}(/ edit · Esc clear)${RESET}`
+    }
+    return `${this.muted}${clip(placeholder, Math.max(8, width - 2))}${RESET}`
+  }
+
+  private headerTitle(): string {
+    if (this.mode === 'plugins') return 'Extensions · Plugins'
+    if (this.mode === 'marketplaces') return 'Extensions · Marketplaces'
+    if (this.mode === 'skills') return 'Extensions · Skills'
+    if (this.mode === 'discover') return 'Extensions · Discover'
+    return 'Extensions · MCP Servers'
+  }
+
+  private headerSubtitle(): string {
+    const counts = this.tabCounts()
     if (this.mode === 'plugins') {
-      return this.filteredPlugins().map(plugin => {
-        const state = stateLabel(plugin)
-        const counts = plugin.components
-        return {
-          label: plugin.plugin,
-          secondary: `${state.text.toLowerCase()} · v${plugin.version ?? '?'} · ${counts.commands}c ${counts.agents}a ${counts.skills}s ${counts.mcp}m ${counts.hooks}h`,
-          value: plugin.id,
-        }
-      })
+      const enabled = this.snapshot.plugins.filter(p => p.status === 'installed' && p.enabled !== false).length
+      return `${enabled} enabled · ${counts.plugins} installed · Tab or 1-5 to switch`
     }
     if (this.mode === 'marketplaces') {
-      return this.filteredMarketplaces().map(m => ({
-        label: m.name,
-        secondary: `${m.status} · ${m.plugins.length} plugins · ${sourceLabel(m.source)}`,
-        value: m.name,
-      }))
+      const regs = this.snapshot.skillRegistries?.length || 0
+      return `${counts.marketplaces} marketplace(s)${regs ? ` · ${regs} skill registr${regs === 1 ? 'y' : 'ies'}` : ''} · Tab or 1-5 to switch`
     }
-    return this.filteredSkills().map(skill => ({
-      label: skill.id,
-      secondary: `${skill.source}${skill.pluginId ? ` · ${skill.pluginId}` : ''} · ${clip(skill.description.replace(/\s+/g, ' '), 54)}`,
-      value: skill.id,
-    }))
+    if (this.mode === 'skills') {
+      return `${counts.skills} discovered skill(s) · Enter to inspect · Tab or 1-5 to switch`
+    }
+    if (this.mode === 'discover') {
+      const installed = this.allDiscoverItems().filter(i => i.installed).length
+      return `${counts.discover} skills.sh & marketplace items (${installed} installed) · / search · i install`
+    }
+    const connected = this.allMcpServers().filter(s => s.state === 'connected' || s.state === 'ready').length
+    return `${connected}/${counts.mcp} MCP server(s) connected · Space/e toggle · Tab or 1-5`
   }
 
-  private detailRows(height = this.lastHeight): Row[] {
+  private headerSummary(): string {
+    const counts = this.tabCounts()
+    if (this.mode === 'plugins') return `Plugin manager · ${counts.plugins} installed · ${counts.marketplaces} marketplaces · ${counts.skills} skills · ${counts.mcp} mcp`
+    if (this.mode === 'marketplaces') return `Marketplace browser · ${counts.marketplaces} registered · ${counts.discover} discoverable`
+    if (this.mode === 'skills') return `Skill browser · ${counts.skills} available · ${counts.discover} popular/discoverable`
+    if (this.mode === 'discover') return `Discover · ${counts.discover} popular skills & marketplace plugins`
+    return `MCP servers · ${counts.mcp} configured`
+  }
+
+  private renderListRow(index: number, width: number, selected: boolean, framed = false): string {
+    const inner = Math.max(20, width)
+    const prefix = selected ? '▸ ' : '  '
+    const bg = selected ? this.selectBg : (framed ? '' : this.bg)
+    const rowEnd = framed ? RESET : `${bg}${RESET}`
+    const pad = (line: string) => framed ? padRow(line, inner) : padRow(line, inner)
+
     if (this.mode === 'plugins') {
-      const plugin = this.filteredPlugins()[this.selected]
-      if (!plugin) return []
-      const s = stateLabel(plugin)
-      return [
-        { label: 'State', secondary: s.text },
-        { label: 'Marketplace', secondary: plugin.marketplace },
-        { label: 'Version', secondary: plugin.version ?? 'unknown' },
-        { label: 'Revision', secondary: plugin.revision ? plugin.revision.slice(0, 12) : 'not recorded' },
-        { label: 'Digest', secondary: digestShort(plugin.digest) },
-        { label: 'Trust', secondary: plugin.trust ? plugin.trust : 'not recorded' },
-        { label: 'Path', secondary: plugin.installPath ?? 'unknown' },
-        { label: 'Components', secondary: `${plugin.components.commands} commands · ${plugin.components.agents} agents · ${plugin.components.skills} skills · ${plugin.components.mcp} MCP · ${plugin.components.hooks} hooks` },
-        ...(plugin.error ? [{ label: 'Failure', secondary: plugin.error }] : []),
+      const item = this.filteredPlugins()[index]
+      if (!item) return ''
+      const state = stateLabel(item)
+      const comp = item.components
+      const counts = `cmd:${comp.commands} agt:${comp.agents} skl:${comp.skills} mcp:${comp.mcp} hk:${comp.hooks}`
+      const leftWidth = Math.max(12, Math.floor(inner * 0.42))
+      const left = clip(`${item.plugin}@${item.marketplace}`, leftWidth).padEnd(leftWidth)
+      const mid = clip(state.text.padEnd(8), 8)
+      const right = clip(`${item.version ? `v${item.version} ` : ''}${counts}`, Math.max(8, inner - leftWidth - 14))
+      return `${bg}${selected ? BOLD : ''}${this.textColor}${pad(`${prefix}${left}  ${state.tone}${mid}${RESET}${bg}${this.textColor}  ${this.muted}${right}`)}${rowEnd}`
+    }
+
+    if (this.mode === 'marketplaces') {
+      const item = this.filteredMarketplaces()[index]
+      if (!item) return ''
+      const leftWidth = Math.max(12, Math.floor(inner * 0.34))
+      const left = clip(item.name, leftWidth).padEnd(leftWidth)
+      const status = item.status === 'ready' ? `${this.ok}READY ${RESET}${bg}` : `${this.err}BROKEN${RESET}${bg}`
+      const right = clip(`${item.plugins.length} plugins · ${sourceLabel(item.source)}`, Math.max(10, inner - leftWidth - 12))
+      return `${bg}${selected ? BOLD : ''}${this.textColor}${pad(`${prefix}${left}  ${status}  ${this.muted}${right}`)}${rowEnd}`
+    }
+
+    if (this.mode === 'skills') {
+      const item = this.filteredSkills()[index]
+      if (!item) return ''
+      const leftWidth = Math.max(14, Math.floor(inner * 0.34))
+      const left = clip(item.id, leftWidth).padEnd(leftWidth)
+      const src = clip(item.source.padEnd(8), 8)
+      const right = clip(item.description, Math.max(10, inner - leftWidth - 14))
+      return `${bg}${selected ? BOLD : ''}${this.textColor}${pad(`${prefix}${left}  ${this.accent}${src}${RESET}${bg}  ${this.muted}${right}`)}${rowEnd}`
+    }
+
+    if (this.mode === 'discover') {
+      const item = this.filteredDiscover()[index]
+      if (!item) return ''
+      const nameWidth = Math.max(14, Math.floor(inner * 0.28))
+      const badgeWidth = 11
+      const left = clip(item.name, nameWidth)
+      const badgeTone = item.installed
+        ? this.ok
+        : item.kind === 'skills-sh' || item.kind === 'popular-skill'
+          ? this.accent
+          : item.kind === 'registry-skill'
+            ? this.ok
+            : this.warn
+      const badgeText = item.installed ? '✓ INSTALLED' : item.badge
+      const badge = clip(badgeText, badgeWidth).padEnd(badgeWidth)
+      const desc = clip(item.description, Math.max(10, inner - nameWidth - badgeWidth - 8))
+      return `${bg}${selected ? BOLD : ''}${this.textColor}${pad(`${prefix}${left.padEnd(nameWidth)}  ${badgeTone}${badge}${RESET}${bg}  ${this.muted}${desc}`)}${rowEnd}`
+    }
+
+    const server = this.filteredMcp()[index]
+    if (!server) return ''
+    const badge = mcpStateBadge(server)
+    const nameWidth = Math.max(14, Math.floor(inner * 0.30))
+    const statusWidth = 12
+    const left = clip(server.name, nameWidth)
+    const statusText = `${badge.dot} ${badge.text}`
+    const status = clip(statusText, statusWidth).padEnd(statusWidth)
+    const detail = server.error
+      ? `${this.err}${clip(server.error, Math.max(10, inner - nameWidth - statusWidth - 8))}`
+      : `${this.muted}${clip(`${server.transport} · ${server.toolCount} tool(s)${server.promptCount ? ` · ${server.promptCount} prompt(s)` : ''}${server.plugin ? ' · plugin' : ''}`, Math.max(10, inner - nameWidth - statusWidth - 8))}`
+    return `${bg}${selected ? BOLD : ''}${this.textColor}${pad(`${prefix}${left.padEnd(nameWidth)}  ${badge.tone}${status}${RESET}${bg}  ${detail}`)}${rowEnd}`
+  }
+
+  private detailRows(height = 24): Row[] {
+    if (this.mode === 'plugins') {
+      const item = this.filteredPlugins()[this.selected]
+      if (!item) return [{ label: 'Selection', value: 'No plugin selected' }]
+      const comp = item.components
+      const rows: Row[] = [
+        { label: 'Plugin', value: `${item.plugin}@${item.marketplace}` },
+        { label: 'Status', value: `${stateLabel(item).text} (${item.status})` },
+        { label: 'Version', value: item.version || 'unversioned' },
+        { label: 'Marketplace', value: item.marketplace },
+        { label: 'Revision', value: item.revision ? item.revision.slice(0, 12) : 'none' },
+        { label: 'Digest', value: digestShort(item.digest) },
+        { label: 'Components', value: `commands:${comp.commands} agents:${comp.agents} skills:${comp.skills} mcp:${comp.mcp} hooks:${comp.hooks}` },
+        { label: 'Location', value: item.installPath || 'not installed' },
       ]
+      if (item.error) rows.push({ label: 'Error', value: item.error })
+      rows.push({ label: 'Actions', value: 'e enable/disable · u update · x remove · Esc back' })
+      return rows
     }
+
     if (this.mode === 'marketplaces') {
-      const marketplace = this.filteredMarketplaces()[this.selected]
-      if (!marketplace) return []
-      if (height <= 20) {
-        // At 60x20 the plugin list is more useful than verbose metadata.
-        // Keep the trust/provenance fields that matter (source, revision,
-        // digest) and let the 80x24 view expose owner/about details.
+      const marketplace = this.currentMarketplace()
+      if (!marketplace) return [{ label: 'Selection', value: 'No marketplace selected' }]
+      if (this.marketplacePluginDetail) {
+        const entry = this.currentMarketplacePluginRows()[this.marketplacePluginSelected]
+        if (!entry) return [{ label: 'Plugin', value: 'No plugin selected' }]
+        const installed = this.snapshot.plugins.find(p => p.id === `${entry.name}@${marketplace.name}`)
         return [
-          { label: 'Source', secondary: sourceLabel(marketplace.source) },
-          { label: 'Status', secondary: marketplace.status },
-          { label: 'Revision', secondary: marketplace.revision ? marketplace.revision.slice(0, 12) : 'not recorded' },
-          { label: 'Digest', secondary: digestShort(marketplace.digest) },
+          { label: 'Plugin', value: `${entry.name}@${marketplace.name}` },
+          { label: 'Version', value: entry.version || 'unversioned' },
+          { label: 'Status', value: installed ? `${stateLabel(installed).text} (${installed.status})` : 'not installed' },
+          { label: 'Category', value: entry.category || 'uncategorized' },
+          { label: 'Tags', value: entry.tags?.length ? entry.tags.join(', ') : 'none' },
+          { label: 'Source', value: pluginSourceLabel(entry) },
+          { label: 'Strict', value: entry.strict === false ? 'false (marketplace manifest)' : 'true' },
+          { label: 'Description', value: entry.description || 'No description provided' },
+          { label: 'Actions', value: 'i install with trust confirmation · Esc back to plugin list' },
+        ]
+      }
+      if (height <= 20) {
+        return [
+          { label: 'Marketplace', value: `${marketplace.name} (${marketplace.owner})` },
+          { label: 'Status', value: `${marketplace.status} · ${marketplace.plugins.length} plugins · ${marketplace.lastUpdated || 'never'}` },
+          { label: 'Source', value: sourceLabel(marketplace.source) },
         ]
       }
       return [
-        { label: 'Owner', secondary: marketplace.owner },
-        { label: 'Source', secondary: sourceLabel(marketplace.source) },
-        { label: 'Status', secondary: marketplace.status },
-        { label: 'Plugins', secondary: `${marketplace.plugins.length} available` },
-        { label: 'Updated', secondary: marketplace.lastUpdated ? new Date(marketplace.lastUpdated).toLocaleString() : 'never' },
-        { label: 'Revision', secondary: marketplace.revision ? marketplace.revision.slice(0, 12) : 'not recorded' },
-        { label: 'Digest', secondary: digestShort(marketplace.digest) },
-        ...(marketplace.description ? [{ label: 'About', secondary: marketplace.description }] : []),
+        { label: 'Marketplace', value: marketplace.name },
+        { label: 'Owner', value: marketplace.owner },
+        { label: 'Status', value: marketplace.status },
+        { label: 'Source', value: sourceLabel(marketplace.source) },
+        { label: 'Updated', value: marketplace.lastUpdated || 'never' },
+        { label: 'Revision', value: marketplace.revision ? marketplace.revision.slice(0, 12) : 'none' },
+        { label: 'Digest', value: digestShort(marketplace.digest) },
+        { label: 'Description', value: marketplace.description || 'No description provided' },
       ]
     }
+
+    if (this.mode === 'discover') {
+      const item = this.filteredDiscover()[this.selected]
+      if (!item) return [{ label: 'Selection', value: 'No item selected' }]
+      const kindLabel = item.kind === 'skills-sh'
+        ? 'Agent Skill folder (skills.sh — clones SKILL.md + references/scripts/examples)'
+        : item.kind === 'popular-skill'
+          ? 'Pure Skill (Curated — zero plugin permissions)'
+          : item.kind === 'registry-skill'
+            ? 'Pure Skill (Registry — zero plugin permissions)'
+            : 'Marketplace Plugin'
+      const rows: Row[] = [
+        { label: 'Name', value: item.title },
+        { label: 'Type', value: kindLabel },
+        { label: 'Status', value: item.installed ? 'Installed ✓' : 'Available to install' },
+        { label: 'Trust', value: `${item.trust}${item.badge ? ` · ${item.badge}` : ''}${item.version ? ` · v${item.version}` : ''}` },
+        { label: 'Source', value: item.sourceLabel },
+      ]
+      if (item.skillsShUrl) rows.push({ label: 'Directory', value: item.skillsShUrl })
+      rows.push({ label: 'Description', value: item.description })
+      rows.push({ label: 'Actions', value: item.installed ? 'Already installed · Esc back' : 'i install now · Esc back' })
+      return rows
+    }
+
+    if (this.mode === 'mcp') {
+      const server = this.filteredMcp()[this.selected]
+      if (!server) return [{ label: 'Selection', value: 'No MCP server selected' }]
+      const badge = mcpStateBadge(server)
+      const rows: Row[] = [
+        { label: 'Server', value: server.name },
+        { label: 'Status', value: `${badge.dot} ${badge.text}` },
+        { label: 'Transport', value: server.transport },
+        { label: 'Capabilities', value: `${server.toolCount} tool(s) · ${server.resourceCount || 0} resource(s) · ${server.promptCount || 0} prompt(s)` },
+        { label: 'Origin', value: server.plugin ? 'Plugin-managed MCP server' : 'User-configured MCP server' },
+      ]
+      if (server.serverInfo?.name) {
+        rows.push({ label: 'Server info', value: `${server.serverInfo.name}${server.serverInfo.version ? ` v${server.serverInfo.version}` : ''}` })
+      }
+      if (server.protocolEra) rows.push({ label: 'Protocol', value: server.protocolEra })
+      if (server.error) rows.push({ label: 'Error', value: server.error })
+      if (badge.text === 'AUTH') {
+        rows.push({ label: 'Sign in', value: `Run /mcp auth ${server.name} in chat to complete OAuth` })
+      }
+      rows.push({ label: 'Actions', value: 'e/Space toggle connect · r reconnect · x remove · Esc back' })
+      return rows
+    }
+
     const skill = this.filteredSkills()[this.selected]
-    if (!skill) return []
     const details = this.selectedSkillDetails
+    if (!skill) return [{ label: 'Selection', value: 'No skill selected' }]
     return [
-      { label: 'Description', secondary: skill.description },
-      { label: 'Source', secondary: skill.source },
-      ...(skill.pluginId ? [{ label: 'Plugin', secondary: skill.pluginId }] : []),
-      ...(skill.version ? [{ label: 'Version', secondary: skill.version }] : []),
-      ...(details ? [{ label: 'SHA-256', secondary: digestShort(details.sha256) }, { label: 'Path', secondary: details.path }, ...(details.warnings.length ? [{ label: 'Warnings', secondary: `${details.warnings.length} frontmatter warning(s)` }] : [])] : [{ label: 'Path', secondary: 'press Enter to load details' }]),
+      { label: 'Skill', value: skill.id },
+      { label: 'Source', value: skill.source },
+      { label: 'Description', value: skill.description },
+      { label: 'Plugin', value: skill.pluginId || 'standalone' },
+      { label: 'Invocable', value: skill.userInvocable === false ? 'model-only' : `yes (/${skill.name} or /skill ${skill.id})` },
+      { label: 'File', value: details?.path || 'loading…' },
+      { label: 'SHA-256', value: details ? digestShort(details.sha256) : 'loading…' },
+      { label: 'Frontmatter', value: details ? Object.keys(details.frontmatter).join(', ') || 'none' : 'loading…' },
+      { label: 'Warnings', value: details?.warnings?.length ? details.warnings.join('; ') : 'none' },
     ]
   }
 
-  render(width: number, height: number): string[] {
-    this.lastHeight = height
-    const theme = this.theme
-    const capability = this.capability
-    const RESET = '\x1b[0m'
-    const DIM = '\x1b[2m'
-    const BOLD = '\x1b[1m'
-    const WHITE = foreground(theme.text, capability)
-    const CYAN = foreground(theme.primary, capability)
-    const GREEN = foreground(theme.success, capability)
-    const YELLOW = foreground(theme.warning, capability)
-    const RED = foreground(theme.error, capability)
-    const BG = background(theme.background, capability)
-    const BG2 = background(theme.panel, capability)
-    const BORDER = foreground(theme.border, capability)
-    const SELECT = background(theme.selection, capability)
-    const rows: string[] = []
-    const inner = Math.max(20, width - 4)
-    const title = this.mode === 'plugins' ? 'Plugin manager' : this.mode === 'marketplaces' ? 'Marketplace browser' : 'Skill browser'
-    const counts = this.mode === 'plugins'
-      ? `${this.snapshot.plugins.filter(p => p.status === 'installed').length} installed · ${this.snapshot.plugins.filter(p => p.enabled !== false && p.status === 'installed').length} enabled · ${this.snapshot.plugins.filter(p => p.enabled === false && p.status === 'installed').length} disabled`
-      : this.mode === 'marketplaces'
-        ? `${this.snapshot.marketplaces.length} marketplaces`
-        : `${this.snapshot.skills.length} skills`
-
-    const line = (content: string, bg = BG2) => {
-      const plain = widthOf(content.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''))
-      return `${bg}${content}${RESET}${bg}${' '.repeat(Math.max(0, width - plain))}${RESET}`
+  private renderFooterText(): string {
+    if (this.searching) return 'Type to filter · Enter apply · Backspace delete · Esc cancel'
+    if (this.view === 'confirm-trust') return 'y confirm & install · n/Esc cancel'
+    if (this.view === 'confirm-remove') return 'y confirm removal · n/Esc cancel'
+    if (this.view === 'detail') {
+      if (this.mode === 'plugins') return 'e toggle · u update · x remove · Esc back'
+      if (this.mode === 'marketplaces') return this.marketplacePluginDetail ? 'i install · Esc back' : '↑↓ select · Enter plugin · / filter · i install · r refresh · d remove · Esc back'
+      if (this.mode === 'discover') return 'i install · Esc back'
+      if (this.mode === 'mcp') return 'e/Space toggle · r reconnect · x remove · Esc back'
+      return 'r reload details · Esc back'
     }
-    rows.push(padRow(`${BG}${BOLD}${WHITE}  ◆ ${title}${RESET}${BG}`, width))
-    rows.push(line(`${BORDER}│${RESET}  ${DIM}${counts}${this.query ? ` · filter: ${clip(this.query, 36)}` : ''}${this.mode === 'marketplaces' && this.view === 'detail' && this.pluginSearch ? ` · plugin filter: ${clip(this.pluginSearch, 28)}` : ''}${RESET}`))
-    rows.push(line(`${BORDER}│${RESET}  ${this.mode === 'plugins' ? 'Installed components and activation state.' : this.mode === 'marketplaces' ? 'Browse registered sources and their available plugins.' : 'Search and inspect discovered skills.'}`))
-    rows.push(line(`${BORDER}│${RESET}`))
+    if (this.mode === 'discover') return '↑↓ select · Enter details · i install · / search · Tab/1-5 tabs · Esc close'
+    if (this.mode === 'mcp') return '↑↓ select · Space/e toggle · Enter details · r refresh · Tab/1-5 tabs · Esc close'
+    return '↑↓ select · Enter details · / search · r refresh · 1-5/Tab switch · q/Esc close'
+  }
 
-    if (this.view === 'list') {
-      const list = this.rows()
-      const maxVisible = Math.max(3, Math.min(8, height - 10))
-      const start = list.length <= maxVisible ? 0 : Math.min(Math.max(0, this.selected - Math.floor(maxVisible / 2)), list.length - maxVisible)
-      const visible = list.slice(start, start + maxVisible)
-      if (!visible.length) rows.push(line(`${BORDER}│${RESET}  ${DIM}${this.busy ? 'Refreshing…' : this.query ? 'No matches.' : 'Nothing found.'}${RESET}`))
-      for (let i = 0; i < visible.length; i++) {
-        const absolute = start + i
-        const selected = absolute === this.selected
-        const marker = selected ? `${GREEN}›${RESET}` : ' '
-        const primary = clip(visible[i]!.label, Math.max(12, Math.floor(inner * 0.42)))
-        const secondary = clip(visible[i]!.secondary ?? '', Math.max(18, inner - widthOf(primary) - 7))
-        rows.push(line(`${BORDER}│${RESET} ${marker} ${selected ? BOLD : ''}${primary}${RESET}${secondary ? ` ${DIM}${secondary}${RESET}` : ''}`, selected ? SELECT : BG2))
-      }
-      if (list.length > maxVisible) rows.push(line(`${BORDER}│${RESET}  ${DIM}${start + 1}-${Math.min(list.length, start + maxVisible)} of ${list.length}${this.query ? ` · ${list.length} match${list.length === 1 ? '' : 'es'}` : ''}${RESET}`))
-    } else if (this.view === 'confirm-trust') {
-      const target = this.trustTarget
-      const marketplace = target ? this.snapshot.marketplaces.find(m => m.name === target.marketplace) : undefined
-      const entry = marketplace?.plugins.find(p => p.name === target?.plugin)
-      rows.push(line(`${BORDER}│${RESET}  ${YELLOW}${BOLD}Trust confirmation${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${YELLOW}⚠${RESET} ${BOLD}${clip(target?.action === 'update' ? 'Update plugin?' : 'Install plugin?', inner - 8)}${RESET}`))
-      if (target) rows.push(line(`${BORDER}│${RESET}  Plugin: ${BOLD}${clip(`${target.plugin}@${target.marketplace}`, inner - 12)}${RESET}`))
-      if (entry) rows.push(line(`${BORDER}│${RESET}  Source: ${clip(pluginSourceLabel(entry), inner - 12)}`))
-      rows.push(line(`${BORDER}│${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${DIM}Plugins may provide commands, agents, skills, MCP${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${DIM}servers, and hooks that affect this TermAgent session.${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}  ${DIM}Only continue when you trust this source.${RESET}`))
-    } else if (this.view === 'confirm-remove') {
-      const target = this.removeTarget
-      rows.push(line(`${BORDER}│${RESET}  ${RED}${BOLD}Confirm removal${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}`))
-      if (target?.marketplaceRemove) {
-        rows.push(line(`${BORDER}│${RESET}  Remove marketplace ${BOLD}${clip(target.marketplace, inner - 20)}${RESET}?`))
-        rows.push(line(`${BORDER}│${RESET}  ${DIM}This also removes its installed plugins from the marketplace state.${RESET}`))
-      } else if (target) {
-        rows.push(line(`${BORDER}│${RESET}  Remove plugin ${BOLD}${clip(`${target.plugin}@${target.marketplace}`, inner - 20)}${RESET}?`))
-        rows.push(line(`${BORDER}│${RESET}  ${DIM}The installed plugin files will be removed.${RESET}`))
-      }
-    } else if (this.view === 'detail' && this.mode === 'marketplaces' && this.marketplacePluginDetail) {
-      const marketplace = this.currentMarketplace()
-      const entry = this.currentMarketplacePluginRows()[this.marketplacePluginSelected]
-      const subject = entry ? `${entry.name}@${marketplace?.name ?? ''}` : 'Plugin details'
-      rows.push(line(`${BORDER}│${RESET}  ${BOLD}${clip(subject, inner - 4)}${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}`))
-      if (marketplace && entry) {
-        for (const item of this.pluginDetailRows(entry, marketplace)) {
-          const key = clip(item.label, 13).padEnd(13, ' ')
-          rows.push(line(`${BORDER}│${RESET}  ${CYAN}${key}${RESET} ${clip(item.secondary ?? '', inner - 18)}`))
-        }
-        rows.push(line(`${BORDER}│${RESET}`))
-        const installed = this.snapshot.plugins.find(p => p.id === `${entry.name}@${marketplace.name}`)
-        if (installed?.status === 'installed') {
-          rows.push(line(`${BORDER}│${RESET}  ${DIM}Already installed. Use Esc to return.${RESET}`))
-        } else {
-          rows.push(line(`${BORDER}│${RESET}  ${GREEN}Press Enter or i to install${RESET}`))
-        }
-      }
-    } else {
-      const subject = this.mode === 'plugins' ? this.filteredPlugins()[this.selected]?.plugin : this.mode === 'marketplaces' ? this.filteredMarketplaces()[this.selected]?.name : this.filteredSkills()[this.selected]?.id
-      rows.push(line(`${BORDER}│${RESET}  ${BOLD}${clip(subject ?? 'Details', inner - 4)}${RESET}`))
-      rows.push(line(`${BORDER}│${RESET}`))
-      for (const item of this.detailRows(height)) {
-        const key = clip(item.label, 13).padEnd(13, ' ')
-        rows.push(line(`${BORDER}│${RESET}  ${CYAN}${key}${RESET} ${clip(item.secondary ?? '', inner - 18)}`))
-      }
+  private renderBodyLines(innerWidth: number, maxRows: number, framed: boolean): string[] {
+    const out: string[] = []
+    const bg = framed ? '' : this.bg
+    const wrapLine = (text: string) => framed ? padRow(text, innerWidth) : `${this.border}│${bg}${padRow(text, innerWidth)}${this.border}│${RESET}`
 
-      if (this.mode === 'marketplaces') {
-        const marketplace = this.filteredMarketplaces()[this.selected]
+    if (this.view === 'confirm-trust' && this.trustTarget) {
+      const targetName = this.trustTarget.kind === 'skills-sh'
+        ? `${this.trustTarget.skillsShSkillId} from skills.sh (${this.trustTarget.skillsShSource})`
+        : this.trustTarget.kind === 'registry-skill'
+          ? `${this.trustTarget.skillId} (${this.trustTarget.registryId})`
+          : `${this.trustTarget.plugin}@${this.trustTarget.marketplace}`
+      const warnLines = [
+        `${this.warn}${BOLD}Trust confirmation${RESET}`,
+        `${this.textColor}Action: ${this.trustTarget.action} ${targetName}${RESET}`,
+        this.trustTarget.kind === 'skills-sh'
+          ? `${this.muted}Clones the skill folder (SKILL.md, references, scripts, examples; skips .git & node_modules).${RESET}`
+          : this.trustTarget.kind === 'registry-skill'
+            ? `${this.muted}Pure skills run as prompt instructions only (no hooks, MCP, or shell execution).${RESET}`
+            : `${this.muted}Plugins may add commands, agents, skills, MCP servers, and hooks.${RESET}`,
+        `${this.muted}Only install extensions from sources you trust.${RESET}`,
+        `${this.ok}Press y to confirm${RESET}${this.muted}, or n / Esc to cancel.${RESET}`,
+      ]
+      for (const line of warnLines.slice(0, maxRows)) out.push(wrapLine(` ${line}`))
+      return out
+    }
+
+    if (this.view === 'confirm-remove' && this.removeTarget) {
+      const label = this.removeTarget.kind === 'marketplace'
+        ? `marketplace ${this.removeTarget.marketplace}`
+        : this.removeTarget.kind === 'mcp'
+          ? `MCP server ${this.removeTarget.mcpName}`
+          : `plugin ${this.removeTarget.plugin}@${this.removeTarget.marketplace}`
+      const warnLines = [
+        `${this.err}${BOLD}Confirm removal${RESET}`,
+        `${this.textColor}Remove ${label}?${RESET}`,
+        `${this.muted}This updates your local TermAgent configuration immediately.${RESET}`,
+        `${this.err}Press y to remove${RESET}${this.muted}, or n / Esc to cancel.${RESET}`,
+      ]
+      for (const line of warnLines.slice(0, maxRows)) out.push(wrapLine(` ${line}`))
+      return out
+    }
+
+    if (this.view === 'detail') {
+      const rows = this.detailRows(this.lastHeight)
+      if (this.mode === 'marketplaces' && !this.marketplacePluginDetail) {
+        const marketplace = this.currentMarketplace()
+        const entries = marketplace ? this.marketplacePluginRows(marketplace) : []
+        const reserved = entries.length ? 8 : 3
+        const maxDetails = Math.max(2, Math.min(rows.length, maxRows - reserved))
+        for (const r of rows.slice(0, maxDetails)) {
+          const line = ` ${this.accent}${r.label.padEnd(12)}${RESET} ${this.textColor}${clip(r.value || '', Math.max(10, innerWidth - 15))}${RESET}`
+          out.push(wrapLine(line))
+        }
+        if (rows.length > maxDetails) {
+          out.push(wrapLine(` ${this.muted}… ${rows.length - maxDetails} detail rows omitted for height${RESET}`))
+        }
         if (marketplace) {
-          rows.push(line(`${BORDER}│${RESET}`))
-          const installed = new Map(this.snapshot.plugins.map(p => [p.id, p]))
-          const allEntries = this.marketplacePluginRows(marketplace)
-          rows.push(line(`${BORDER}│${RESET}  ${BOLD}Available plugins · ${allEntries.length}${this.pluginSearch ? ' matches' : ''}${RESET}`))
-          const pluginMax = 6
-          const pluginStart = allEntries.length <= pluginMax ? 0 : Math.min(Math.max(0, this.marketplacePluginSelected - Math.floor(pluginMax / 2)), allEntries.length - pluginMax)
-          const entries = allEntries.slice(pluginStart, pluginStart + pluginMax)
-          for (let i = 0; i < entries.length; i++) {
-            const absolute = pluginStart + i
+          out.push(wrapLine(` ${this.accent}${BOLD}Available plugins · ${entries.length}${this.pluginSearch ? ` · filter: ${this.pluginSearch}` : ''}${RESET}`))
+          const availableForPlugins = Math.max(1, maxRows - out.length)
+          const visibleCount = Math.min(6, availableForPlugins, entries.length)
+          const start = entries.length <= visibleCount ? 0 : Math.min(Math.max(0, this.marketplacePluginSelected - Math.floor(visibleCount / 2)), entries.length - visibleCount)
+          for (let i = start; i < Math.min(entries.length, start + visibleCount); i++) {
             const entry = entries[i]!
-            const state = installed.get(`${entry.name}@${marketplace.name}`)
-            const status = state?.status === 'installed' ? (state.enabled === false ? 'disabled' : 'installed') : 'available'
-            const selected = absolute === this.marketplacePluginSelected
-            rows.push(line(`${BORDER}│${RESET} ${selected ? GREEN + '›' + RESET : ' '} ${selected ? BOLD : ''}${clip(entry.name, 26)}${RESET} ${DIM}${clip(status, 14)}${RESET}`, selected ? SELECT : BG2))
+            const selected = i === this.marketplacePluginSelected
+            const installed = this.snapshot.plugins.some(p => p.id === `${entry.name}@${marketplace.name}` && p.status === 'installed')
+            const tag = installed ? `${this.ok}INSTALLED${RESET}` : `${this.muted}AVAILABLE${RESET}`
+            const rowBg = selected ? this.selectBg : bg
+            const nameWidth = Math.max(12, Math.floor(innerWidth * 0.30))
+            const desc = clip(entry.description || '', Math.max(8, innerWidth - nameWidth - 16))
+            const content = `${selected ? '▸ ' : '  '}${clip(entry.name, nameWidth).padEnd(nameWidth)}  ${tag}${rowBg}  ${this.muted}${desc}`
+            out.push(framed ? `${rowBg}${padRow(content, innerWidth)}${RESET}` : `${this.border}│${rowBg}${padRow(content, innerWidth)}${this.border}│${RESET}`)
           }
-          if (allEntries.length > entries.length) rows.push(line(`${BORDER}│${RESET}    ${DIM}${pluginStart + 1}-${pluginStart + entries.length} of ${allEntries.length}${this.pluginSearch ? ` · ${allEntries.length} matches` : ''}${RESET}`))
+          if (!entries.length) out.push(wrapLine(` ${this.muted}No matching plugins in this marketplace.${RESET}`))
         }
+        return out
       }
 
-      if (this.mode === 'skills' && this.selectedSkillDetails) {
-        rows.push(line(`${BORDER}│${RESET}`))
-        rows.push(line(`${BORDER}│${RESET}  ${BOLD}Frontmatter${RESET}`))
-        for (const [key, value] of Object.entries(this.selectedSkillDetails.frontmatter).slice(0, 5)) {
-          const displayValue = typeof value === 'string' ? value : JSON.stringify(value)
-          rows.push(line(`${BORDER}│${RESET}    ${clip(key, 16)}: ${clip(displayValue, inner - 22)}`))
+      const maxDetails = Math.max(1, maxRows)
+      for (const r of rows.slice(0, maxDetails)) {
+        const line = ` ${this.accent}${r.label.padEnd(12)}${RESET} ${this.textColor}${clip(r.value || '', Math.max(10, innerWidth - 15))}${RESET}`
+        out.push(wrapLine(line))
+      }
+      return out
+    }
+
+    // List view
+    const list = this.rows()
+    if (!list.length) {
+      const emptyMsg = this.query
+        ? `No ${this.mode} match "${this.query}". Press / to edit or Esc to clear.`
+        : this.mode === 'plugins'
+          ? 'No plugins installed yet. Press 4 (Discover) or 2 (Marketplaces) to browse.'
+          : this.mode === 'marketplaces'
+            ? 'No marketplaces registered yet. Add one with /marketplace or press 4 for Popular Skills.'
+            : this.mode === 'skills'
+              ? 'No skills installed yet. Press 4 (Discover) to browse and install popular skills!'
+              : this.mode === 'mcp'
+                ? 'No MCP servers configured. Add one in chat with /mcp add <name> <json-config>.'
+                : 'No discoverable items available.'
+      out.push(wrapLine(` ${this.muted}${clip(emptyMsg, Math.max(10, innerWidth - 2))}${RESET}`))
+
+      // In marketplaces tab, also show configured skill registries if any exist!
+      if (this.mode === 'marketplaces' && this.snapshot.skillRegistries?.length && out.length < maxRows) {
+        out.push(wrapLine(''))
+        out.push(wrapLine(` ${this.accent}${BOLD}Skill Registries · ${this.snapshot.skillRegistries.length}${RESET}`))
+        for (const reg of this.snapshot.skillRegistries.slice(0, Math.max(0, maxRows - out.length))) {
+          const status = reg.error ? `${this.err}ERROR${RESET}` : reg.stale ? `${this.warn}STALE${RESET}` : `${this.ok}READY${RESET}`
+          out.push(wrapLine(`   ${clip(reg.id, 18).padEnd(18)}  ${status}  ${this.muted}${reg.skillCount} skills · ${clip(reg.url, Math.max(10, innerWidth - 36))}${RESET}`))
         }
       }
+      return out
     }
 
-    if (this.message) {
-      const tone = this.messageTone === 'error' ? RED : this.messageTone === 'warn' ? YELLOW : DIM
-      rows.push(line(`${BORDER}│${RESET}  ${tone}${clip(this.message, inner - 4)}${RESET}`))
+    const showScroll = list.length > maxRows
+    const visibleSlots = showScroll ? Math.max(1, maxRows - 1) : maxRows
+    const start = list.length <= visibleSlots
+      ? 0
+      : Math.min(Math.max(0, this.selected - Math.floor(visibleSlots / 2)), list.length - visibleSlots)
+    const end = Math.min(list.length, start + visibleSlots)
+    for (let i = start; i < end; i++) {
+      const row = this.renderListRow(i, innerWidth, i === this.selected, framed)
+      out.push(framed ? row : `${this.border}│${row}${this.border}│${RESET}`)
+    }
+    if (showScroll) {
+      out.push(wrapLine(` ${this.muted}Showing ${start + 1}–${end} of ${list.length} · ↑↓ / PgUp / PgDn${RESET}`))
+    }
+    return out
+  }
+
+  renderDialogContent(width: number, height: number): { title: string; subtitle: string; lines: string[]; footer: string } {
+    const innerWidth = Math.max(40, width)
+    const safeHeight = Math.max(8, height)
+    this.lastHeight = Math.max(20, safeHeight + 6)
+    this.clampSelection()
+
+    const lines: string[] = []
+    lines.push(this.renderTabBar(innerWidth))
+    const showSearch = this.view === 'list' || (this.view === 'detail' && this.mode === 'marketplaces' && !this.marketplacePluginDetail)
+    if (showSearch) {
+      lines.push(this.renderSearchBar(innerWidth))
+    } else if (this.view === 'detail') {
+      lines.push(`${this.muted}← Press Esc to return to list${RESET}`)
+    }
+    if (this.busy || this.message) {
+      const tone = this.busy ? this.accent : this.messageTone === 'error' ? this.err : this.messageTone === 'warn' ? this.warn : this.ok
+      const text = this.busy ? 'Working…' : this.message
+      lines.push(`${tone}${clip(text, innerWidth)}${RESET}`)
+    }
+    lines.push(`${this.border}${'─'.repeat(innerWidth)}${RESET}`)
+
+    const bodyBudget = Math.max(3, safeHeight - lines.length)
+    lines.push(...this.renderBodyLines(innerWidth, bodyBudget, true))
+
+    return {
+      title: this.headerTitle(),
+      subtitle: this.headerSubtitle(),
+      lines,
+      footer: this.renderFooterText(),
+    }
+  }
+
+  render(width: number, height: number): string[] {
+    const w = Math.max(40, width)
+    const h = Math.max(12, height)
+    this.lastHeight = h
+    this.clampSelection()
+    const inner = w - 2
+    const lines: string[] = []
+
+    // Row 0: top border
+    lines.push(`${this.border}┌${'─'.repeat(inner)}┐${RESET}`)
+    // Row 1: header summary
+    lines.push(`${this.border}│${this.bg2}${BOLD}${this.accent}${padRow(` ${clip(this.headerSummary(), inner - 1)}`, inner)}${RESET}${this.border}│${RESET}`)
+    // Row 2: visible tab bar
+    lines.push(`${this.border}│${this.bg}${padRow(` ${this.renderTabBar(inner - 2)}`, inner)}${RESET}${this.border}│${RESET}`)
+    // Row 3: search bar / status
+    const statusText = this.busy
+      ? `${this.accent}Working…${RESET}`
+      : this.message
+        ? `${this.messageTone === 'error' ? this.err : this.messageTone === 'warn' ? this.warn : this.ok}${clip(this.message, inner - 2)}${RESET}`
+        : this.renderSearchBar(inner - 2)
+    lines.push(`${this.border}│${this.bg}${padRow(` ${statusText}`, inner)}${RESET}${this.border}│${RESET}`)
+    // Row 4: divider (Row 5 is always first list item -> getSelectedRowTop() === 5!)
+    lines.push(`${this.border}├${'─'.repeat(inner)}┤${RESET}`)
+
+    // Body rows (reserve 2 rows at bottom: divider + footer)
+    const bodyBudget = Math.max(3, h - lines.length - 2)
+    const body = this.renderBodyLines(inner, bodyBudget, false)
+    lines.push(...body.slice(0, bodyBudget))
+    while (lines.length < h - 2) {
+      lines.push(`${this.border}│${this.bg}${' '.repeat(inner)}${RESET}${this.border}│${RESET}`)
     }
 
-    // Always reserve the final terminal row for the footer. Details can be
-    // information-dense, especially at 60x20, so truncate content rather than
-    // letting the footer disappear off-screen.
-    const contentLimit = Math.max(1, height - 1)
-    if (rows.length > contentLimit) {
-      rows.length = contentLimit
-      rows[contentLimit - 1] = line(`${BORDER}│${RESET}  ${DIM}… details truncated for terminal height${RESET}`)
+    // Bottom footer + closing border (keep total <= h)
+    const footer = clip(this.renderFooterText(), inner - 2)
+    lines.push(`${this.border}│${this.bg2}${this.muted}${padRow(` ${footer}`, inner)}${RESET}${this.border}│${RESET}`)
+    lines.push(`${this.border}└${'─'.repeat(inner)}┘${RESET}`)
+
+    return lines.slice(0, h)
+  }
+
+  getSelectedRowTop(): number {
+    return 5
+  }
+
+  private async triggerDiscoverInstall(item: DiscoverItemUI): Promise<void> {
+    if (item.installed) {
+      this.setMessage(`${item.name} is already installed.`, 'warn')
+      return
     }
-    while (rows.length < contentLimit) rows.push(line(''))
-    const footer = this.view === 'list'
-      ? this.searching
-        ? `type to filter · Backspace delete · Enter stop · Esc close search`
-        : `↑↓ select · Enter details · / search · ${this.mode === 'plugins' ? 'e toggle · r refresh' : this.mode === 'marketplaces' ? 'r refresh' : 'r refresh'} · 1/2/3 switch · Esc close`
-      : this.view === 'confirm-trust'
-        ? `Enter/y confirm · n/Esc cancel`
-        : this.view === 'confirm-remove'
-          ? `Enter/y confirm removal · n/Esc cancel`
-          : this.mode === 'marketplaces' && this.marketplacePluginDetail
-            ? `Enter/i install · Esc back · ↑↓ select`
-            : this.mode === 'marketplaces'
-              ? `Esc back · ↑↓ select plugin · Enter plugin · / filter plugins · i install · r refresh · d remove`
-              : this.mode === 'plugins'
-                ? `Esc back · e toggle · u update · x remove`
-                : `Esc back · ↑↓ select skill · r reload details`
-    rows.push(padRow(`${BG}${DIM}  ${clip(footer, width - 4)}${RESET}${BG}`, width))
-    return rows.slice(0, height)
+    if (item.kind === 'skills-sh' && item.skillsShSource && item.skillsShSkillId) {
+      this.trustTarget = { kind: 'skills-sh', skillsShSource: item.skillsShSource, skillsShSkillId: item.skillsShSkillId, action: 'install' }
+      this.view = 'confirm-trust'
+      return
+    }
+    if (item.kind === 'popular-skill' && item.slug) {
+      if (!this.callbacks.installPopularSkill) {
+        this.setMessage('Popular skill installer is unavailable in this mode.', 'warn')
+        return
+      }
+      this.busy = true
+      try {
+        const res = await this.callbacks.installPopularSkill(item.slug)
+        await this.refresh(res.message || `Installed popular skill ${item.name}.`)
+      } catch (error) {
+        this.setMessage(error instanceof Error ? error.message : String(error), 'error')
+      } finally {
+        this.busy = false
+      }
+      return
+    }
+    if (item.kind === 'registry-skill' && item.registryId && item.skillId) {
+      this.trustTarget = { kind: 'registry-skill', registryId: item.registryId, skillId: item.skillId, action: 'install' }
+      this.view = 'confirm-trust'
+      return
+    }
+    if (item.kind === 'marketplace-plugin' && item.marketplace && item.pluginName) {
+      this.trustTarget = { kind: 'plugin', marketplace: item.marketplace, plugin: item.pluginName, action: 'install' }
+      this.view = 'confirm-trust'
+    }
   }
 
   async handleKey(ch: string): Promise<'close' | 'stay'> {
-    if (this.busy) return 'stay'
     if (this.view === 'confirm-trust') {
+      if (ch === 'escape' || ch === 'n' || ch === 'N') {
+        this.trustTarget = undefined
+        this.view = this.mode === 'discover' ? 'list' : 'detail'
+        this.setMessage('Cancelled.')
+        return 'stay'
+      }
       if (ch === 'y' || ch === 'Y' || ch === 'enter') {
         const target = this.trustTarget
-        if (!target) { this.view = 'list'; return 'stay' }
+        this.trustTarget = undefined
+        this.view = this.mode === 'discover' ? 'list' : 'detail'
+        if (!target) return 'stay'
         this.busy = true
         try {
-          await this.callbacks.installPlugin(target.marketplace, target.plugin, true)
-          const successMessage = `${target.action === 'update' ? 'Updated' : 'Installed'} ${target.plugin}@${target.marketplace}`
-          this.view = 'list'
-          await this.refresh(successMessage)
+          if (target.kind === 'skills-sh' && target.skillsShSource && target.skillsShSkillId) {
+            if (!this.callbacks.installSkillsSh) throw new Error('skills.sh installer is unavailable.')
+            const result = await this.callbacks.installSkillsSh(target.skillsShSource, target.skillsShSkillId)
+            await this.refresh(result.message || `Installed ${target.skillsShSkillId} from skills.sh`)
+          } else if (target.kind === 'registry-skill' && target.registryId && target.skillId) {
+            if (!this.callbacks.installRegistrySkill) throw new Error('Registry skill installer is unavailable.')
+            const result = await this.callbacks.installRegistrySkill(target.registryId, target.skillId, true)
+            await this.refresh(result.message || `Installed ${target.skillId}`)
+          } else if (target.marketplace && target.plugin) {
+            const result = await this.callbacks.installPlugin(target.marketplace, target.plugin, true)
+            await this.refresh(result.message || `${target.action === 'update' ? 'Updated' : 'Installed'} ${target.plugin}@${target.marketplace}`)
+          }
         } catch (error) {
           this.setMessage(error instanceof Error ? error.message : String(error), 'error')
-          this.view = 'detail'
-        } finally { this.busy = false }
+        } finally {
+          this.busy = false
+        }
         return 'stay'
       }
-      if (ch === 'n' || ch === 'N' || ch === 'escape') { this.view = 'detail'; this.trustTarget = undefined; this.setMessage('Cancelled', 'warn'); return 'stay' }
       return 'stay'
     }
+
     if (this.view === 'confirm-remove') {
-      if (ch === 'y' || ch === 'Y' || ch === 'enter') {
-        const target = this.removeTarget
-        if (!target) { this.view = 'list'; return 'stay' }
-        this.busy = true
-        try {
-          if (target.marketplaceRemove) await this.callbacks.removeMarketplace(target.marketplace)
-          else await this.callbacks.removePlugin(target.marketplace, target.plugin)
-          const successMessage = target.marketplaceRemove ? `Removed marketplace ${target.marketplace}` : `Removed ${target.plugin}@${target.marketplace}`
-          this.view = 'list'
-          await this.refresh(successMessage)
-        } catch (error) {
-          this.setMessage(error instanceof Error ? error.message : String(error), 'error')
-          this.view = 'detail'
-        } finally { this.busy = false }
+      if (ch === 'escape' || ch === 'n' || ch === 'N') {
+        this.removeTarget = undefined
+        this.view = 'detail'
+        this.setMessage('Cancelled.')
         return 'stay'
       }
-      if (ch === 'n' || ch === 'N' || ch === 'escape') { this.view = 'detail'; this.removeTarget = undefined; this.setMessage('Cancelled', 'warn'); return 'stay' }
+      if (ch === 'y' || ch === 'Y' || ch === 'enter') {
+        const target = this.removeTarget
+        this.removeTarget = undefined
+        this.view = 'list'
+        if (!target) return 'stay'
+        this.busy = true
+        try {
+          if (target.kind === 'marketplace' && target.marketplace) {
+            await this.callbacks.removeMarketplace(target.marketplace)
+            await this.refresh(`Removed marketplace ${target.marketplace}`)
+          } else if (target.kind === 'mcp' && target.mcpName) {
+            if (!this.callbacks.removeMcp) throw new Error('MCP removal is unavailable.')
+            const res = await this.callbacks.removeMcp(target.mcpName)
+            await this.refresh(res.message || `Removed MCP server ${target.mcpName}`)
+          } else if (target.marketplace && target.plugin) {
+            await this.callbacks.removePlugin(target.marketplace, target.plugin)
+            await this.refresh(`Removed ${target.plugin}@${target.marketplace}`)
+          }
+        } catch (error) {
+          this.setMessage(error instanceof Error ? error.message : String(error), 'error')
+        } finally {
+          this.busy = false
+        }
+        return 'stay'
+      }
       return 'stay'
     }
 
     if (this.searching) {
-      if (ch === 'escape' || ch === 'enter') { this.searching = false; this.selected = 0; return 'stay' }
+      if (ch === 'escape') { this.searching = false; this.selected = 0; return 'stay' }
+      if (ch === 'enter') {
+        this.searching = false
+        this.selected = 0
+        if (this.mode === 'discover' && this.callbacks.searchSkillsSh && this.query.trim().length >= 2 && this.query.trim() !== this.liveDiscoverQuery) {
+          this.busy = true
+          const q = this.query.trim()
+          try {
+            const live = await this.callbacks.searchSkillsSh(q)
+            this.liveDiscoverResults = live
+            this.liveDiscoverQuery = q
+            this.setMessage(live.length ? `Found ${live.length} live skills on skills.sh for "${q}"` : `No additional skills.sh matches for "${q}"`)
+          } catch (error) {
+            this.setMessage(`skills.sh search offline: ${error instanceof Error ? error.message : String(error)}`, 'warn')
+          } finally {
+            this.busy = false
+          }
+        }
+        return 'stay'
+      }
       if (ch === 'backspace') {
         if (this.mode === 'marketplaces' && this.view === 'detail' && !this.marketplacePluginDetail) this.pluginSearch = Array.from(this.pluginSearch).slice(0, -1).join('')
         else this.query = Array.from(this.query).slice(0, -1).join('')
@@ -535,12 +1014,30 @@ export class PluginManagerController {
         if (this.mode === 'marketplaces' && this.marketplacePluginDetail) { this.marketplacePluginDetail = false; return 'stay' }
         this.view = 'list'; this.selectedSkillDetails = undefined; this.pluginSearch = ''; this.marketplacePluginSelected = 0; return 'stay'
       }
+      if (ch === 'escape' && this.query) {
+        this.query = ''
+        this.selected = 0
+        return 'stay'
+      }
       return 'close'
     }
+
     if (ch === '/' && (this.view === 'list' || (this.view === 'detail' && this.mode === 'marketplaces' && !this.marketplacePluginDetail))) { this.searching = true; return 'stay' }
-    if (ch === '1') { this.mode = 'plugins'; this.view = 'list'; this.query = ''; this.pluginSearch = ''; this.selected = 0; this.marketplacePluginDetail = false; return 'stay' }
-    if (ch === '2') { this.mode = 'marketplaces'; this.view = 'list'; this.query = ''; this.pluginSearch = ''; this.selected = 0; this.marketplacePluginDetail = false; return 'stay' }
-    if (ch === '3') { this.mode = 'skills'; this.view = 'list'; this.query = ''; this.pluginSearch = ''; this.selected = 0; this.marketplacePluginDetail = false; return 'stay' }
+    if (ch === '1') { this.switchMode('plugins'); return 'stay' }
+    if (ch === '2') { this.switchMode('marketplaces'); return 'stay' }
+    if (ch === '3') { this.switchMode('skills'); return 'stay' }
+    if (ch === '4') { this.switchMode('discover'); return 'stay' }
+    if (ch === '5') { this.switchMode('mcp'); return 'stay' }
+    if (this.view === 'list' && (ch === 'tab' || ch === 'right')) {
+      const idx = TAB_ORDER.indexOf(this.mode)
+      this.switchMode(TAB_ORDER[(idx + 1) % TAB_ORDER.length]!)
+      return 'stay'
+    }
+    if (this.view === 'list' && (ch === 'shift-tab' || ch === 'left')) {
+      const idx = TAB_ORDER.indexOf(this.mode)
+      this.switchMode(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length]!)
+      return 'stay'
+    }
 
     if (this.mode === 'marketplaces' && this.view === 'detail' && !this.marketplacePluginDetail) {
       const marketplace = this.currentMarketplace()
@@ -551,6 +1048,7 @@ export class PluginManagerController {
       if (ch === 'end') { this.marketplacePluginSelected = Math.max(0, plugins.length - 1); return 'stay' }
       if (ch === 'enter' || ch === 'd') { if (plugins[this.marketplacePluginSelected]) this.marketplacePluginDetail = true; return 'stay' }
     }
+
     if (ch === 'up' || ch === 'k') { this.selected = Math.max(0, this.selected - 1); return 'stay' }
     if (ch === 'down' || ch === 'j') { this.selected = Math.min(Math.max(0, this.rows().length - 1), this.selected + 1); return 'stay' }
     if (ch === 'pageup') {
@@ -567,10 +1065,11 @@ export class PluginManagerController {
     }
     if (ch === 'home') { this.selected = 0; return 'stay' }
     if (ch === 'end') { this.selected = Math.max(0, this.rows().length - 1); return 'stay' }
-    if (ch === 'r' && !(this.mode === 'marketplaces' && this.view === 'detail')) { await this.refresh(); return 'stay' }
+    if (ch === 'r' && this.view === 'list') { await this.refresh(); return 'stay' }
 
     if (ch === 'enter') {
       if (this.view === 'list') {
+        if (!this.rows().length) return 'stay'
         this.view = 'detail'
         if (this.mode === 'marketplaces') this.marketplacePluginSelected = 0
         if (this.mode === 'skills') {
@@ -581,6 +1080,7 @@ export class PluginManagerController {
             finally { this.busy = false }
           }
         }
+        return 'stay'
       }
       if (this.view === 'detail' && this.mode === 'marketplaces' && this.marketplacePluginDetail) {
         const marketplace = this.currentMarketplace()
@@ -588,7 +1088,7 @@ export class PluginManagerController {
         if (marketplace && entry) {
           const installed = this.snapshot.plugins.find(p => p.id === `${entry.name}@${marketplace.name}`)
           if (installed?.status !== 'installed') {
-            this.trustTarget = { marketplace: marketplace.name, plugin: entry.name, action: 'install' }
+            this.trustTarget = { kind: 'plugin', marketplace: marketplace.name, plugin: entry.name, action: 'install' }
             this.view = 'confirm-trust'
           } else this.setMessage(`${entry.name} is already installed.`, 'warn')
         }
@@ -608,8 +1108,8 @@ export class PluginManagerController {
           await this.refresh(successMessage)
         } catch (error) { this.setMessage(error instanceof Error ? error.message : String(error), 'error') }
       } else if (ch === 'd' && this.view === 'list') { this.view = 'detail' }
-      else if (ch === 'u' && this.view === 'detail') { this.trustTarget = { marketplace: plugin.marketplace, plugin: plugin.plugin, action: 'update' }; this.view = 'confirm-trust' }
-      else if (ch === 'x' && this.view === 'detail') { this.removeTarget = { marketplace: plugin.marketplace, plugin: plugin.plugin }; this.view = 'confirm-remove' }
+      else if (ch === 'u' && this.view === 'detail') { this.trustTarget = { kind: 'plugin', marketplace: plugin.marketplace, plugin: plugin.plugin, action: 'update' }; this.view = 'confirm-trust' }
+      else if (ch === 'x' && this.view === 'detail') { this.removeTarget = { kind: 'plugin', marketplace: plugin.marketplace, plugin: plugin.plugin }; this.view = 'confirm-remove' }
       return 'stay'
     }
 
@@ -621,13 +1121,55 @@ export class PluginManagerController {
         if (!entry) { this.setMessage('No plugins available in this marketplace.', 'warn'); return 'stay' }
         const installed = this.snapshot.plugins.find(p => p.id === `${entry.name}@${marketplace.name}`)
         if (installed?.status === 'installed') { this.setMessage(`${entry.name} is already installed.`, 'warn'); return 'stay' }
-        this.trustTarget = { marketplace: marketplace.name, plugin: entry.name, action: 'install' }; this.view = 'confirm-trust'
-      } else if (this.view === 'detail' && ch === 'd') { this.removeTarget = { marketplace: marketplace.name, plugin: '', marketplaceRemove: true }; this.view = 'confirm-remove' }
+        this.trustTarget = { kind: 'plugin', marketplace: marketplace.name, plugin: entry.name, action: 'install' }; this.view = 'confirm-trust'
+      } else if (this.view === 'detail' && ch === 'd') { this.removeTarget = { kind: 'marketplace', marketplace: marketplace.name }; this.view = 'confirm-remove' }
       else if (this.view === 'detail' && ch === 'r') {
         this.busy = true
-        try { await this.callbacks.refreshMarketplace(marketplace.name); this.setMessage(`Refreshed ${marketplace.name}`); await this.refresh() }
+        try { await this.callbacks.refreshMarketplace(marketplace.name); await this.refresh(`Refreshed ${marketplace.name}`) }
         catch (error) { this.setMessage(error instanceof Error ? error.message : String(error), 'error') }
         finally { this.busy = false }
+      }
+      return 'stay'
+    }
+
+    if (this.mode === 'discover') {
+      const item = this.filteredDiscover()[this.selected]
+      if (!item) return 'stay'
+      if (ch === 'i') {
+        await this.triggerDiscoverInstall(item)
+      }
+      return 'stay'
+    }
+
+    if (this.mode === 'mcp') {
+      const server = this.filteredMcp()[this.selected]
+      if (!server) return 'stay'
+      if (ch === 'e' || ch === ' ') {
+        if (!this.callbacks.toggleMcp) { this.setMessage('MCP toggle is unavailable in this mode.', 'warn'); return 'stay' }
+        const isConnected = server.state === 'connected' || server.state === 'ready'
+        this.busy = true
+        try {
+          const res = await this.callbacks.toggleMcp(server.name, !isConnected)
+          await this.refresh(res.message || `${isConnected ? 'Disconnected' : 'Connected'} ${server.name}`)
+        } catch (error) {
+          this.setMessage(error instanceof Error ? error.message : String(error), 'error')
+        } finally {
+          this.busy = false
+        }
+      } else if (this.view === 'detail' && ch === 'r') {
+        if (!this.callbacks.reconnectMcp) { this.setMessage('MCP reconnect is unavailable.', 'warn'); return 'stay' }
+        this.busy = true
+        try {
+          const res = await this.callbacks.reconnectMcp(server.name)
+          await this.refresh(res.message || `Reconnected ${server.name}`)
+        } catch (error) {
+          this.setMessage(error instanceof Error ? error.message : String(error), 'error')
+        } finally {
+          this.busy = false
+        }
+      } else if (this.view === 'detail' && ch === 'x') {
+        this.removeTarget = { kind: 'mcp', mcpName: server.name }
+        this.view = 'confirm-remove'
       }
       return 'stay'
     }

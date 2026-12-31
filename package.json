@@ -34,7 +34,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test --test-concurrency=1 tests/agent/phase16d4-redundant-search.test.mjs tests/context/phase16d4-search-preflight.test.mjs tests/context/phase16d3-evidence-fusion.test.mjs tests/context/phase16d1-content-hash-graph.test.mjs tests/context/phase16d2-language-analysis.test.mjs tests/*.test.mjs tests/agent/phase16b2-web-orchestration.test.mjs tests/mcp/*.test.mjs tests/lsp/*.test.mjs",
+    "test": "node --test --test-concurrency=1 tests/agent/phase16d4-redundant-search.test.mjs tests/context/phase16d4-search-preflight.test.mjs tests/context/phase16d3-evidence-fusion.test.mjs tests/context/phase16d1-content-hash-graph.test.mjs tests/context/phase16d2-language-analysis.test.mjs tests/*.test.mjs tests/agent/phase16b2-web-orchestration.test.mjs tests/mcp/*.test.mjs tests/lsp/*.test.mjs tests/providers/phase14j-catalog-and-fallback.test.mjs tests/server/phase14f-multiclient-convergence.test.mjs tests/context/phase14h-scaling-and-stress.test.mjs tests/context/phase16e-project-knowledge.test.mjs tests/server/phase16e-knowledge-http-and-web.test.mjs",
     "check": "npm run build && npm test",
     "clean": "rm -rf dist",
     "release:build": "node scripts/release.mjs",

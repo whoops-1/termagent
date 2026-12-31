@@ -260,7 +260,7 @@ function errorStatus(error: unknown) {
   const message = error instanceof Error ? error.message : String(error)
   if (/^Session is busy:|^Provider command authentication is already running/.test(message)) return 409
   if (/^Task scope conflict:|^Task .* is (already|no longer)|^Queued prompt .* (is currently|cannot|no longer)/.test(message)) return 409
-  if (/^Session not found$|^Task not found$|^Unknown provider credential:|^Unknown provider profile:|^Provider OAuth attempt not found|^Provider device-code attempt not found|^Provider command authentication attempt not found|^Provider model discovery profile|^Device not found or expired/.test(message)) return 404
+  if (/^Session not found$|^Task not found$|^Knowledge record not found:|Schedule not found:|^Knowledge backup not found:|^Unknown provider credential:|^Unknown provider profile:|^Provider OAuth attempt not found|^Provider device-code attempt not found|^Provider command authentication attempt not found|^Provider model discovery profile|^Device not found or expired/.test(message)) return 404
   if (/Pairing temporarily rate limited|Provider scope approval rate limited|^Too many provider command authentication attempts/.test(message)) return 429
   if (/Invalid or expired pairing code|Invalid provider scope approval code|Provider scope approval is missing or expired/.test(message)) return 401
   if (/Device pairing limit reached/.test(message)) return 409
@@ -268,7 +268,7 @@ function errorStatus(error: unknown) {
   if (/^Google Vertex request (?:timed out|could not reach the configured regional endpoint)|^Google Vertex response exceeded|^Provider model discovery (?:failed with HTTP \d{3}|could not reach the configured endpoint|endpoint returned a redirect, which is not allowed)|^Provider model catalog response|^Provider model discovery could not be completed/.test(message)) return 502
   if (/Request origin rejected|Insufficient device scope/.test(message)) return 403
   if (/Provider credential requires|Provider API key must|Credential label must|Credential expiry must|Credential account reference is invalid|Invalid credential audit actor|Provider credential store is malformed|Credential account belongs to a different provider identity|Credential account is expired or revoked|Provider name must|Model is required|Base URL is required|Base URL must|Base URL cannot|Model must be|Base URL must be 2,048|Authentication method .* is not supported|Authentication method .* is not implemented|API-key authentication requires|Environment authentication requires|Unknown provider descriptor|Unknown provider adapter|OAuth authentication requires|OAuth mode cannot include|Connect an OAuth account before changing|OAuth provider profile has no connected account|Device-code provider profile has no connected account|Command-auth provider profile has no connected account|Provider descriptor .* commandAuth|Command authentication requires|Command-auth mode cannot include|command-auth mode cannot include|Provider profile must be saved with command authentication|Provider profile references unknown descriptor|Command-auth provider profile has no connected account|Provider descriptor .* OAuth|Provider descriptor .* device-code|device-code authentication requires|device-code mode cannot include|Connect a device-code account|Provider descriptor .* requires an OAuth|Provider adapter .* does not support provider-native model discovery|Google Cloud project ID|Google Vertex location|Google Vertex requires a project ID|Google Vertex requires|Google Vertex .* must|Google Vertex .* invalid|Publisher model|Embedding text|outputDimensionality|taskType|sampleCount|seed must|autoTruncate|aspectRatio|personGeneration|safetySetting|addWatermark|enhancePrompt|endpointId|deployedModelId|Publisher model must belong|repeated pagination token|valid resource in the configured Vertex project|configured Vertex location|deployedModel.model|Endpoint displayName|trainingDatasetUri|validationDatasetUri|baseModel|operation must belong|IAM resource|permissions must|model ID is invalid|Image prompt|Deterministic seed|image format|image bytes|prediction count|Tuning job requires|Unknown generated|Provider model discovery requires|Provider model discovery base URL|redirect URL|authorization redirect|different sign-in|ambiguous authorization result|valid authorization code|no longer pending/.test(message)) return 400
-  if (/invalid-protocol|expected-sequence-mismatch|expected-revision-mismatch|Request body exceeds|Invalid JSON|JSON body|Invalid durable event cursor|Cursor .* ahead/.test(message)) return 400
+  if (/invalid-protocol|expected-sequence-mismatch|Knowledge |Invalid knowledge |Refusing to persist durable knowledge|Refusing to import non-durable knowledge|Repository-derived facts cannot be saved|Unsupported knowledge export format|Cannot re-verify invalidated knowledge|Cannot verify know_|appears to contain a secret|expected-revision-mismatch|Request body exceeds|Invalid JSON|JSON body|Invalid durable event cursor|Invalid cron|Invalid IANA timezone|Recurring interval must be|Schedule trigger produces|Restricted script-only automation|Recursive scheduling blocked|Webhook secret must be|Telegram polling ingress is disabled|Telegram bot token is not configured|Cursor .* ahead/.test(message)) return 400
   return 500
 }
 
@@ -420,6 +420,7 @@ async function streamSessionEvents(runtime: Runtime, api: ReturnType<typeof crea
     }
 
     await replay()
+    let lastReplayAt = Date.now()
     while (!closed) {
       // The event bus is an in-process wakeup optimization, not durable truth.
       // Polling the append-only sequence also observes writes from detached task
@@ -453,7 +454,12 @@ async function streamSessionEvents(runtime: Runtime, api: ReturnType<typeof crea
         if (!(await writeSse(res, 'live', live))) break
       }
       if (closed) break
-      await replay()
+      const durableDirty = subscription?.consumeDurableDirty() ?? true
+      const now = Date.now()
+      if (durableDirty || buffered.events.length === 0 || now - lastReplayAt >= SSE_DURABLE_POLL_MS) {
+        await replay()
+        lastReplayAt = Date.now()
+      }
     }
   } catch (error) {
     if (!closed) {
@@ -886,11 +892,11 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
 
         if (method === 'POST' && tail.length === 0) {
           const body = await readBody(req)
-          const forbidden = ['apiKey', 'headers', 'extra', 'credentialRef', 'accountId']
+          const forbidden = ['apiKey', 'extra', 'credentialRef', 'accountId']
           if (forbidden.some(key => Object.prototype.hasOwnProperty.call(body, key))) {
             return json(res, 400, { error: 'Profile writes accept metadata only. Create or select a credential account separately.' })
           }
-          const allowed = new Set(['name', 'provider', 'model', 'baseUrl', 'apiKeyEnv', 'authMethod', 'descriptorId', 'adapterId', 'providerId', 'vendorId', 'gatewayId', 'awsProfile', 'vertexProject', 'vertexLocation', 'existingName'])
+          const allowed = new Set(['name', 'provider', 'model', 'baseUrl', 'apiKeyEnv', 'authMethod', 'descriptorId', 'adapterId', 'providerId', 'vendorId', 'gatewayId', 'awsProfile', 'vertexProject', 'vertexLocation', 'existingName', 'headers'])
           if (Object.keys(body).some(key => !allowed.has(key))) return json(res, 400, { error: 'Unknown provider profile field' })
           for (const key of ['name', 'provider', 'model', 'baseUrl']) {
             if (typeof body[key] !== 'string' || !(body[key] as string).trim()) return json(res, 400, { error: `${key} is required` })
@@ -901,6 +907,15 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
           if (body.awsProfile !== undefined && body.awsProfile !== null && typeof body.awsProfile !== 'string') return json(res, 400, { error: 'awsProfile must be a string or null' })
           if (body.vertexProject !== undefined && body.vertexProject !== null && typeof body.vertexProject !== 'string') return json(res, 400, { error: 'vertexProject must be a string or null' })
           if (body.vertexLocation !== undefined && body.vertexLocation !== null && typeof body.vertexLocation !== 'string') return json(res, 400, { error: 'vertexLocation must be a string or null' })
+          let headers: Record<string, string> | undefined
+          if (body.headers !== undefined) {
+            if (!body.headers || typeof body.headers !== 'object' || Array.isArray(body.headers)) return json(res, 400, { error: 'headers must be an object of string values' })
+            headers = {}
+            for (const [k, v] of Object.entries(body.headers as Record<string, unknown>)) {
+              if (typeof v !== 'string') return json(res, 400, { error: `header ${k} must be a string` })
+              headers[k] = v
+            }
+          }
           const draft = {
             name: body.name as string,
             provider: body.provider as string,
@@ -916,6 +931,7 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
             ...(body.awsProfile === null ? { awsProfile: null } : typeof body.awsProfile === 'string' ? { awsProfile: body.awsProfile } : {}),
             ...(body.vertexProject === null ? { vertexProject: null } : typeof body.vertexProject === 'string' ? { vertexProject: body.vertexProject } : {}),
             ...(body.vertexLocation === null ? { vertexLocation: null } : typeof body.vertexLocation === 'string' ? { vertexLocation: body.vertexLocation } : {}),
+            ...(headers ? { headers } : {}),
           }
           const result = await api.saveProviderProfile(draft, typeof body.existingName === 'string' ? body.existingName : undefined)
           return json(res, 200, result)
@@ -1029,6 +1045,232 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
       if (method === 'GET' && url.pathname === '/api/v1/models') return json(res, 200, await api.models())
       if (method === 'GET' && url.pathname === '/api/v1/agents') return json(res, 200, await api.agents())
       if (method === 'GET' && url.pathname === '/api/v1/skills') return json(res, 200, await api.skills())
+      if (method === 'GET' && url.pathname === '/api/v1/skills/discover') {
+        const q = url.searchParams.get('q') || ''
+        const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+        return json(res, 200, await api.discoverSkills(q, refresh))
+      }
+      if (method === 'POST' && url.pathname === '/api/v1/skills/install') {
+        if (!requireScope(auth, 'workspace:write')) return json(res, 403, { error: 'Insufficient device scope' })
+        const body = await readBody(req)
+        return json(res, 201, await api.installSkill(body as any))
+      }
+      if (method === 'GET' && url.pathname === '/api/v1/plugins') return json(res, 200, await api.plugins())
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'health') {
+        if (method === 'GET' && parts[3] === 'operational' && parts.length === 4) {
+          return json(res, 200, await api.operationalHealth())
+        }
+        if (method === 'POST' && parts[3] === 'recover' && parts.length === 4) {
+          if (!requireScope(auth, 'workspace:write')) return json(res, 403, { error: 'Insufficient device scope' })
+          return json(res, 200, await api.recoverOperationalState())
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'notifications') {
+        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method === 'GET' && parts.length === 3) {
+          return json(res, 200, await api.listNotifications({
+            status: (url.searchParams.get('status') || undefined) as any,
+            category: (url.searchParams.get('category') || undefined) as any,
+            projectId: url.searchParams.get('projectId') || undefined,
+            sessionId: url.searchParams.get('sessionId') || undefined,
+          }))
+        }
+        if (method === 'POST' && parts.length === 3) {
+          const body = await readBody(req)
+          const resEnq = await api.enqueueNotification({
+            dedupeKey: String(body.dedupeKey ?? ''),
+            category: (body.category || 'owner.message') as any,
+            importance: (body.importance || 'normal') as any,
+            title: String(body.title ?? ''),
+            summary: String(body.summary ?? ''),
+            projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+            taskId: typeof body.taskId === 'string' ? body.taskId : undefined,
+            deepLink: typeof body.deepLink === 'string' ? body.deepLink : undefined,
+          })
+          return json(res, resEnq.action === 'enqueued' ? 201 : 200, resEnq)
+        }
+        if (method === 'GET' && parts[3] === 'preferences' && parts.length === 4) {
+          return json(res, 200, await api.getNotificationPreferences())
+        }
+        if (method === 'PATCH' && parts[3] === 'preferences' && parts.length === 4) {
+          const body = await readBody(req)
+          return json(res, 200, await api.updateNotificationPreferences(body as any))
+        }
+        if (method === 'GET' && parts[3] === 'audit' && parts.length === 4) {
+          const limitRaw = url.searchParams.get('limit')
+          const limit = limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Math.floor(Number(limitRaw)) : 100
+          return json(res, 200, await api.notificationAudit(limit))
+        }
+        if (method === 'POST' && parts[3] === 'recover' && parts.length === 4) {
+          return json(res, 200, await api.recoverOutboxClaims())
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'telegram') {
+        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method === 'GET' && parts[3] === 'status' && parts.length === 4) {
+          return json(res, 200, await api.telegramStatus())
+        }
+        if (method === 'POST' && parts[3] === 'pair' && parts.length === 4) {
+          return json(res, 201, await api.telegramCreatePairing())
+        }
+        if (method === 'POST' && parts[3] === 'revoke' && parts.length === 4) {
+          return json(res, 200, await api.telegramRevoke())
+        }
+        if (method === 'POST' && parts[3] === 'dispatch' && parts.length === 4) {
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          const maxBatch = typeof body.maxBatch === 'number' ? body.maxBatch : 10
+          return json(res, 200, await api.telegramDispatchPending(maxBatch))
+        }
+        if (method === 'POST' && parts[3] === 'poll' && parts.length === 4) {
+          return json(res, 200, await api.telegramPollUpdates())
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'schedules') {
+        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method === 'GET' && parts.length === 3) {
+          return json(res, 200, await api.listSchedules(url.searchParams.get('includeRemoved') === '1'))
+        }
+        if (method === 'POST' && parts.length === 3) {
+          const body = await readBody(req)
+          return json(res, 201, await api.createSchedule(body as any))
+        }
+        if (method === 'POST' && parts[3] === 'admit' && parts.length === 4) {
+          return json(res, 200, await api.admitDueSchedules())
+        }
+        if (method === 'GET' && parts[3] === 'ledger' && parts.length === 4) {
+          const limitRaw = url.searchParams.get('limit')
+          const limit = limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Math.floor(Number(limitRaw)) : 100
+          return json(res, 200, await api.listAutomationLedger(limit))
+        }
+        if (parts.length === 4 && parts[3]) {
+          const id = decodeURIComponent(parts[3])
+          if (method === 'PATCH') {
+            const body = await readBody(req)
+            return json(res, 200, await api.editSchedule(id, body as any))
+          }
+          if (method === 'DELETE') {
+            return json(res, 200, await api.removeSchedule(id))
+          }
+        }
+        if (method === 'POST' && parts.length === 5 && parts[3]) {
+          const id = decodeURIComponent(parts[3])
+          if (parts[4] === 'pause') return json(res, 200, await api.pauseSchedule(id))
+          if (parts[4] === 'resume') return json(res, 200, await api.resumeSchedule(id))
+          if (parts[4] === 'trigger') return json(res, 201, await api.triggerSchedule(id))
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'webhooks' && method === 'POST' && parts.length === 3) {
+        if (!requireScope(auth, 'workspace:write')) return json(res, 403, { error: 'Insufficient device scope' })
+        const body = await readBody(req)
+        return json(res, 201, await api.registerWebhook(body as any))
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'knowledge') {
+        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method === 'GET' && parts.length === 3) {
+          const query = url.searchParams.get('q')?.trim() || ''
+          const kind = url.searchParams.get('kind')?.trim()
+          const tag = url.searchParams.get('tag')?.trim()
+          const includeStale = url.searchParams.get('includeStale') !== '0'
+          const includeInvalidated = url.searchParams.get('includeInvalidated') === '1'
+          const checkDrift = url.searchParams.get('checkDrift') === '1'
+          const limitRaw = url.searchParams.get('limit')
+          const limit = limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Math.floor(Number(limitRaw)) : undefined
+          if (query || tag || checkDrift || limit !== undefined) {
+            return json(res, 200, await api.searchKnowledge({
+              query,
+              kinds: kind ? [kind as any] : undefined,
+              tags: tag ? [tag] : undefined,
+              includeStale,
+              includeInvalidated,
+              checkDrift,
+              limit,
+            }))
+          }
+          return json(res, 200, await api.listKnowledge({
+            kinds: kind ? [kind as any] : undefined,
+            includeStale,
+            includeInvalidated,
+          }))
+        }
+        if (method === 'POST' && parts.length === 3) {
+          const body = await readBody(req)
+          const saved = await api.saveKnowledge({
+            id: typeof body.id === 'string' ? body.id : undefined,
+            origin: typeof body.origin === 'string' ? body.origin as any : undefined,
+            kind: body.kind as any,
+            title: String(body.title ?? ''),
+            content: String(body.content ?? ''),
+            tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+            source: typeof body.source === 'string' ? body.source as any : 'user',
+            author: typeof body.author === 'string' ? body.author : auth.deviceId || 'user',
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+            turnId: typeof body.turnId === 'string' ? body.turnId : undefined,
+            expiresAt: typeof body.expiresAt === 'number' ? body.expiresAt : undefined,
+            fileRefs: Array.isArray(body.fileRefs) ? body.fileRefs.map(String) : undefined,
+          })
+          return json(res, typeof body.id === 'string' && body.id ? 200 : 201, saved)
+        }
+        if (method === 'POST' && parts[3] === 'check' && parts.length === 4) {
+          return json(res, 200, await api.checkKnowledgeInvalidations())
+        }
+        if (method === 'GET' && parts[3] === 'derived' && parts.length === 4) {
+          return json(res, 200, await api.derivedRepoFacts())
+        }
+        if (method === 'GET' && parts[3] === 'export' && parts.length === 4) {
+          const includeInvalidated = url.searchParams.get('includeInvalidated') === '1'
+          return json(res, 200, await api.exportKnowledge({ includeInvalidated }))
+        }
+        if (method === 'POST' && parts[3] === 'import' && parts.length === 4) {
+          const body = await readBody(req)
+          const bundle = body.bundle !== undefined ? body.bundle : body
+          const mode = body.mode === 'replace' ? 'replace' : 'merge'
+          const dryRun = body.dryRun === true
+          return json(res, 200, await api.importKnowledge(bundle, { mode, dryRun, actor: auth.deviceId || 'http' }))
+        }
+        if (method === 'GET' && parts[3] === 'backups' && parts.length === 4) {
+          return json(res, 200, await api.listKnowledgeBackups())
+        }
+        if (method === 'POST' && parts[3] === 'backups' && parts[4] && parts[5] === 'rollback' && parts.length === 6) {
+          return json(res, 200, await api.rollbackKnowledgeImport(decodeURIComponent(parts[4])))
+        }
+        if (parts[3] && !['check', 'derived', 'export', 'import', 'backups'].includes(parts[3])) {
+          const recordId = decodeURIComponent(parts[3])
+          if (method === 'GET' && parts.length === 4) {
+            return json(res, 200, await api.getKnowledge(recordId))
+          }
+          if (method === 'POST' && parts[4] === 'invalidate' && parts.length === 5) {
+            const body = await readBody(req)
+            return json(res, 200, await api.invalidateKnowledge(recordId, {
+              reason: String(body.reason || ''),
+              by: typeof body.by === 'string' ? body.by : auth.deviceId || 'user',
+              supersededBy: typeof body.supersededBy === 'string' ? body.supersededBy : undefined,
+            }))
+          }
+          if (method === 'POST' && parts[4] === 'verify' && parts.length === 5) {
+            const body = await readBody(req)
+            return json(res, 200, await api.verifyKnowledge(recordId, {
+              by: typeof body.by === 'string' ? body.by : auth.deviceId || 'user',
+              refreshFileRefs: body.refreshFileRefs === true,
+            }))
+          }
+        }
+        return json(res, 404, { error: 'Knowledge route not found' })
+      }
       if (method === 'GET' && url.pathname === '/api/v1/tasks') return json(res, 200, { tasks: await api.tasks() })
 
       if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'tasks' && parts[3]) {
@@ -1246,7 +1488,7 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
       return json(res, 404, { error: 'Not found' })
     } catch (error) {
       const status = error instanceof URIError ? 400 : errorStatus(error)
-      return json(res, status, { error: status < 500 ? (error instanceof Error ? error.message : String(error)) : 'Internal server error' })
+      return json(res, status, { error: (status < 500 || status === 502 || status === 504) ? (error instanceof Error ? error.message : String(error)) : 'Internal server error' })
     }
   }
 

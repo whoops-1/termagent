@@ -937,6 +937,16 @@ export class PromptEditor {
         }
         this.applyCompletion(); this.paint(); return null
       }
+      // Claude Code / terminal convention: trailing backslash + Enter inserts a newline
+      const allChars = chars(this.buffer)
+      if (this.cursor > 0 && allChars[this.cursor - 1] === '\\') {
+        this.recordEdit()
+        this.buffer = allChars.slice(0, this.cursor - 1).join('') + '\n' + allChars.slice(this.cursor).join('')
+        this.preferredColumn = this.visualColumn()
+        this.clearCompletion()
+        this.paint()
+        return null
+      }
       const value = this.buffer
       if (!value.trim()) return null
       this.remember(value)
@@ -985,7 +995,7 @@ export class PromptEditor {
     if (seq === '\x1b[1;5D' || seq === '\x1bb') { this.moveWord(-1); return null }
     if (seq === '\x1b[1;5C' || seq === '\x1bf') { this.moveWord(1); return null }
     if (seq === '\x1bd') { this.deleteWordForward(); return null }
-    if (seq === '\x1b\r' || seq === '\x1b[13;2u' || seq === '\x1b[13;3u' || seq === '\x1b[13;5u' || seq === '\x1b[27;2;13~' || seq === '\x1b[27;3;13~' || seq === '\x1b[27;5;13~') { this.insert('\n'); return null }
+    if (seq === '\x1b\r' || seq === '\x1b\n' || seq === '\x1bOM' || seq === '\x1b[13;2u' || seq === '\x1b[13;3u' || seq === '\x1b[13;5u' || seq === '\x1b[13;6u' || seq === '\x1b[27;2;13~' || seq === '\x1b[27;3;13~' || seq === '\x1b[27;5;13~' || seq === '\x1b[27;6;13~') { this.insert('\n'); return null }
     if (seq.length === 1 && isPrintable(seq.codePointAt(0) || 0)) { this.insert(seq); return null }
     if (seq.length > 1 && !seq.startsWith('\x1b')) { this.insert(seq.replace(/\r\n/g, '\n').replace(/\r/g, '\n')); return null }
     return null

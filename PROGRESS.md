@@ -1,3 +1,43 @@
+# 2026-12-30 — Phase 17 daemon HTTP API, TermAgentClient SDK & CLI wiring
+
+Wired all Phase 17 operational health, notification outbox, Telegram owner companion, and scheduled/event-triggered automation capabilities across the daemon HTTP API (`src/server/api.ts`, `src/server/http.ts`), canonical protocol paths (`src/protocol/api.ts`), typed `TermAgentClient` SDK (`src/client/client.ts`), and attached terminal CLI (`src/cli/daemon-client.ts`: `/health`, `/notify`, `/telegram`, `/schedule`). Advertised `'operational-health'`, `'notifications'`, `'telegram-companion'`, and `'automations'` in `/api/v1/info` features, enforced `workspace:write` scope on all mutations, and fixed `TermAgentClient.remove()` to include `content-type: application/json` for CSRF-compliant `DELETE` requests. Verified end-to-end against a live in-process HTTP daemon in `tests/runtime/phase17-daemon-http-sdk.test.mjs` (43/43 focused cross-phase tests passing).
+
+---
+
+# 2026-12-30 — Phase 17E daemon health, watchdog and operational recovery (Phase 17 host completion)
+
+Completed host implementation of **Phase 17E — Daemon health, watchdog and operational recovery** (`src/runtime/health.ts`, `AutomationManager.recoverInterruptedRuns()` in `src/automation/manager.ts`), closing all five Phase 17 workstreams (17A–17E). Added `collectDaemonHealth()` aggregating runtime owner, heartbeat, provider connectivity, scheduler health, outbox backlog, Telegram companion state, and structured `degradedReasons`; `DaemonWatchdog` distinguishing stale internal heartbeats (`WATCHDOG_STALE: 124`) from ordinary Telegram/network outages (`degraded`, `processFailure: false`) while emitting deduplicated `daemon.degraded`/`daemon.recovered` owner notifications; bounded graceful shutdown (`performGracefulShutdown()`) with `SUPERVISOR_EXIT_CODES`; and unified restart recovery (`recoverDaemonAfterRestart()`) reconciling stale outbox claims and interrupted automation runs. Verified abrupt kill, restart, network outage, Telegram 429/5xx, failed delivery, ambiguous timeout, and scheduler restart in `tests/runtime/phase17e-daemon-health-watchdog.test.mjs`. See `docs/research/PHASE17E-OPENCODE-SUPERVISOR-WATCHDOG.md` and `docs/phases/PHASE17E-DAEMON-HEALTH-WATCHDOG.md`.
+
+---
+
+# 2026-12-30 — Phase 17D scheduled and event-triggered automation
+
+Completed host implementation of **Phase 17D — Scheduled and event-triggered automation** (`src/automation/{types,cron,manager,index}.ts`, registered `<stateRoot>/automations` in `src/runtime/state-root.ts`). Added zero-dependency IANA timezone-aware 5-field cron and `at`/`every` scheduling with pause/resume/edit/manual-trigger/remove and missed-slot skipping, fresh bounded agent session execution with selected skill/model policy and durable execution ledger (`ledger.json`), separated trigger/execution/delivery interfaces with a Phase 17B `NotificationOutbox` delivery bridge, verified-isolation-gated script-only mode (`assertValidScriptIsolation()`), authenticated GitHub/HMAC-SHA256 webhook triggers with hash-only secret storage, delivery-ID dedupe, and untrusted prompt framing, plus `RecursiveSchedulingError` and consecutive-failure auto-pause runaway guards. See `docs/research/PHASE17D-OPENCODE-SCHEDULER-AUTOMATION.md` and `docs/phases/PHASE17D-SCHEDULED-EVENT-AUTOMATION.md`.
+
+---
+
+# 2026-12-30 — Phase 17C Telegram owner companion (single-user/private)
+
+Completed host implementation of **Phase 17C — Telegram owner companion** (`src/notifications/telegram.ts`, `src/util/child-env.ts`, registered `<stateRoot>/telegram` in `src/runtime/state-root.ts`). Implemented the daemon-owned TypeScript `TelegramCompanion` adapter (`NotificationDeliveryAdapter`) with 128-bit one-time expiring pairing challenges (SHA-256 hash-only persistence), private-chat-only scope, sliding-window failed-attempt rate limiting, revocation, single ingress mode (`polling` | `webhook` | `none`) with persisted `lastUpdateId`/`processedUpdateIds` cursor/dedupe, HTML formatting capped below Telegram's 4096-char limit, per-chat pacing, HTTP 429 `retry_after` propagation, ambiguous-delivery `unknown` classification, explicit deferral of control/approval commands, and daemon-only bot token scrubbing (`sanitizeDaemonChildEnv()`) across shell, task, plugin, and tool child processes. Verified offline (`tests/notifications/phase17c-telegram-companion.test.mjs`) and live end-to-end against Cloudflare Workers AI (`@cf/qwen/qwen3.8-27b`) + Telegram Bot API (`getMe` and private owner `sendMessage`) with zero credentials persisted. See `docs/research/PHASE17C-OPENCODE-PAIRING-TELEGRAM.md` and `docs/phases/PHASE17C-TELEGRAM-OWNER-COMPANION.md`.
+
+---
+
+# 2026-12-29 — Phase 16F, Phase 17A runtime state architecture, and Phase 17B durable notification outbox
+
+Completed **Phase 16F** (canonical `ProviderResponseFormat`, `ProviderCachePolicy`, `thinkingMode`, `src/providers/cache-policy.ts`, and zero-dependency HTTP cassette recorder/replay `src/providers/recorder.ts`), verified live Cloudflare Workers AI (`@cf/qwen/qwen3.8-27b`) streaming and `json_schema` structured output (catching and fixing the empty `tools: []` HTTP 400 edge case in `src/providers/openai-compatible.ts`), and completed **Phase 17A** (central runtime path resolver `src/runtime/state-root.ts`, opaque project identity index `src/runtime/project-index.ts`, reference-safe lifecycle/GC `src/runtime/lifecycle.ts`, and versioned SHA-256 migration engine `src/runtime/migration.ts`).
+
+Completed host implementation of **Phase 17B — Runtime notification service and durable outbox** (`src/notifications/types.ts`, `src/notifications/redact.ts`, `src/notifications/outbox.ts`, `src/notifications/tool.ts`, registered `<stateRoot>/notifications` as a `DURABLE` domain in `src/runtime/state-root.ts`). Features canonical event-to-intent mapping, boundary secret redaction, minimal metadata-only `audit.jsonl`, exact dedupe and coalescing, preference suppression (category, importance, project/session/task mutes), overnight-aware quiet hours with urgent bypass, sliding-window rate limits, exponential backoff + `Retry-After`, crash-safe stale-claim recovery (`pending` vs post-dispatch `unknown`), delivery error isolation from agent execution, and the policy-gated `notify_owner` tool with no recipient argument. See `docs/research/PHASE17B-OPENCODE-NOTIFICATION-OUTBOX.md` and `docs/phases/PHASE17B-NOTIFICATION-SERVICE-OUTBOX.md`.
+
+---
+
+# 2026-12-29 — Cloudflare Workers AI catalog, transport hardening, and Phase 16E project knowledge
+
+Added **Cloudflare Workers AI** (`cloudflare-workers-ai`) to the built-in provider descriptor catalog (`src/providers/registry.ts`, 28 total descriptors) alongside verified `@cf/...` flagship model metadata (`src/providers/model-metadata.ts`: `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `@cf/qwen/qwen2.5-coder-32b-instruct`, `@cf/deepseek-ai/deepseek-r1-distill-qwen-32b`). Fixed endpoint and transport edge cases: `validateProviderEndpoint()` and `buildOpenAICompatibleChatUrl()` now reject unreplaced template placeholders (`YOUR_ACCOUNT_ID`, `YOUR_RESOURCE`, `{...}`, `<...>`), strip multiple trailing slashes while preserving query strings, and `OpenAICompatibleProvider` now applies validated non-reserved custom `headers` while blocking reserved auth/framing overrides and CRLF injection.
+
+Started and completed the host implementation of **Phase 16E — Memory and project knowledge** (`src/context/knowledge.ts`, `src/tools/knowledge.ts`, wired into `src/tools/builtin.ts` and CLI `/memory` in `src/cli/repl.ts`): workspace-scoped process-locked durable knowledge store, strict separation from live `repo-derived` facts, secret rejection, workspace path/symlink containment, manual/TTL/file-drift invalidation and re-verification, zero-dependency BM25 lexical + optional pluggable `KnowledgeEmbeddingProvider` hybrid retrieval with graceful degradation, and checksum-verified inspectable import/export with automatic pre-import backups and atomic rollback. Extended Phase 16E across the daemon HTTP API (`/api/v1/knowledge*`, `workspace:read`/`workspace:write` scoped), `TermAgentClient` SDK, attached terminal `/memory` commands (`src/cli/daemon-client.ts`), and Web View (`#memoryBtn`, `/memory` slash command, search/create/drift-check/re-verify/invalidate/repo-derived/export/import/rollback sheets). See `docs/phases/PHASE16E-PROJECT-KNOWLEDGE.md`.
+
+---
+
 # 2026-12-06 — Phase 16D.1–16D.4 repository intelligence completion
 
 Completed the selected Phase 16D host implementation across four increments. D1 adds SHA-256 content identity, reusable bounded analysis artifacts, persisted dependency/reference edges and incremental invalidation whose output is checked against a clean rebuild. D2 broadens structural language analysis and import resolution across Go, Rust, Java, C/C++, C#, Kotlin, PHP, Ruby and Swift, with Vue/Svelte script fallbacks. D3 fuses lexical, structural, already-observed LSP, fresh prior-session and dependency-graph evidence through the existing retrieval pipeline. D4 adds an Agent-run-local pre-execution page gate for equivalent `grep`, `glob` and `repo_map` operations, with in-flight reservations, safe pagination, truncation-aware retries and invalidation after successful mutation/provider-hosted work. It reuses the existing file-read cache, exploration state and no-progress guard; no second read cache, durable search store or production dependency was introduced.
@@ -2111,3 +2151,68 @@ Search suppression is deliberately not serialized. Restored checkpoint search ob
 Upstream research: OpenClaude's `doomLoop.ts` and `toolExecution.ts` at pinned revision `8e33fdbec59106e28fac668a595de96f57bced6f` provide full-input exact-call hashing, per-agent state and a pre-execution block. OpenCode's `grep.ts`, `glob.ts`, `ripgrep.ts` and `tool/search.ts` at pinned revision `8688d2f7d4b706852ffb888705b3fc06b4aed8a1` provide bounded search and explicit truncation/continuation contracts. Neither supplied TermAgent's freshness-aware, checkpointed exploration/read coverage; the implementation composes these upstream patterns with the existing TermAgent state and invalidation boundaries. See `docs/research/PHASE16D4-OPENCODE-OPENCLAUDE-EXPLORATION-DEDUPE-ADAPTATION-2026-12-06.md` and `docs/phases/PHASE16D4-EXPLORATION-AWARE-REDUNDANT-OPERATION-PREVENTION-2026-12-06.md`.
 
 Verification after the final code changes: `npm run build` PASS; 16D.4 context/Agent regressions **14/14 PASS**; read-gate, semantic evidence, no-progress intervention and 16D.4 regressions **35/35 PASS**; combined Phase 16D.1–16D.4, Phase 16A.5 LSP retrieval, 13N-A/B/C/D read/evidence/guidance/verification, 13M-P4 and Phase 9 context-performance gate **98/98 PASS**; Phase 14H context continuity/replay **31/31 PASS**, including the existing 10,000-module repository-map fixture. The configured full repository `npm test` command was attempted with a 600-second process limit and exceeded it after printing 106 passing test results, with no test failure reported before termination; it is not claimed as a full-suite pass. The final ZIP was extracted to a fresh directory, rebuilt and distribution-verified; its rebuilt `dist/` matched all 388/388 packaged files byte-for-byte. The initial clean-extraction focused compatibility gate passed 119/119. On the final ZIP revision, the 16D.4 tests passed 14/14 and the 14H continuity/session-replay/controlled-replay files passed separately 31/31; a repeat combined 119-test invocation reached 116 passing results before its 300-second command limit, with no failure reported. Physical Termux/Android and larger real-world filesystem acceptance remain open.
+
+## 2026-12-30 — Phase 14 Host Completion (14F/14H/14I/14J)
+
+Completed the remaining host-side Phase 14 implementation and verification work across provider error classification, error-class-based fallback, the 27-descriptor hosted vendor/gateway catalog, `validateProviderEndpoint()`, verified per-model capability/limit metadata with provenance (`src/providers/model-metadata.ts`, `src/context/model-limits.ts`), secret-free `providerDiagnostics` and `lockDiagnostics` on `GET /api/v1/status` and `/doctor`, and `/provider [list|use|remove|status|test]` + `/status` parity across standalone and daemon-attached terminal clients.
+
+- Added `tests/providers/phase14j-catalog-and-fallback.test.mjs`, `tests/server/phase14f-multiclient-convergence.test.mjs` (live 2-browser + attached-terminal E2E), and `tests/context/phase14h-scaling-and-stress.test.mjs` (8K–1M scaling, multimodal accounting, >80-message compaction atomicity).
+- Verified: `npm run build` PASS, `node scripts/verify-dist.mjs` PASS, Web View JS syntax check PASS, `npm pack --dry-run` PASS (407 files, 840.0 kB), complete Phase 14A–14J suite **524/524 PASS**, full repository suite **1,422/1,444 PASS** (0 Phase 14 failures; 22 pre-existing unrelated Phase 12/13/16 failures recorded honestly).
+- Report: `docs/phases/PHASE14-COMPLETION-REPORT.md`. Physical Android/Termux/Brave/Chrome and live cloud-provider acceptance remain external device/network gates.
+
+## 2026-12-30 — OpenCode Audit & Gap Closure + Phase 16F Advanced Provider Protocol Maturity
+
+- Audited TermAgent against upstream OpenCode commit `c7a2d9181997052aef8c5dfd0aedd42fed728f37` (`docs/research/PHASE16F-OPENCODE-GAP-ANALYSIS-AND-PROTOCOL-MATURITY.md`).
+- **OpenCode Gaps Closed:**
+  - Added `cloudflare-ai-gateway` descriptor (29 built-in descriptors), `resolveCloudflareEndpoint()` (`CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_GATEWAY_ID`), and `resolveCloudflareApiKey()` (`CLOUDFLARE_API_KEY` > `CLOUDFLARE_WORKERS_AI_TOKEN` > `CLOUDFLARE_API_TOKEN`) in `src/providers/registry.ts`.
+  - Added `isCertificateFailure()`, `'certificate'` and `'content_filter'` categories, and `x-should-retry` header handling in `src/providers/errors.ts`.
+  - Applied `applySafeCustomHeaders()` consistently to `anthropic.ts` and `gemini.ts` alongside `openai-compatible.ts`.
+  - Added `dedupeByTitle`, `truncateKnowledgeText()`, and `formatKnowledgeContext()` in `src/context/knowledge.ts`.
+- **Phase 16F Implemented (`docs/phases/PHASE16F-ADVANCED-PROVIDER-PROTOCOL-MATURITY.md`):**
+  - Added canonical `ProviderResponseFormat`, `ProviderCachePolicy`, `ProviderThinkingMode`, `thinkingBudgetTokens` (`src/providers/types.ts`, `src/providers/cache-policy.ts`) lowered across OpenAI-compatible, Anthropic, Gemini, and Bedrock Converse adapters, including `fitThinkingBudget()` and strict 4-breakpoint cache planning.
+  - Added zero-dependency deterministic HTTP cassette recorder/replay (`src/providers/recorder.ts`, `termagent-http-cassette-v1`) with secret redaction and field-level `requestDiff()`.
+  - Verified: `npm run build`, `node scripts/verify-dist.mjs`, `node --check web/app/app.js`, and 9-file Phase 14/16E/16F conformance suite **93/93 PASS**.
+
+## 2026-12-30 — Phase 17A Runtime-State Architecture & Live Cloudflare Workers AI Verification
+
+- **Live External Provider Verification (Cloudflare Workers AI `@cf/qwen/qwen3.8-27b`)**:
+  - Caught and fixed a real production bug in `src/providers/openai-compatible.ts`: omitted empty `tools: []` from request bodies (Cloudflare Workers AI rejects empty `tools` arrays with HTTP 400).
+  - Verified live streaming + reasoning + usage and live Phase 16F `json_schema` structured output against `@cf/qwen/qwen3.8-27b` with `cf-aig-gateway-id: default`; added `@cf/qwen/qwen3.8-27b` to `src/providers/model-metadata.ts` (no credentials stored anywhere in repo).
+- **Phase 17A Implemented (`docs/phases/PHASE17A-RUNTIME-STATE-ARCHITECTURE.md`, `docs/research/PHASE17A-OPENCODE-RUNTIME-STATE-ARCHITECTURE.md`)**:
+  - `src/runtime/state-root.ts`: central path resolver (`TERMAGENT_STATE_ROOT`, default `~/.termagent`), explicit state classes, opaque snapshot marking, and safe trace-export path isolation outside `provider-traces/`.
+  - `src/runtime/project-index.ts`: lock-safe opaque `proj_<16-hex>` project/session/task index with symlink canonicalization, filesystem-only VCS root discovery, and legacy flat-session indexing.
+  - `src/runtime/lifecycle.ts`: dry-run/live retention sweep protecting referenced `tool-output://` artifacts, live tasks, and opaque `snapshots/<sessionId>/` repositories.
+  - `src/runtime/migration.ts`: versioned SHA-256 manifest migration engine with dry-run, copy-before-verify, resumability, post-migration audit, and full rollback.
+
+## 2026-12-30 — Phase 17 CLI Dogfooding Hardening Pass
+- Fixed first-run startup crash when no `config.json` or `TERMAGENT_MODEL` is set (`src/providers/router.ts`).
+- Added `/provider add` CLI command with descriptor defaults, Cloudflare `--account-id` helper, and validated non-secret `--header` support across CLI, `ProviderProfileDraft`, and `POST /api/v1/providers` (`src/cli/provider-add-parser.ts`, `src/cli/daemon-client.ts`, `src/cli/repl.ts`, `src/providers/manager.ts`, `src/server/http.ts`).
+- Fixed `--doctor` adapter check to resolve active provider profiles and normalize legacy `'openai'` to `'openai-compatible'` (`src/doctor.ts`).
+- Fixed `/health` daemon owner lookup (`runtime.getDaemonInfo?.() ?? runtime.daemonInfo?.()` in `src/server/api.ts`).
+- Unified `TERMAGENT_STATE_ROOT` across legacy stores (`config`, `providers`, `credentials`, `sessions`, `tasks`, `daemons`, `devices`, `drafts`, `repomap-cache`, `tool-output`, `lsp-state`, `migrations`).
+- Added interactive pairing-code retry in `src/cli/daemon-client.ts` and wired `/telegram poll` (`TermAgentClient.telegramPoll()`).
+- Throttled `TerminalUI.appendReasoning()` redraws (`200ms` collapsed / `80ms` expanded) to eliminate terminal output flooding (`src/cli/ui.ts`).
+- Fixed `driftPercent` telemetry to compare measured input tokens against full `estimateRequestTokens` (`src/agent/agent.ts`, `src/providers/types.ts`).
+- Added `tests/runtime/phase17-cli-hardening.test.mjs` and verified 24/24 Phase 17 + hardening tests + live zero-config E2E CLI flow.
+
+## 2026-12-30 — OpenCode-Style `/provider` UI & Direct `/models` Catalogue
+- Recorded OpenCode `c7a2d918` TUI research in `docs/research/OPENCODE-PROVIDER-AND-MODEL-TUI-UX.md`.
+- Added `src/cli/provider-model-picker.ts` with categorized provider picker items (`Connected`, `Popular`, `Other providers`), alias search (`claude`, `cf`, `gem`, `gpt`, etc.), Cloudflare Account ID URL expansion, optional headers parsing, and live+catalog model catalogue merging.
+- Rewrote `TerminalUI` `/provider` dialog (`src/cli/ui.ts`) into an OpenCode-style searchable modal framed with `renderDialogFrame` (instant type-to-filter, `Enter` to activate or connect, `Ctrl+E` edit, `Ctrl+D` remove, optional `Headers` field), wired in both standalone REPL (`src/cli/repl.ts`) and attached daemon mode (`src/cli/daemon-client.ts`).
+- Added `TerminalUI.openModelPicker()` and wired `/models` in both `src/cli/repl.ts` and `src/cli/daemon-client.ts` to open the active provider's searchable model catalogue directly (merging live discovery + `models.dev` catalog with `Enter` to switch and `Ctrl+R` to refresh), while preserving `/models discover` and `/models catalog`.
+- Verified with `tests/cli/provider-model-picker.test.mjs` (27/27 PASS with Phase 17 suite) and interactive PTY smoke test.
+
+
+## Unified Extensions Hub (/plugins + Marketplace + Skills + Discover + MCP)
+- Documented OpenCode & OpenClaude extensions UX research in `docs/research/OPENCODE-EXTENSIONS-HUB-UX.md`.
+- Created `src/cli/tui/extensions-hub.ts` with 12 installable curated popular skills (`SKILL.md` pure skills, zero plugin permissions) and shared snapshot/callback builders for both standalone REPL and daemon client.
+- Upgraded `src/cli/tui/plugin-manager.ts` and `src/cli/ui.ts` into a 5-tab Unified Extensions Hub (`1 Plugins · 2 Marketplaces · 3 Skills · 4 Discover · 5 MCP`) with `Tab`/`Shift+Tab`/`←`/`→`/`1-5` navigation, live `/` filtering, one-key popular skill install, and OpenCode-style MCP status badges + inline toggle.
+- Wired `/plugins`, `/marketplace`, `/skills`, and interactive `/mcp` into both `src/cli/repl.ts` and `src/cli/daemon-client.ts`.
+- Captured pixel-rendered terminal screenshots at `100×30` and `80×24`, catching and fixing 5 real UI bugs: `renderDialogFrame` right-border 2-column misalignment (`src/design-system/surfaces.ts`), 80-col tab bar clipping, jagged status/source column alignment, stale search bar in detail views, and header/list visual separation.
+- Verified with `npm run build`, `node scripts/verify-dist.mjs`, and 23/23 passing tests (`tests/plugin-manager-phase6.test.mjs`, `tests/cli/extensions-hub.test.mjs`, `tests/cli/provider-model-picker.test.mjs`).
+
+### Live skills.sh Integration in Discover Tab
+- Added `src/skills/skills-sh.ts` to fetch the real `skills.sh` catalog (`https://skills.sh/api/search` zero-config or `/api/v1/skills` when `SKILLS_SH_TOKEN` / `VERCEL_OIDC_TOKEN` is set), cache for 30 minutes with offline fallback, filter out known malicious `surge.sh` / throwaway `*-kit` sources, and install pure `SKILL.md` files only (ignoring bundled scripts/`node_modules`).
+- Wired live `skills.sh` search (`/` + `Enter`) and trust-confirmed `SKILL.md` installation (`i` -> `y`) into the `Discover` tab (`src/cli/tui/extensions-hub.ts`, `src/cli/tui/plugin-manager.ts`).
+- Verified live against `skills.sh` (60 live skills loaded, real `find-skills` `SKILL.md` downloaded & installed) and 24/24 unit tests passing.
+- **Full Skill-Folder Shallow Clone (`src/skills/skills-sh.ts`)**: Upgraded `installSkillsShSkill` to shallow-clone the source GitHub repo (`git clone --depth 1 --single-branch`, `GIT_TERMINAL_PROMPT=0`), locate the exact skill directory (supporting standard layouts + frontmatter `name:` matching), and safely copy the entire skill folder (`SKILL.md`, `references/`, `rules/`, `scripts/`, `examples/`, `assets/`) while skipping `.git/`, `node_modules/`, and escaping symlinks. Verified live on `vercel-labs/agent-skills` (`vercel-react-best-practices` — 76 files including `rules/`) and 25/25 unit tests passing.

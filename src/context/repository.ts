@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
@@ -104,7 +105,7 @@ async function gitStatus(root:string):Promise<string[]> {
 
 function cachePath(root:string):string {
   const digest=crypto.createHash('sha256').update(path.resolve(root)).digest('hex').slice(0,40)
-  return path.join(process.env.HOME||process.cwd(),'.termagent','repomap-cache',`${digest}.json`)
+  return path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || process.cwd() }),'repomap-cache',`${digest}.json`)
 }
 
 async function readCache(file:string):Promise<CachePayload|undefined>{

@@ -1,7 +1,8 @@
->_ TermAgent v1.18.0                                                            
+┃ ■ Open the command picker.                                            v1.19.0 
                                                                                 
-│  You                                                                          
-│  Open the command picker.                                                     
+┃  Open the command picker.                                                     
+┃                                                                               
+                                                                               ▲
 ╭─ Command palette ────────────────────────────────────────╮                    
 │ Type to search                                                                
 │ ────────────────────────────────────────────────────────                      
@@ -16,9 +17,8 @@
 │   ↑ more  8-15 of 15                                     │                    
 │ ↑↓ select · Enter run · Esc close                                             
 ╰──────────────────────────────────────────────────────────╯                    
-╭─ ● Ready  provider/mock  ctx 0/128k──────────────────────────────────────────╮
-│                                                                            │  
-│ Build · mock provider Tip: ↑↓ history · Ctrl+P commands · ↵ send│             
-╰──────────────────────────────────────────────────────────────────────────────╯
-esc                                         ↑↓ select   Enter choose   Esc close
-/workspace/project                                                              
+────────────────────────────────────────────────────────────────────────────────
+┃ ❯   Ask TermAgent anything…  (/ commands · \↵ newline)                        
+┃ Build  mock provider                                                          
+────────────────────────────────────────────────────────────────────────────────
+ /workspace/project                            ↑↓ select   ↵ choose   esc close 

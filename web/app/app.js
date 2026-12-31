@@ -39,7 +39,7 @@ const state = {
   status: null, pendingPrompt: '', liveStreamId: '',
   promptAttachments: [],
   localRunning: false, runHasState: false, runState: 'idle', runStartedAt: 0,
-  runEndedAt: 0, runLabel: 'Working', runPhase: '', mode: 'Build',
+  runEndedAt: 0, runLabel: 'Working', runPhase: '', runError: '', sheetKind: '', mode: 'Build',
   focus: localStore.get('termagent:webview:focus', '0') === '1',
   theme: localStore.get('termagent:theme', 'dark'),
   refreshTimer: null, busyRefresh: false, refreshEpoch: 0, toastTimer: null, tickTimer: null,
@@ -107,28 +107,32 @@ function stopCommandAuthPolling(cancel = true) {
   state.commandAuthAttemptId = '';
   if (cancel && attemptId && state.client) void state.client.cancelProviderCommandAuth(attemptId).catch(() => undefined);
 }
-function openSheet(title, html) {
+function openSheet(title, html, opts = {}) {
   stopSubagentPolling();
   stopDeviceCodePolling();
   stopCommandAuthPolling();
   returnFocus = document.activeElement;
+  state.sheetKind = opts.kind || '';
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = html;
+  sheet.classList.toggle('is-centered', Boolean(opts.centered));
+  sheetScrim.classList.toggle('is-modal', Boolean(opts.centered));
   sheet.classList.add('is-open');
   sheet.setAttribute('aria-hidden', 'false');
   sheetScrim.classList.add('is-on');
   $('#moreBtn')?.setAttribute('aria-expanded', 'true');
-  $('#sheetClose').focus({ preventScroll: true });
+  sheet.focus({ preventScroll: true });
 }
 function closeSheet() {
   stopSubagentPolling();
   stopDeviceCodePolling();
   stopCommandAuthPolling();
+  state.sheetKind = '';
   if (!sheet.classList.contains('is-open')) return;
-  sheet.classList.remove('is-open');
+  sheet.classList.remove('is-open', 'is-centered');
   sheet.setAttribute('aria-hidden', 'true');
-sheet.tabIndex = -1;
-  sheetScrim.classList.remove('is-on');
+  sheet.tabIndex = -1;
+  sheetScrim.classList.remove('is-on', 'is-modal');
   $('#moreBtn')?.setAttribute('aria-expanded', 'false');
   returnFocus?.focus?.({ preventScroll: true });
 }
@@ -196,6 +200,12 @@ function setClient(token = '') {
 function isUnauthorized(error) { return error instanceof TermAgentError && error.status === 401; }
 
 function showConnectSheet(message = 'Enter the one-time pairing code printed by the TermAgent terminal.') {
+  const modelLabel = $('#modelLabel');
+  if (modelLabel) modelLabel.textContent = 'Authentication required';
+  const inspTitle = $('#inspTitle');
+  const inspSub = $('#inspSub');
+  if (inspTitle) inspTitle.textContent = 'Session';
+  if (inspSub) inspSub.textContent = 'Authentication required';
   openSheet('Connect to TermAgent', `
     <p class="sheet-note">Enter the one-time pairing code shown in the server terminal. It is exchanged for a workspace-scoped device token held only in this page's memory. Older local servers may still accept their configured runtime token.</p>
     <form class="sheet-form" id="connectForm">
@@ -203,7 +213,7 @@ function showConnectSheet(message = 'Enter the one-time pairing code printed by 
       <input class="sheet-input" id="tokenField" type="password" autocomplete="one-time-code" spellcheck="false" required placeholder="One-time pairing code" />
       <p class="sheet-note" id="connectError">${esc(message)}</p>
       <button class="btn btn-block" type="submit">Connect</button>
-    </form>`);
+    </form>`, { centered: true, kind: 'auth' });
   setTimeout(() => $('#tokenField')?.focus({ preventScroll: true }), 40);
 }
 
@@ -277,13 +287,15 @@ function renderSidebar() {
     for (const { meta, title } of grouped[group]) {
       const running = state.runningById.has(meta.id) || (meta.id === state.activeId && Boolean(state.status?.running));
       const active = meta.id === state.activeId;
-      html += `<button class="session-btn${active ? ' is-active' : ''}" type="button" data-session-id="${esc(meta.id)}" data-title="${esc(title)}" aria-current="${active ? 'page' : 'false'}"><span class="dot" data-s="${running ? 'running' : active ? (state.runState === 'error' ? 'error' : 'done') : 'idle'}"></span><span class="s-copy"><span class="s-title">${esc(title)}</span><span class="s-sub">${running ? 'Working now' : esc(formatAgo(meta.updated || meta.created))}</span></span></button>`;
+      html += `<button class="session-btn${active ? ' is-active' : ''}" type="button" data-session-id="${esc(meta.id)}" data-title="${esc(title)}" aria-current="${active ? 'page' : 'false'}"><span class="dot" data-s="${running ? 'running' : active ? (state.runState === 'error' ? 'error' : 'done') : 'idle'}"></span><span class="s-copy"><span class="s-title">${esc(title)}</span><span class="s-sub">${running ? 'Working now' : esc(formatAgo(meta.updatedAt || meta.updated || (active && state.runEndedAt ? state.runEndedAt : 0) || meta.createdAt || meta.created))}</span></span></button>`;
     }
   }
   if (!html) html = `<p class="empty-note" id="sessionsEmpty">No sessions match.</p>`;
   nav.innerHTML = html;
   $('#taskCount').textContent = String(state.tasks.filter((task) => ['queued', 'running'].includes(task.status)).length);
   $('#checkpointCount').textContent = String(state.checkpoints.length);
+  void refreshMemoryCount();
+  void refreshP2Counts();
 }
 $('#sessions').addEventListener('click', (event) => {
   const button = event.target.closest('[data-session-id]');
@@ -392,7 +404,7 @@ async function selectSession(id, { persist = false } = {}) {
   }
 }
 
-async function refreshCurrent({ initial = false } = {}) {
+async function refreshCurrent({ initial = false, includeDiff = true } = {}) {
   if (!state.activeId || !state.client) return;
   const id = state.activeId;
   const epoch = ++state.refreshEpoch;
@@ -420,32 +432,45 @@ async function refreshCurrent({ initial = false } = {}) {
       state.runState = 'done';
       state.runEndedAt = Date.now();
     }
-    const parts = await Promise.allSettled([
+    state.sessionTitleById.set(id, activeTitle(state.messages, state.meta));
+    const userMessages = state.messages.filter((message) => message.role === 'user');
+    if (state.pendingPrompt && userMessages.some((message) => String(message.content || '').trim() === state.pendingPrompt.trim())) state.pendingPrompt = '';
+    state.loadingSession = false;
+    // Phase 1: Paint transcript, header, runbar, and sidebar immediately
+    // without blocking on secondary inspector endpoints or git diff subprocesses.
+    renderHeader();
+    renderRunbar();
+    renderFeed();
+    renderInteractionsSummary();
+    renderSidebar();
+
+    // Phase 2: Hydrate secondary inspector metadata in the background.
+    const secondary = await Promise.allSettled([
       state.client.getTodo(id),
       state.client.getQueue(id, false),
       state.client.getContext(id),
-      state.client.getDiff(id),
+      includeDiff ? state.client.getDiff(id) : Promise.resolve(state.diff),
       state.client.listTasks(),
       state.client.listCheckpoints(id),
       state.client.listSubagents(id),
       ...(initial ? [loadRecentEvents(id, snapshotSequence)] : []),
     ]);
     if (id !== state.activeId || epoch !== state.refreshEpoch) return;
-    state.todos = unwrap(parts[0], []);
-    state.queue = unwrap(parts[1], []);
-    state.context = unwrap(parts[2], state.context);
-    state.diff = unwrap(parts[3], { text: 'No changes.', files: [] });
-    state.tasks = unwrap(parts[4], { tasks: [] })?.tasks || [];
-    state.checkpoints = unwrap(parts[5], { checkpoints: [] })?.checkpoints || [];
-    const subagents = unwrap(parts[6], { counts: { total: 0, running: 0, queued: 0 } });
+    state.todos = unwrap(secondary[0], []);
+    state.queue = unwrap(secondary[1], []);
+    state.context = unwrap(secondary[2], state.context);
+    if (includeDiff) state.diff = unwrap(secondary[3], { text: 'No changes.', files: [] });
+    state.tasks = unwrap(secondary[4], { tasks: [] })?.tasks || [];
+    state.checkpoints = unwrap(secondary[5], { checkpoints: [] })?.checkpoints || [];
+    const subagents = unwrap(secondary[6], { counts: { total: 0, running: 0, queued: 0 } });
     $('#subagentCount').textContent = String(subagents?.counts?.total || 0);
-    state.sessionTitleById.set(id, activeTitle(state.messages, state.meta));
-    const userMessages = state.messages.filter((message) => message.role === 'user');
-    if (state.pendingPrompt && userMessages.some((message) => String(message.content || '').trim() === state.pendingPrompt.trim())) state.pendingPrompt = '';
-    if (id !== state.activeId || epoch !== state.refreshEpoch) return;
-    state.loadingSession = false;
-    renderAll();
-    renderSidebar();
+    renderHeader();
+    renderPlan();
+    renderActivity();
+    renderEvidence();
+    renderQueue();
+    renderFiles();
+    if (initial && recentProofs().length) renderFeed();
   } finally {
     if (epoch === state.refreshEpoch) state.busyRefresh = false;
   }
@@ -558,6 +583,7 @@ function handleLiveEvent(event) {
       state.localRunning = true;
       state.runHasState = true;
       state.runState = 'running';
+      state.runError = '';
       state.runStartedAt = Number(payload.startedAt || Date.now());
       state.runEndedAt = 0;
       state.liveStreamId = streamId || state.liveStreamId;
@@ -567,6 +593,11 @@ function handleLiveEvent(event) {
       state.localRunning = false;
       state.runHasState = true;
       state.runState = payload.phase === 'failed' ? 'error' : payload.phase === 'interrupted' ? 'stopped' : 'done';
+      if (payload.phase === 'failed') {
+        state.runError = String(payload.error || payload.message || state.runError || 'The run failed before completing.');
+      } else {
+        state.runError = '';
+      }
       state.runEndedAt = Number(payload.endedAt || Date.now());
       state.status = state.status ? { ...state.status, running: false } : state.status;
       void refreshCurrent();
@@ -598,20 +629,33 @@ function handleLiveEvent(event) {
     }
     setRunLabel(String(payload.activityLabel || payload.message || payload.name || 'Working'));
     if (payload.name) {
-      state.activity.unshift({ title: String(payload.activityLabel || payload.name), sub: payload.args ? truncate(JSON.stringify(payload.args), 140) : '', at: timestamp, s: 'running', eventId: event.eventId });
-      state.activity = state.activity.slice(0, 40);
+      upsertActivity({
+        key: payload.callId ? `tool:${payload.callId}` : `tool:${payload.name}:${truncate(toolSummary(payload.name, payload.args), 80)}`,
+        title: String(payload.activityLabel || payload.name),
+        sub: truncate(toolSummary(String(payload.name), payload.args), 140),
+        at: timestamp,
+        s: 'running',
+        eventId: event.eventId,
+      });
     }
-    renderActivity();
+    inspectorScheduler.schedule();
   } else if (event.kind === 'session.tool.output.delta') {
+    const lifecycleState = payload.metadata?.toolLifecycle?.state || (payload.complete ? 'completed' : 'running');
     state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, payload, {
-      state: payload.metadata?.toolLifecycle?.state || (payload.complete ? 'completed' : 'running'),
+      state: lifecycleState,
       output: payload.output, now: timestamp,
     });
     liveTranscriptScheduler.schedule();
     const name = String(payload.name || 'Tool');
-    state.activity.unshift({ title: `${name} · result`, sub: truncate(String(payload.output || ''), 140), at: timestamp, s: payload.metadata?.toolLifecycle?.state === 'error' ? 'error' : 'done', eventId: event.eventId });
-    state.activity = state.activity.slice(0, 40);
-    renderActivity();
+    upsertActivity({
+      key: payload.callId ? `tool:${payload.callId}` : `tool:${name}:latest`,
+      title: `${name} · ${lifecycleState === 'error' ? 'failed' : 'completed'}`,
+      sub: truncate(String(payload.output || ''), 140),
+      at: timestamp,
+      s: lifecycleState === 'error' ? 'error' : 'done',
+      eventId: event.eventId,
+    });
+    inspectorScheduler.schedule();
   }
 }
 
@@ -645,19 +689,56 @@ function handleDurableEvent(event) {
     else if (event.kind === 'session.question.asked') setRunLabel('Waiting for your answer');
     else if (event.kind === 'session.permission.resolved' || event.kind === 'session.question.resolved') setRunLabel('Thinking');
   }
-  const relevant = new Set([
-    'session.message.user', 'session.message.assistant', 'session.message.tool', 'session.message.updated',
-    'session.turn.started', 'session.turn.completed', 'session.turn.failed', 'session.turn.interrupted', 'session.tool.called',
+  const outOfBandDuringStream = new Set([
     'session.todo.updated', 'session.workflow.updated', 'session.queue.updated', 'session.verification.completed',
-    'session.diff.updated', 'session.mutation.applied', 'session.compaction.completed', 'session.history.undo',
-    'session.history.redo', 'session.checkpoint.created', 'session.checkpoint.restored', 'session.context.checkpoint',
+    'session.compaction.completed', 'session.history.undo', 'session.history.redo',
+    'session.checkpoint.created', 'session.checkpoint.restored', 'session.context.checkpoint',
     'session.task.created', 'session.task.updated', 'session.task.notification',
   ]);
-  if (relevant.has(event.kind)) scheduleRefresh();
-  if (event.kind === 'session.tool.called' || event.kind === 'session.tool.started' || event.kind === 'session.tool.completed' || event.kind === 'session.tool.failed') renderFeed();
+  const relevantWhenIdle = new Set([
+    'session.message.user', 'session.message.assistant', 'session.message.tool', 'session.message.updated',
+    'session.turn.started', 'session.turn.completed', 'session.turn.failed', 'session.turn.interrupted', 'session.tool.called',
+    'session.diff.updated', 'session.mutation.applied',
+  ]);
+  if (state.promptStreamActive) {
+    // During an active prompt stream, tokens/tools/status arrive directly over the
+    // prompt SSE connection and sendPrompt() refreshes once on completion. Avoid
+    // triggering full snapshot + git diff HTTP storms on every intermediate turn/tool event.
+    if (outOfBandDuringStream.has(event.kind)) scheduleRefresh({ includeDiff: false });
+  } else if (outOfBandDuringStream.has(event.kind) || relevantWhenIdle.has(event.kind)) {
+    scheduleRefresh({ includeDiff: event.kind === 'session.diff.updated' || event.kind === 'session.mutation.applied' || event.kind === 'session.turn.completed' || event.kind === 'session.turn.failed' || event.kind === 'session.turn.interrupted' });
+  }
+  if (event.kind === 'session.tool.called' || event.kind === 'session.tool.started' || event.kind === 'session.tool.completed' || event.kind === 'session.tool.failed') {
+    if (state.promptStreamActive && $('#liveTranscript')) liveTranscriptScheduler.schedule();
+    else renderFeed();
+  }
   $('#kvSeq').textContent = `seq ${state.cursor}`;
-  renderActivity();
-  renderFiles();
+  inspectorScheduler.schedule();
+}
+
+function upsertActivity(entry) {
+  const key = String(entry.key || entry.eventId || '');
+  const idx = key ? state.activity.findIndex(item => item.key === key) : -1;
+  if (idx >= 0) {
+    const prev = state.activity[idx];
+    state.activity[idx] = {
+      ...prev,
+      ...entry,
+      sub: entry.sub || prev.sub || '',
+    };
+  } else {
+    state.activity.unshift({ ...entry, key });
+    if (state.activity.length > 40) state.activity = state.activity.slice(0, 40);
+  }
+}
+
+function normalizeWorkspacePath(rawPath) {
+  const file = String(rawPath || '').trim();
+  if (!file) return '';
+  const cwd = String(state.meta?.cwd || state.info?.cwd || '').replace(/\/+$/, '');
+  if (cwd && (file === cwd || file === `${cwd}/`)) return '';
+  if (cwd && file.startsWith(`${cwd}/`)) return file.slice(cwd.length + 1);
+  return file;
 }
 
 function observeDurableEvent(event, shouldRender) {
@@ -670,17 +751,28 @@ function observeDurableEvent(event, shouldRender) {
     const args = payload.parsedArguments || payload.arguments || payload.argumentsRaw || {};
     const pathValue = typeof args === 'object' && args ? (args.path || args.file_path || args.filePath) : null;
     if (pathValue) {
-      const file = String(pathValue);
-      state.readFiles.set(file, { path: file, status: /write|edit|patch|apply/i.test(name) ? 'Changed' : 'Read', time: event.timestamp });
+      const file = normalizeWorkspacePath(pathValue);
+      if (file) {
+        const nextStatus = /write|edit|patch|apply/i.test(name) ? 'Changed' : 'Read';
+        const prev = state.readFiles.get(file);
+        state.readFiles.set(file, { path: file, status: prev?.status === 'Changed' ? 'Changed' : nextStatus, time: event.timestamp });
+      }
     }
     if (shouldRender) {
-      state.activity.unshift({ title: name, sub: truncate(typeof args === 'string' ? args : JSON.stringify(args), 140), at: Number(event.timestamp || Date.now()), s: /failed|error/.test(event.kind) ? 'error' : /completed/.test(event.kind) ? 'done' : 'running', eventId: event.eventId });
-      state.activity = state.activity.slice(0, 40);
+      const status = /failed|error/.test(event.kind) ? 'error' : /completed/.test(event.kind) ? 'done' : 'running';
+      const title = status === 'done' ? `${name} · completed` : status === 'error' ? `${name} · failed` : promptToolActivity(name);
+      upsertActivity({
+        key: `tool:${id}`,
+        title,
+        sub: truncate(toolSummary(name, args), 140),
+        at: Number(event.timestamp || Date.now()),
+        s: status,
+        eventId: event.eventId,
+      });
     }
   } else if (event.kind === 'session.verification.completed') {
     const description = String(payload.command || payload.name || payload.message || 'Workspace verification');
-    state.activity.unshift({ title: 'Verification', sub: description, at: Number(event.timestamp || Date.now()), s: payload.ok === false || payload.status === 'failed' ? 'error' : 'done', eventId: event.eventId });
-    state.activity = state.activity.slice(0, 40);
+    upsertActivity({ key: `verify:${event.eventId}`, title: 'Verification', sub: description, at: Number(event.timestamp || Date.now()), s: payload.ok === false || payload.status === 'failed' ? 'error' : 'done', eventId: event.eventId });
   } else if (event.kind === 'session.mutation.applied') {
     const files = Array.isArray(payload.files) ? payload.files : payload.path ? [payload.path] : [];
     for (const file of files) if (typeof file === 'string') state.readFiles.set(file, { path: file, status: 'Changed', time: event.timestamp });
@@ -691,11 +783,16 @@ function observeDurableEvent(event, shouldRender) {
   }
 }
 
-function scheduleRefresh() {
+let pendingRefreshIncludeDiff = false;
+function scheduleRefresh({ includeDiff = true } = {}) {
+  pendingRefreshIncludeDiff = pendingRefreshIncludeDiff || includeDiff;
   clearTimeout(state.refreshTimer);
+  const delay = state.promptStreamActive ? 400 : 160;
   state.refreshTimer = setTimeout(() => {
-    void refreshCurrent().catch((error) => { if (!isUnauthorized(error)) toast(error.message || 'Refresh failed'); });
-  }, 160);
+    const withDiff = pendingRefreshIncludeDiff;
+    pendingRefreshIncludeDiff = false;
+    void refreshCurrent({ includeDiff: withDiff }).catch((error) => { if (!isUnauthorized(error)) toast(error.message || 'Refresh failed'); });
+  }, delay);
 }
 
 function renderAll() {
@@ -740,6 +837,19 @@ function renderEvidence() {
   setText('#kvWorkspace', evidence.workspace);
   const workspace = $('#kvWorkspace'); if (workspace) workspace.title = String(state.meta?.cwd || state.info?.cwd || '');
   setText('#kvTasks', evidence.tasks); setText('#kvSeq', evidence.sequence); setText('#kvContext', evidence.context);
+  const ctxNode = $('#ctx');
+  if (ctxNode) {
+    const tokens = Number(state.context?.tokens || 0);
+    const limit = Number(state.context?.limit || 0);
+    if (limit > 0) {
+      const pct = Math.min(100, Math.round((tokens / limit) * 100));
+      ctxNode.innerHTML = `<i style="--p:${pct}%"></i>${pct}%`;
+      ctxNode.title = `Context: ${evidence.context}`;
+    } else {
+      ctxNode.innerHTML = '<i style="--p:0%"></i>—';
+      ctxNode.title = 'Context usage unavailable';
+    }
+  }
 }
 
 function renderQueue() {
@@ -758,16 +868,29 @@ function renderFiles() {
   const readFiles = $('#readFiles'); if (readFiles) readFiles.innerHTML = view.readHtml;
 }
 
+function shortModelName(model) {
+  const raw = String(model || '').trim();
+  if (!raw || raw.toLowerCase() === 'unknown') return '';
+  const parts = raw.split('/').filter(Boolean);
+  return parts.length > 1 ? parts[parts.length - 1] : raw;
+}
+
 function renderHeader() {
   $('#sessionTitle').textContent = state.activeId ? (state.sessionTitleById.get(state.activeId) || activeTitle(state.messages, state.meta)) : 'TermAgent';
   const model = state.meta?.model || state.info?.model;
   const provider = state.info?.provider;
-  const modelName = model ? `${provider || 'Runtime'} · ${model}` : 'Runtime connected';
+  const connected = Boolean(state.wasConnected || state.info);
+  const fullModelName = model ? `${provider || 'Runtime'} · ${model}` : (connected ? 'Runtime connected' : 'Authentication required');
+  const displayModel = shortModelName(model) || (connected ? 'No model set' : 'Authentication required');
   const directory = state.meta?.cwd || state.info?.cwd || 'Workspace';
-  $('#modelLabel').textContent = modelName;
-  $('#modelLabel').title = modelName;
+  $('#modelLabel').textContent = displayModel;
+  $('#modelLabel').title = fullModelName;
   $('#branchLabel').textContent = compactPath(directory);
   $('#branchLabel').title = String(directory);
+  const chipLabel = $('#modelChipLabel');
+  const chipBtn = $('#modelChip');
+  if (chipLabel) chipLabel.textContent = shortModelName(model) || 'Select model';
+  if (chipBtn) chipBtn.title = fullModelName;
 }
 
 function renderRunbar() {
@@ -784,7 +907,7 @@ function renderRunbar() {
   const done = state.todos.filter((item) => item.status === 'done').length;
   const active = state.todos.findIndex((item) => item.status === 'in_progress');
   const current = active >= 0 ? active + 1 : Math.min(total, done + 1);
-  $('#runStep').textContent = state.todos.length ? `${done} of ${total} steps complete` : running ? 'Live session activity' : 'Ready for the next prompt';
+  $('#runStep').textContent = state.runState === 'error' ? (state.runError || 'The run failed before completing.') : state.todos.length ? `${done} of ${total} steps complete` : running ? 'Live session activity' : 'Ready for the next prompt';
   const elapsed = state.runStartedAt ? (running ? Date.now() - state.runStartedAt : Math.max(0, state.runEndedAt - state.runStartedAt)) : 0;
   $('#runClock').textContent = formatClock(elapsed);
   $('#stopBtn').hidden = !running;
@@ -793,7 +916,7 @@ function renderRunbar() {
     return `<i class="${status}"></i>`;
   }).join('');
   $('#inspTitle').textContent = running ? 'Live run' : state.runHasState ? 'Last run' : 'Session';
-  $('#inspSub').textContent = running ? (state.runLabel || 'Working') : state.runState === 'error' ? 'Failed' : state.runState === 'stopped' ? 'Interrupted' : state.runHasState ? 'Complete' : 'No active run';
+  $('#inspSub').textContent = running ? (state.runLabel || 'Working') : state.runState === 'error' ? truncate(state.runError || 'Failed', 64) : state.runState === 'stopped' ? 'Interrupted' : state.runHasState ? 'Complete' : 'No active run';
   syncLiveActivityCapsule();
 }
 
@@ -990,7 +1113,15 @@ function renderLiveTranscript() {
 const liveTranscriptScheduler = createFrameScheduler(renderLiveTranscript,
   callback => requestAnimationFrame(callback),
   handle => cancelAnimationFrame(handle),
-  { minIntervalMs: 24, now: () => performance.now() });
+  { minIntervalMs: 16, now: () => performance.now() });
+
+const inspectorScheduler = createFrameScheduler(() => {
+  renderActivity();
+  renderFiles();
+},
+  callback => requestAnimationFrame(callback),
+  handle => cancelAnimationFrame(handle),
+  { minIntervalMs: 80, now: () => performance.now() });
 
 
 function renderMessageAttachments(message) {
@@ -1033,7 +1164,7 @@ function renderFeed() {
       items.push(`<div class="msg msg-user" data-message-index="${index}">${renderMarkdown(message.content || '')}${media}</div>`);
     } else if (message.role === 'assistant') {
       if (message.content) items.push(`<div class="msg msg-agent" data-message-index="${index}">${renderMarkdown(message.content)}</div>`);
-      if (message.reasoning) items.push(`<details class="reasoning"><summary>Reasoning / activity details</summary><div class="reasoning-body">${esc(message.reasoning)}</div></details>`);
+      if (message.reasoning && String(message.reasoning).trim()) items.push(`<details class="reasoning"><summary>Reasoning / activity details</summary><div class="reasoning-body">${esc(String(message.reasoning).trim())}</div></details>`);
       if (Array.isArray(message.tool_calls)) {
         for (const call of message.tool_calls) {
           toolIndex++;
@@ -1057,11 +1188,11 @@ function renderFeed() {
 
   if (placement.pendingAfterCanonical) {
     items.push(`<div class="msg msg-user" data-pending-prompt="true">${renderMarkdown(placement.pendingPrompt)}</div>`);
-    if (hasOrderedLiveTurn) items.push(`<div class="live-transcript" id="liveTranscript">${liveTimelineHtml}</div>`);
+    if (liveTurn) items.push(`<div class="live-transcript" id="liveTranscript">${liveTimelineHtml}</div>`);
   } else {
     // When the prompt is already durable, anchor the live stream after that
     // user message and before partial assistant/tool snapshots for this turn.
-    if (hasOrderedLiveTurn) items.push(`<div class="live-transcript" id="liveTranscript">${liveTimelineHtml}</div>`);
+    if (liveTurn) items.push(`<div class="live-transcript" id="liveTranscript">${liveTimelineHtml}</div>`);
   }
 
   for (let offset = 0; offset < currentTurnMessages.length; offset++) {
@@ -1103,7 +1234,7 @@ function renderFeed() {
 
   if (liveTurn) {
     const stage = state.runLabel || 'Working';
-    items.push(`<div class="live-stage" id="liveStage" role="status" aria-live="polite"><span class="live-stage-loader">${activityLoaderMarkup(stage)}</span><span class="live-stage-label">${esc(stage)}</span><small>Live activity</small></div>`);
+    if ($('#runbar')?.hidden) items.push(`<div class="live-stage" id="liveStage" role="status" aria-live="polite"><span class="live-stage-loader">${activityLoaderMarkup(stage)}</span><span class="live-stage-label">${esc(stage)}</span><small>Live activity</small></div>`);
   }
   const pending = state.pendingInteractions.filter((item) => item.status === 'pending');
   items.push(...pending.map(renderInteraction));
@@ -1129,12 +1260,20 @@ function recentProofs() {
   });
 }
 
+function renderPendingSheetBody(pending) {
+  return pending.map((item) => `<div class="sheet-item"><strong>${item.kind === 'permission' ? `Permission · ${esc(item.tool)} ${esc(item.action)}` : 'Question from TermAgent'}</strong><p>${item.kind === 'permission' ? esc((item.resources || []).join(', ')) : esc((item.questions || []).map((question) => question.question).join(' · '))}</p><small>Request ${esc(item.requestId)}</small><div class="item-actions"><button class="btn" data-action="jump-interaction" data-request-id="${esc(item.requestId)}" type="button">Review in session</button></div></div>`).join('');
+}
+
 function renderInteractionsSummary() {
   const pending = state.pendingInteractions.filter((item) => item.status === 'pending');
   const btn = $('#permBtn');
   const small = btn ? $('.row-copy small', btn) : null;
   if (small) small.textContent = pending.length ? `${pending.length} waiting for a response` : 'No pending requests';
   btn?.setAttribute('aria-label', pending.length ? `${pending.length} pending permissions or questions` : 'No pending permission or question requests');
+  if (state.sheetKind === 'pending' && sheet.classList.contains('is-open')) {
+    if (!pending.length) closeSheet();
+    else $('#sheetBody').innerHTML = renderPendingSheetBody(pending);
+  }
 }
 function formatCompact(value) {
   const n = Number(value || 0);
@@ -1186,6 +1325,7 @@ const SLASH_COMMANDS = [
   { command: '/new', label: 'New session', desc: 'Create a separate session' },
   { command: '/tasks', label: 'Inspect tasks', desc: 'View background and verification tasks' },
   { command: '/checkpoints', label: 'Checkpoints', desc: 'Inspect and restore saved checkpoints' },
+  { command: '/memory', label: 'Project memory', desc: 'Inspect, search, verify, export and import project knowledge' },
   { command: '/context', label: 'Context usage', desc: 'Show token budget and workspace' },
   { command: '/usage', label: 'Provider usage', desc: 'Show durable provider token history for this session' },
   { command: '/theme', label: 'Theme', desc: 'Choose dark, light or system' },
@@ -1254,8 +1394,7 @@ function handlePromptStreamFrame(frame, sessionId) {
     state.liveBlocks = upsertLiveTranscriptToolBlock(state.liveBlocks, payload.callId, Date.now());
     const label = promptToolActivity(name);
     setRunLabel(label);
-    state.activity.unshift({ title: label, sub: truncate(toolSummary(name, payload.args), 140), at: Date.now(), s: 'running', eventId: String(payload.callId || `live-${Date.now()}`) });
-    state.activity = state.activity.slice(0, 40);
+    upsertActivity({ key: payload.callId ? `tool:${payload.callId}` : `tool:${name}:${truncate(toolSummary(name, payload.args), 80)}`, title: label, sub: truncate(toolSummary(name, payload.args), 140), at: Date.now(), s: 'running', eventId: String(payload.callId || `live-${Date.now()}`) });
     renderActivity();
     liveTranscriptScheduler.schedule();
     return;
@@ -1271,12 +1410,12 @@ function handlePromptStreamFrame(frame, sessionId) {
     state.liveToolCalls = upsertLiveToolCall(state.liveToolCalls, {
       ...payload, callId: payload.callId || lifecycle.callId, name, metadata,
     }, { state: lifecycle.state || (failed ? 'error' : 'completed'), output: displayOutput, error: lifecycle.error, outcome: lifecycle.outcome });
-    state.activity.unshift({
+    upsertActivity({
+      key: (payload.callId || lifecycle.callId) ? `tool:${payload.callId || lifecycle.callId}` : `tool:${name}:latest`,
       title: `${name} · ${denied ? 'permission denied' : failed ? 'failed' : 'completed'}`,
       sub: truncate(output, 140), at: Date.now(), s: failed ? 'error' : 'done',
       eventId: String(payload.callId || `result-${Date.now()}`),
     });
-    state.activity = state.activity.slice(0, 40);
     if (denied) setRunLabel(`Permission denied for ${name}`);
     else setRunLabel('Thinking');
     renderActivity();
@@ -1330,6 +1469,7 @@ async function submitPrompt() {
   state.localRunning = true;
   state.runHasState = true;
   state.runState = 'running';
+  state.runError = '';
   state.runStartedAt = Date.now();
   state.runEndedAt = 0;
   state.runLabel = 'Preparing workspace context';
@@ -1366,6 +1506,7 @@ async function submitPrompt() {
     }
     state.localRunning = false;
     state.runState = state.stopRequested ? 'stopped' : 'error';
+    state.runError = state.stopRequested ? '' : String(error?.message || 'Prompt failed');
     state.runEndedAt = Date.now();
     state.pendingPrompt = '';
     if (hasAttachments && !state.promptAttachments.length) {
@@ -1394,6 +1535,7 @@ async function executeSlash(value) {
       case '/tasks': await openTasks(); break;
       case '/subagents': await openSubagents(); break;
       case '/checkpoints': await openCheckpoints(); break;
+      case '/memory': await openMemory(args.length ? { query: args.join(' ') } : {}); break;
       case '/context': openContext(); break;
       case '/usage': openContext({ showUsage: true }); break;
       case '/theme': openTheme(); break;
@@ -1488,6 +1630,10 @@ function openOptions() {
     <button class="sheet-action" type="button" data-action="subagents">Subagents<small>Delegated agents, live activity and child conversations</small>${icon('chevron-right')}</button>
     <button class="sheet-action" type="button" data-action="tasks">Tasks and output${icon('chevron-right')}</button>
     <button class="sheet-action" type="button" data-action="checkpoints">Checkpoints${icon('chevron-right')}</button>
+    <button class="sheet-action" type="button" data-action="mcp">MCP servers${icon('chevron-right')}</button>
+    <button class="sheet-action" type="button" data-action="extensions">Extensions (Plugins &amp; Skills)${icon('chevron-right')}</button>
+    <button class="sheet-action" type="button" data-action="automations">Automations &amp; Health${icon('chevron-right')}</button>
+    <button class="sheet-action" type="button" data-action="telegram">Telegram companion${icon('chevron-right')}</button>
     <button class="sheet-action" type="button" data-action="context">Context and runtime${icon('chevron-right')}</button>
     <button class="sheet-action" type="button" data-action="theme">Appearance${icon('chevron-right')}</button>
     <button class="sheet-action" type="button" data-action="focus">${state.focus ? 'Exit focus mode' : 'Focus mode'}${icon('chevron-right')}</button>
@@ -1495,10 +1641,11 @@ function openOptions() {
     <p class="sheet-note">Browser controls issue the same session commands as the terminal. Tokens are not written to browser storage.</p>`);
 }
 $('#moreBtn').addEventListener('click', openOptions);
+$('#modelChip')?.addEventListener('click', () => { void openProviderProfiles(); });
 $('#permBtn').addEventListener('click', () => {
   const pending = state.pendingInteractions.filter((item) => item.status === 'pending');
   if (!pending.length) return openSheet('Permissions', '<p class="sheet-note">There are no pending permission or question requests for this session.</p>');
-  openSheet('Pending requests', pending.map((item) => `<div class="sheet-item"><strong>${item.kind === 'permission' ? `Permission · ${esc(item.tool)} ${esc(item.action)}` : 'Question from TermAgent'}</strong><p>${item.kind === 'permission' ? esc((item.resources || []).join(', ')) : esc((item.questions || []).map((question) => question.question).join(' · '))}</p><small>Request ${esc(item.requestId)}</small><div class="item-actions"><button class="btn" data-action="jump-interaction" data-request-id="${esc(item.requestId)}" type="button">Review in session</button></div></div>`).join(''));
+  openSheet('Pending requests', renderPendingSheetBody(pending), { kind: 'pending' });
 });
 
 function formatDuration(started, ended = Date.now()) {
@@ -1720,6 +1867,151 @@ async function openCheckpoints() {
     $('#sheetBody').innerHTML = `<button class="btn btn-block" data-action="checkpoint" type="button">Create checkpoint</button>${state.checkpoints.length ? `<div class="sheet-list">${[...state.checkpoints].reverse().map((checkpoint) => `<div class="sheet-item"><strong>${esc(checkpoint.label || 'Checkpoint')}</strong><small>${esc(new Date(Number(checkpoint.ts || 0)).toLocaleString())} · ${Number(checkpoint.messageCount || 0)} messages</small><p>id ${esc(String(checkpoint.id || '').slice(0, 16))}</p><div class="item-actions"><button class="btn" data-action="checkpoint-restore" data-checkpoint-id="${esc(checkpoint.id)}" type="button">Restore</button><button class="btn" data-action="checkpoint-branch" data-checkpoint-id="${esc(checkpoint.id)}" type="button">Branch</button></div></div>`).join('')}</div>` : '<p class="sheet-note">No checkpoints yet. Create one before a risky change to make recovery explicit.</p>'}`;
   } catch (error) { $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load checkpoints')}</p>`; }
 }
+async function refreshMemoryCount() {
+  if (!state.client) return;
+  try {
+    const res = await state.client.listKnowledge({ includeStale: true });
+    const count = Array.isArray(res.records) ? res.records.length : 0;
+    const badge = $('#memoryCount');
+    if (badge) badge.textContent = String(count);
+  } catch {}
+}
+async function openMemory({ query = '', includeInvalidated = false } = {}) {
+  openSheet('Project memory', '<p class="sheet-note">Loading workspace project knowledge…</p>');
+  try {
+    const res = query
+      ? await state.client.searchKnowledge(query, { includeStale: true, includeInvalidated })
+      : await state.client.listKnowledge({ includeStale: true, includeInvalidated });
+    const records = Array.isArray(res.records) ? res.records : [];
+    if (!query && !includeInvalidated) {
+      const badge = $('#memoryCount');
+      if (badge) badge.textContent = String(records.length);
+    }
+    const listMarkup = records.length
+      ? `<div class="sheet-list">${records.map((rec) => {
+          const tags = Array.isArray(rec.tags) && rec.tags.length ? ` · ${rec.tags.map((t) => `#${t}`).join(' ')}` : '';
+          const refs = Array.isArray(rec.provenance?.fileRefs) && rec.provenance.fileRefs.length
+            ? `<small>Files: ${esc(rec.provenance.fileRefs.map((f) => f.path).join(', '))}</small>`
+            : '';
+          const inv = rec.invalidation
+            ? `<small>Invalidation (${esc(rec.invalidation.trigger)}): ${esc(rec.invalidation.reason)}</small>`
+            : '';
+          const actions = rec.status === 'invalidated'
+            ? ''
+            : `<div class="item-actions">${rec.status === 'stale' ? `<button class="btn" data-action="memory-verify" data-record-id="${esc(rec.id)}" type="button">Re-verify</button>` : ''}<button class="btn btn-danger" data-action="memory-invalidate" data-record-id="${esc(rec.id)}" type="button">Invalidate</button></div>`;
+          return `<div class="sheet-item"><strong>${esc(rec.title)}</strong><small>${esc(rec.kind)} · ${esc(rec.status)}${esc(tags)} · v${Number(rec.version || 1)}</small><p>${esc(rec.content)}</p><small>Provenance: ${esc(rec.provenance?.source || 'user')} by ${esc(rec.provenance?.author || 'user')} · ${esc(new Date(Number(rec.provenance?.updatedAt || 0)).toLocaleString())}</small>${refs}${inv}${actions}</div>`;
+        }).join('')}</div>`
+      : `<p class="sheet-note">${query ? 'No matching durable project knowledge records found.' : 'No durable project knowledge records stored in this workspace yet.'}</p>`;
+    $('#sheetBody').innerHTML = `
+      <form class="sheet-form" id="memorySearchForm" style="margin-bottom:10px">
+        <input class="sheet-input" id="memorySearchQuery" name="query" type="search" value="${esc(query)}" placeholder="Search durable project knowledge…" autocomplete="off" />
+        <label style="display:flex;align-items:center;gap:8px;font-size:12px"><input id="memoryIncludeInvalidated" type="checkbox" ${includeInvalidated ? 'checked' : ''} /> Include invalidated history</label>
+        <div class="item-actions">
+          <button class="btn" type="submit">Search</button>
+          <button class="btn" data-action="memory-new" type="button">Add record</button>
+          <button class="btn" data-action="memory-check" type="button">Check drift</button>
+        </div>
+        <div class="item-actions">
+          <button class="btn" data-action="memory-derived" type="button">Repo-derived</button>
+          <button class="btn" data-action="memory-export" type="button">Export JSON</button>
+          <button class="btn" data-action="memory-import-form" type="button">Import JSON</button>
+          <button class="btn" data-action="memory-backups" type="button">Backups</button>
+        </div>
+      </form>
+      ${listMarkup}
+    `;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load project memory')}</p>`;
+  }
+}
+function openMemoryCreateForm() {
+  openSheet('Add project knowledge', `
+    <form class="sheet-form" id="memoryCreateForm">
+      <label for="memoryKind">Kind</label>
+      <select class="sheet-input" id="memoryKind" name="kind">
+        <option value="project-decision">project-decision</option>
+        <option value="convention">convention</option>
+        <option value="constraint">constraint</option>
+        <option value="workflow">workflow</option>
+        <option value="user-note">user-note</option>
+      </select>
+      <label for="memoryTitle">Title</label>
+      <input class="sheet-input" id="memoryTitle" name="title" required maxlength="160" placeholder="Short descriptive title" />
+      <label for="memoryContent">Content</label>
+      <textarea class="sheet-input" id="memoryContent" name="content" rows="4" required placeholder="Durable decision, convention, or constraint (never store raw secrets)"></textarea>
+      <label for="memoryTags">Tags (comma-separated, optional)</label>
+      <input class="sheet-input" id="memoryTags" name="tags" placeholder="architecture, auth, termux" />
+      <label for="memoryFileRefs">Workspace file references (comma-separated, optional)</label>
+      <input class="sheet-input" id="memoryFileRefs" name="fileRefs" placeholder="src/server/http.ts, package.json" />
+      <div class="item-actions">
+        <button class="btn" type="submit">Save record</button>
+        <button class="btn" data-action="memory-open" type="button">Back</button>
+      </div>
+    </form>
+  `);
+}
+async function openMemoryDerived() {
+  openSheet('Repository-derived facts', '<p class="sheet-note">Scanning workspace instruction files…</p>');
+  try {
+    const { facts } = await state.client.derivedRepoFacts();
+    const list = Array.isArray(facts) && facts.length
+      ? `<div class="sheet-list">${facts.map((fact) => `<div class="sheet-item"><strong>${esc(fact.sourcePath)}</strong><small>repo-derived · ${esc(fact.scope)} · sha256 ${esc(String(fact.sha256 || '').slice(0, 12))}</small><p>${esc(fact.excerpt || '')}</p></div>`).join('')}</div>`
+      : '<p class="sheet-note">No repository-derived instruction files found in this workspace.</p>';
+    $('#sheetBody').innerHTML = `<p class="sheet-note">Repository-derived facts are read live from workspace files and are never persisted into durable project memory.</p>${list}<div class="item-actions"><button class="btn" data-action="memory-open" type="button">Back to memory</button></div>`;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load repo-derived facts')}</p>`;
+  }
+}
+async function openMemoryExport() {
+  openSheet('Export project memory', '<p class="sheet-note">Preparing checksum-verified bundle…</p>');
+  try {
+    const bundle = await state.client.exportKnowledge(true);
+    const jsonText = JSON.stringify(bundle, null, 2);
+    state.lastMemoryExport = jsonText;
+    $('#sheetBody').innerHTML = `
+      <div class="sheet-item"><strong>${Number(bundle.recordCount || 0)} durable records</strong><small>Format ${esc(bundle.format)} · checksum ${esc(String(bundle.checksum || '').slice(0, 16))}</small></div>
+      <div class="item-actions">
+        <button class="btn" data-action="memory-copy-export" type="button">Copy JSON</button>
+        <button class="btn" data-action="memory-open" type="button">Back</button>
+      </div>
+      <pre class="term" style="max-height:45vh;overflow:auto">${esc(jsonText)}</pre>
+    `;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not export memory')}</p>`;
+  }
+}
+function openMemoryImportForm(previewText = '') {
+  openSheet('Import project memory', `
+    <form class="sheet-form" id="memoryImportForm">
+      <label for="memoryImportJson">Bundle JSON (termagent-knowledge-v1)</label>
+      <textarea class="sheet-input" id="memoryImportJson" name="bundle" rows="6" required placeholder='{"format":"termagent-knowledge-v1",...}'></textarea>
+      <label for="memoryImportMode">Import mode</label>
+      <select class="sheet-input" id="memoryImportMode" name="mode">
+        <option value="merge">merge (keep existing + apply incoming)</option>
+        <option value="replace">replace (backup then replace store)</option>
+      </select>
+      ${previewText ? `<div class="sheet-item" id="memoryImportPreview"><strong>Preview</strong><p>${esc(previewText)}</p></div>` : '<div id="memoryImportPreview"></div>'}
+      <div class="item-actions">
+        <button class="btn" data-action="memory-import-dryrun" type="button">Preview dry-run</button>
+        <button class="btn" type="submit">Apply import</button>
+        <button class="btn" data-action="memory-open" type="button">Back</button>
+      </div>
+      <p class="sheet-note">Every applied import automatically saves a pre-import backup snapshot that can be rolled back.</p>
+    </form>
+  `);
+}
+async function openMemoryBackups() {
+  openSheet('Memory import backups', '<p class="sheet-note">Loading pre-import backup snapshots…</p>');
+  try {
+    const { backups } = await state.client.listKnowledgeBackups();
+    const list = Array.isArray(backups) && backups.length
+      ? `<div class="sheet-list">${backups.map((b) => `<div class="sheet-item"><strong>${esc(b.backupId)}</strong><small>${Number(b.recordCount || 0)} records · ${esc(new Date(Number(b.createdAt || 0)).toLocaleString())}</small><p>${esc(b.reason || '')}</p><div class="item-actions"><button class="btn" data-action="memory-rollback" data-backup-id="${esc(b.backupId)}" type="button">Rollback</button></div></div>`).join('')}</div>`
+      : '<p class="sheet-note">No pre-import backups recorded yet.</p>';
+    $('#sheetBody').innerHTML = `${list}<div class="item-actions"><button class="btn" data-action="memory-open" type="button">Back to memory</button></div>`;
+  } catch (error) {
+    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load backups')}</p>`;
+  }
+}
 function openContext({ showUsage = false } = {}) {
   const context = state.context || {};
   const tokens = Number(context.tokens || 0);
@@ -1757,13 +2049,59 @@ async function openProviderAccounts() {
     const approval = device && !canManage
       ? `<div class="sheet-item"><strong>Management is read-only</strong><small>This paired device can inspect account metadata. To manage credentials, request owner approval. The one-time code is printed only in the TermAgent server terminal.</small><button class="btn" data-action="request-provider-manage" data-return-view="accounts" type="button">Request owner approval</button></div>`
       : '';
-    const createForm = canManage ? `<form class="sheet-form" id="providerCredentialCreateForm"><label for="providerCredentialId">Provider identity</label><input class="sheet-input" id="providerCredentialId" name="providerId" required maxlength="128" placeholder="openai-compatible" autocomplete="off"><label for="providerCredentialLabel">Account label</label><input class="sheet-input" id="providerCredentialLabel" name="label" maxlength="80" placeholder="Personal API key" autocomplete="off"><label for="providerCredentialValue">API key</label><input class="sheet-input" id="providerCredentialValue" name="value" type="password" required maxlength="16384" autocomplete="new-password" spellcheck="false"><button class="btn btn-block" type="submit">Save credential account</button><p class="sheet-note">The key is sent directly to the daemon over this authenticated connection. It is not saved in browser storage and is never returned by the API.</p></form>` : '';
+    const catalogForIds = await state.client.listProviderProfiles().catch(() => ({ descriptors: [] }));
+    const seenIds = new Set();
+    const idOptions = (catalogForIds.descriptors || []).map(d => {
+      const id = profileDescriptorIdentity(d);
+      if (!id || seenIds.has(id)) return '';
+      seenIds.add(id);
+      return `<option value="${esc(id)}">${esc(d.label)} (${esc(id)})</option>`;
+    }).filter(Boolean).join('');
+    const createForm = canManage ? `<form class="sheet-form" id="providerCredentialCreateForm"><label for="providerCredentialId">Provider identity</label><input class="sheet-input" id="providerCredentialId" name="providerId" list="providerIdentitySuggestions" required maxlength="128" placeholder="e.g. cloudflare, openai, anthropic" autocomplete="off"><datalist id="providerIdentitySuggestions">${idOptions}</datalist><label for="providerCredentialLabel">Account label</label><input class="sheet-input" id="providerCredentialLabel" name="label" maxlength="80" placeholder="Personal API key" autocomplete="off"><label for="providerCredentialValue">API key</label><input class="sheet-input" id="providerCredentialValue" name="value" type="password" required maxlength="16384" autocomplete="new-password" spellcheck="false"><button class="btn btn-block" type="submit">Save credential account</button><p class="sheet-note">Use the canonical provider identity (for example <code>cloudflare</code> for Cloudflare Workers AI). The key is sent directly to the daemon and never saved in browser storage.</p></form>` : '';
     const accountMarkup = accounts.length ? `<div class="sheet-list">${accounts.map(account => `<div class="sheet-item"><strong>${esc(account.label)} · ${esc(account.providerId)}</strong><small>${esc(account.status)} · ${esc(account.type)} · created ${esc(new Date(Number(account.createdAt || 0)).toLocaleString())}</small><small>Account ${esc(account.accountId)} · reference ${esc(account.id)}</small><small>Stored credential only; attaching it to an active provider profile remains a separate provider-profile action.</small>${account.expiresAt ? `<small>Expires ${esc(new Date(Number(account.expiresAt)).toLocaleString())}</small>` : ''}${canManage ? `<div class="item-actions"><button class="btn" data-action="provider-credential-rename" data-credential-id="${esc(account.id)}" data-label="${esc(account.label)}" type="button">Rename</button>${account.status === 'active' ? `<button class="btn" data-action="provider-credential-revoke" data-credential-id="${esc(account.id)}" type="button">Revoke</button>` : ''}<button class="btn btn-danger" data-action="provider-credential-remove" data-credential-id="${esc(account.id)}" type="button">Remove</button></div>` : ''}</div>`).join('')}</div>` : '<p class="sheet-note">No provider credential accounts are stored yet.</p>';
     const auditMarkup = (audit.events || []).length ? `<div class="sheet-list">${[...(audit.events || [])].reverse().map(item => `<div class="sheet-item"><strong>${esc(item.action)} · ${esc(item.providerId)}</strong><small>${esc(new Date(Number(item.at || 0)).toLocaleString())} · account ${esc(item.accountId)}</small><small>Actor: ${esc(item.actor?.type || 'unknown')}${item.actor?.id ? ` (${esc(item.actor.id)})` : ''}${item.changedFields?.length ? ` · changed ${esc(item.changedFields.join(', '))}` : ''}</small></div>`).join('')}</div>` : '<p class="sheet-note">No credential audit events have been recorded.</p>';
-    $('#sheetBody').innerHTML = `${approval}${createForm}<div class="sheet-item"><strong>Stored accounts (${accounts.length})</strong><small>Account metadata only. Secret values are never included in this view.</small></div>${accountMarkup}<button class="sheet-action" data-action="provider-profiles" type="button">Manage provider profiles and attach accounts</button><div class="sheet-item"><strong>Recent credential audit</strong><small>Latest ${Math.min((audit.events || []).length, 100)} events</small></div>${auditMarkup}<button class="sheet-action" data-action="provider-accounts-refresh" type="button">Refresh accounts and audit</button>`;
+    $('#sheetBody').innerHTML = `<button class="sheet-action" data-action="runtime" type="button">← Back to Runtime</button>${approval}${createForm}<div class="sheet-item"><strong>Stored accounts (${accounts.length})</strong><small>Account metadata only. Secret values are never included in this view.</small></div>${accountMarkup}<button class="sheet-action" data-action="provider-profiles" type="button">Manage provider profiles and attach accounts${icon('chevron-right')}</button><div class="sheet-item"><strong>Recent credential audit</strong><small>Latest ${Math.min((audit.events || []).length, 100)} events</small></div>${auditMarkup}<button class="sheet-action" data-action="provider-accounts-refresh" type="button">Refresh accounts and audit</button>`;
   } catch (error) {
     $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load provider accounts')}</p><button class="btn" data-action="provider-accounts-refresh" type="button">Retry</button>`;
   }
+}
+
+function isCloudflareDescriptor(descriptorId) {
+  return descriptorId === 'cloudflare-workers-ai' || descriptorId === 'cloudflare-ai-gateway';
+}
+function extractCloudflareIds(baseUrl, descriptorId) {
+  const raw = String(baseUrl || '').trim();
+  const isPlaceholder = (v) => !v || /^YOUR_/i.test(v) || /^\{.+\}$/.test(v);
+  if (!raw || !isCloudflareDescriptor(descriptorId)) return { accountId: '', gatewayId: '' };
+  if (descriptorId === 'cloudflare-ai-gateway') {
+    const m = raw.match(/gateway\.ai\.cloudflare\.com\/v1\/([^/?#]+)(?:\/([^/?#]+))?/i);
+    const acc = m?.[1] ? decodeURIComponent(m[1]) : '';
+    const gw = m?.[2] ? decodeURIComponent(m[2]) : '';
+    return { accountId: isPlaceholder(acc) ? '' : acc, gatewayId: isPlaceholder(gw) ? '' : gw };
+  }
+  const m = raw.match(/api\.cloudflare\.com\/client\/v4\/accounts\/([^/?#]+)/i);
+  const acc = m?.[1] ? decodeURIComponent(m[1]) : '';
+  return { accountId: isPlaceholder(acc) ? '' : acc, gatewayId: '' };
+}
+function buildCloudflareBaseUrl(descriptorId, accountId, gatewayId, currentBaseUrl) {
+  const acc = String(accountId || '').trim() || 'YOUR_ACCOUNT_ID';
+  if (descriptorId === 'cloudflare-ai-gateway') {
+    const gw = String(gatewayId || '').trim() || 'YOUR_GATEWAY_ID';
+    const current = String(currentBaseUrl || '').trim();
+    const suffixMatch = current.match(/gateway\.ai\.cloudflare\.com\/v1\/[^/?#]+\/[^/?#]+(\/.*)?$/i);
+    const suffix = suffixMatch?.[1] && suffixMatch[1] !== '/' ? suffixMatch[1] : '/compat';
+    return `https://gateway.ai.cloudflare.com/v1/${encodeURIComponent(acc)}/${encodeURIComponent(gw)}${suffix}`;
+  }
+  return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(acc)}/ai/v1`;
+}
+function syncCloudflareFormBaseUrl(form) {
+  const descriptorId = $('#providerProfileDescriptor', form)?.value || '';
+  if (!isCloudflareDescriptor(descriptorId)) return;
+  const accountId = $('#providerProfileCloudflareAccountId', form)?.value.trim() || '';
+  const gatewayId = $('#providerProfileCloudflareGatewayId', form)?.value.trim() || '';
+  const baseUrl = $('#providerProfileBaseUrl', form);
+  if (!baseUrl) return;
+  baseUrl.value = buildCloudflareBaseUrl(descriptorId, accountId, gatewayId, baseUrl.value);
 }
 
 function providerProfileIdentity(profile) {
@@ -1812,15 +2150,17 @@ function updateProviderProfileAuthOptions(form) {
   const canReuseAccount = form.dataset.hasCredential === 'true'
     && descriptor.value === form.dataset.originalDescriptor
     && identity === form.dataset.credentialIdentity;
-  const methods = supported.filter(method => method !== 'api-key' || canReuseAccount);
+  const methods = [...supported];
+  if (supported.includes('environment') && !methods.includes('api-key')) methods.unshift('api-key');
   const previous = authSelect.value;
   authSelect.innerHTML = methods.map(method => {
     const label = method === 'none' ? 'No authentication'
+      : method === 'api-key' ? (canReuseAccount ? 'Attached credential account (or replace API key)' : 'API key (save & attach now)')
       : method === 'environment' ? 'Environment variable'
       : method === 'oauth' ? 'OAuth sign-in (PKCE)'
       : method === 'device-code' ? 'OAuth device-code sign-in'
       : method === 'command' ? 'Run trusted local command'
-      : method === 'cloud-identity' ? cloudIdentityLabel : 'Attached credential account';
+      : method === 'cloud-identity' ? cloudIdentityLabel : method;
     return `<option value="${method}">${label}</option>`;
   }).join('');
   if (!methods.length) {
@@ -1828,13 +2168,25 @@ function updateProviderProfileAuthOptions(form) {
     authSelect.disabled = true;
   } else {
     authSelect.disabled = false;
-    authSelect.value = methods.includes(previous) ? previous : methods[0];
+    authSelect.value = methods.includes(previous) ? previous : (methods.includes('api-key') ? 'api-key' : methods[0]);
   }
+  const envWrap = $('#providerProfileEnvWrap', form);
   const envField = $('#providerProfileApiKeyEnv', form);
+  const keyWrap = $('#providerProfileInlineKeyWrap', form);
+  const keyField = $('#providerProfileInlineApiKey', form);
+  const useEnv = authSelect.value === 'environment';
+  const useInlineKey = authSelect.value === 'api-key';
+  if (envWrap) envWrap.hidden = !useEnv;
   if (envField) {
-    const useEnv = authSelect.value === 'environment';
     envField.disabled = !useEnv;
     envField.required = useEnv;
+    const defaultEnv = descriptor.dataset.defaultApiKeyEnv || '';
+    if (useEnv && !envField.value.trim() && defaultEnv) envField.value = defaultEnv;
+  }
+  if (keyWrap) keyWrap.hidden = !useInlineKey;
+  if (keyField) {
+    keyField.disabled = !useInlineKey;
+    keyField.required = useInlineKey && !canReuseAccount;
   }
 }
 
@@ -1853,32 +2205,60 @@ function renderProviderProfileForm(profile, catalog) {
         ? 'Google Vertex uses Application Default Credentials. Run gcloud auth application-default login or configure GOOGLE_APPLICATION_CREDENTIALS, then select a project and location. Access tokens are refreshed in memory and never stored in the profile.'
         : 'Cloud identity is available only when the selected provider explicitly implements a trusted identity strategy.';
   const canReuseAccount = Boolean(profile?.credentialRef && profile?.descriptorId === selectedDescriptor);
+  const availableMethods = [...declaredAuth];
+  if (declaredAuth.includes('environment') && !availableMethods.includes('api-key')) availableMethods.unshift('api-key');
   const initialMode = profile?.authMethod || (profile?.credentialRef ? 'api-key' : profile?.apiKeyEnv ? 'environment' : undefined);
-  const mode = initialMode && declaredAuth.includes(initialMode) && (initialMode !== 'api-key' || canReuseAccount)
+  const mode = initialMode && availableMethods.includes(initialMode)
     ? initialMode
-    : declaredAuth.find(method => method !== 'api-key') || declaredAuth[0] || '';
-  const descriptorOptions = descriptors.map(item => `<option value="${esc(item.id)}" data-auth-methods="${esc(JSON.stringify(item.authMethods || []))}" data-oauth-ready="${item.oauth ? 'true' : 'false'}" data-device-code-ready="${item.deviceCode ? 'true' : 'false'}" data-command-auth-ready="${item.commandAuth ? 'true' : 'false'}" data-cloud-identity-ready="${item.cloudIdentity ? 'true' : 'false'}" data-cloud-identity-label="${esc(item.cloudIdentity?.label || 'Cloud identity')}" data-cloud-identity-strategy="${esc(item.cloudIdentity?.strategy || '')}" data-default-base-url="${esc(item.defaultBaseUrl || '')}" data-identity="${esc(profileDescriptorIdentity(item))}" ${item.id === selectedDescriptor ? 'selected' : ''}>${esc(item.label)} · ${esc(item.id)} · ${esc(item.adapterId)}</option>`).join('');
-  const modeOptions = declaredAuth.filter(method => method !== 'api-key' || canReuseAccount).map(method => {
+    : availableMethods.includes('api-key') ? 'api-key' : availableMethods[0] || '';
+  const defaultEnvName = (d) => d?.defaultApiKeyEnv || (Array.isArray(d?.envVars) && d.envVars[0]) || (profileDescriptorIdentity(d) ? `${profileDescriptorIdentity(d).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : 'PROVIDER_API_KEY');
+  const descriptorOptions = descriptors.map(item => `<option value="${esc(item.id)}" data-auth-methods="${esc(JSON.stringify(item.authMethods || []))}" data-oauth-ready="${item.oauth ? 'true' : 'false'}" data-device-code-ready="${item.deviceCode ? 'true' : 'false'}" data-command-auth-ready="${item.commandAuth ? 'true' : 'false'}" data-cloud-identity-ready="${item.cloudIdentity ? 'true' : 'false'}" data-cloud-identity-label="${esc(item.cloudIdentity?.label || 'Cloud identity')}" data-cloud-identity-strategy="${esc(item.cloudIdentity?.strategy || '')}" data-default-base-url="${esc(item.defaultBaseUrl || '')}" data-default-api-key-env="${esc(defaultEnvName(item))}" data-identity="${esc(profileDescriptorIdentity(item))}" ${item.id === selectedDescriptor ? 'selected' : ''}>${esc(item.label)} · identity: ${esc(profileDescriptorIdentity(item))}</option>`).join('');
+  const modeOptions = availableMethods.map(method => {
     const label = method === 'none' ? 'No authentication'
+      : method === 'api-key' ? (canReuseAccount ? 'Attached credential account (or replace API key)' : 'API key (save & attach now)')
       : method === 'environment' ? 'Environment variable'
       : method === 'oauth' ? 'OAuth sign-in (PKCE)'
       : method === 'device-code' ? 'OAuth device-code sign-in'
       : method === 'command' ? 'Run trusted local command'
-      : method === 'cloud-identity' ? cloudIdentityLabel : 'Attached credential account';
+      : method === 'cloud-identity' ? cloudIdentityLabel : method;
     return `<option value="${method}" ${mode === method ? 'selected' : ''}>${label}</option>`;
   }).join('');
-  return `<form class="sheet-form" id="providerProfileForm" data-existing-name="${esc(profile?.name || '')}" data-has-credential="${profile?.credentialRef ? 'true' : 'false'}" data-original-descriptor="${esc(profile?.descriptorId || '')}" data-credential-identity="${esc(profile ? providerProfileIdentity(profile) : '')}">
-    <label for="providerProfileName">Profile name</label><input class="sheet-input" id="providerProfileName" name="name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" value="${esc(profile?.name || '')}" placeholder="personal-openai" autocomplete="off">
-    <label for="providerProfileDescriptor">Provider descriptor</label><select class="sheet-input" id="providerProfileDescriptor" name="descriptorId" required>${descriptorOptions}</select>
-    <label for="providerProfileIdentity">Provider identity override (optional)</label><input class="sheet-input" id="providerProfileIdentity" name="providerId" maxlength="96" value="${esc(profile?.providerId || '')}" placeholder="Defaults to provider identity" autocomplete="off">
+  const existingHeaders = profile?.headers && typeof profile.headers === 'object'
+    ? Object.entries(profile.headers).map(([k, v]) => `${k}: ${v}`).join('\n')
+    : '';
+  const isCf = isCloudflareDescriptor(selectedDescriptor);
+  const isCfGateway = selectedDescriptor === 'cloudflare-ai-gateway';
+  const cfIds = extractCloudflareIds(profile?.baseUrl || '', selectedDescriptor);
+  return `<button class="sheet-action" data-action="provider-profiles" type="button">← Back to Provider profiles</button><form class="sheet-form" id="providerProfileForm" data-existing-name="${esc(profile?.name || '')}" data-has-credential="${profile?.credentialRef ? 'true' : 'false'}" data-original-descriptor="${esc(profile?.descriptorId || '')}" data-credential-identity="${esc(profile ? providerProfileIdentity(profile) : '')}">
+    <label for="providerProfileName">Profile name</label><input class="sheet-input" id="providerProfileName" name="name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" value="${esc(profile?.name || '')}" placeholder="cloudflare-ai" autocomplete="off">
+    <label for="providerProfileDescriptor">Provider</label><select class="sheet-input" id="providerProfileDescriptor" name="descriptorId" required>${descriptorOptions}</select>
+    <label for="providerProfileIdentity">Provider identity override (optional)</label><input class="sheet-input" id="providerProfileIdentity" name="providerId" maxlength="96" value="${esc(profile?.providerId || '')}" placeholder="Defaults to ${esc(profileDescriptorIdentity(descriptor) || 'provider identity')}" autocomplete="off">
     <label for="providerProfileModel">Model</label><input class="sheet-input" id="providerProfileModel" name="model" required maxlength="256" value="${esc(profile?.model || '')}" placeholder="model-id" autocomplete="off">
+    <div id="providerProfileCloudflareSettings" class="cf-callout" ${isCf ? '' : 'hidden'}>
+      <label for="providerProfileCloudflareAccountId">Cloudflare Account ID</label>
+      <input class="sheet-input" id="providerProfileCloudflareAccountId" name="cloudflareAccountId" maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" value="${esc(cfIds.accountId)}" placeholder="32-character Cloudflare Account ID" autocomplete="off" spellcheck="false" ${isCf ? 'required' : 'disabled'}>
+      <div id="providerProfileCloudflareGatewayWrap" ${isCfGateway ? '' : 'hidden'}>
+        <label for="providerProfileCloudflareGatewayId">Cloudflare Gateway ID</label>
+        <input class="sheet-input" id="providerProfileCloudflareGatewayId" name="cloudflareGatewayId" maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" value="${esc(cfIds.gatewayId)}" placeholder="my-ai-gateway" autocomplete="off" spellcheck="false" ${isCfGateway ? 'required' : 'disabled'}>
+      </div>
+      <p class="sheet-note">Automatically fills the Base URL below — no need to edit YOUR_ACCOUNT_ID manually.</p>
+    </div>
     <label for="providerProfileBaseUrl">Base URL</label><input class="sheet-input" id="providerProfileBaseUrl" name="baseUrl" data-descriptor-default-base-url="${esc(descriptor?.defaultBaseUrl || '')}" required maxlength="2048" value="${esc(profile?.baseUrl || descriptor?.defaultBaseUrl || '')}" placeholder="https://api.example.com/v1" autocomplete="url">
     <div id="providerProfileVertexSettings" ${descriptor?.cloudIdentity?.strategy === 'google-adc' ? '' : 'hidden'}>
       <label for="providerProfileVertexProject">Google Cloud project ID</label><input class="sheet-input" id="providerProfileVertexProject" name="vertexProject" maxlength="30" ${descriptor?.cloudIdentity?.strategy === 'google-adc' ? 'required pattern="[a-z][a-z0-9-]{4,28}[a-z0-9]"' : ''} value="${esc(profile?.vertexProject || '')}" placeholder="my-google-cloud-project" autocomplete="off">
       <label for="providerProfileVertexLocation">Vertex location</label><input class="sheet-input" id="providerProfileVertexLocation" name="vertexLocation" maxlength="64" pattern="(global|us|eu|[a-z]+(-[a-z]+)+[0-9]+)" value="${esc(profile?.vertexLocation || 'global')}" placeholder="global or us-central1" autocomplete="off">
     </div>
     <label for="providerProfileAuth">Authentication</label><select class="sheet-input" id="providerProfileAuth" name="authMethod" ${modeOptions ? '' : 'disabled'}>${modeOptions || '<option value="">No supported auth method in this build</option>'}</select>
-    <label for="providerProfileApiKeyEnv">API-key environment variable</label><input class="sheet-input" id="providerProfileApiKeyEnv" name="apiKeyEnv" maxlength="128" value="${esc(profile?.apiKeyEnv || '')}" placeholder="PROVIDER_API_KEY" autocomplete="off" spellcheck="false" ${mode === 'environment' ? 'required' : 'disabled'}>
+    <div id="providerProfileInlineKeyWrap" ${mode === 'api-key' ? '' : 'hidden'}>
+      <label for="providerProfileInlineApiKey">API key ${canReuseAccount ? '(leave blank to keep attached account)' : ''}</label>
+      <input class="sheet-input" id="providerProfileInlineApiKey" name="inlineApiKey" type="password" maxlength="16384" autocomplete="new-password" spellcheck="false" placeholder="${canReuseAccount ? 'Keep existing credential' : 'Paste provider API key'}" ${mode === 'api-key' ? (canReuseAccount ? '' : 'required') : 'disabled'}>
+    </div>
+    <div id="providerProfileEnvWrap" ${mode === 'environment' ? '' : 'hidden'}>
+      <label for="providerProfileApiKeyEnv">API-key environment variable</label>
+      <input class="sheet-input" id="providerProfileApiKeyEnv" name="apiKeyEnv" maxlength="128" value="${esc(profile?.apiKeyEnv || defaultEnvName(descriptor))}" placeholder="PROVIDER_API_KEY" autocomplete="off" spellcheck="false" ${mode === 'environment' ? 'required' : 'disabled'}>
+    </div>
+    <label for="providerProfileHeaders">Custom HTTP headers (optional, one <code>Name: value</code> per line)</label>
+    <textarea class="sheet-textarea" id="providerProfileHeaders" name="headers" rows="2" placeholder="cf-aig-gateway-id: default" spellcheck="false">${esc(existingHeaders)}</textarea>
     <button class="btn btn-block" type="submit" ${modeOptions ? '' : 'disabled'}>${editing ? 'Save profile changes' : 'Create provider profile'}</button>
     <p class="sheet-note">Only methods declared by the selected provider descriptor are offered. OAuth authorization-code uses PKCE S256 and requires a callback URL; device-code authorization opens the provider verification page and uses a short user code without a local callback listener. OAuth tokens remain in the daemon credential store. Command authentication runs a fixed executable from an explicitly trusted local provider plugin, without a shell.</p><p class="sheet-note" id="providerProfileCloudIdentityNote">${esc(cloudIdentityNote)}</p>
   </form>`;
@@ -1983,7 +2363,7 @@ async function openProviderModels(profileName, refresh = false) {
       : '<p class="sheet-note">The provider returned no usable models. Your configured model remains unchanged.</p>';
     $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>${models.length} models · ${esc(result.adapterId)}</strong><small>Discovery: ${esc(result.discoveryMethod || 'adapter')} · Source: provider-native · Cache: ${esc(result.cacheStatus)} · Retrieved ${esc(new Date(Number(result.fetchedAt)).toLocaleString())}</small>${result.warning ? `<p>${esc(result.warning)}</p>` : ''}<small>Discovery is read-only. It does not change the profile’s selected model.</small></div>${modelMarkup}<button class="btn btn-block" data-action="provider-profile-discover-models-refresh" data-profile-name="${esc(profileName)}" type="button">Refresh model list</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
   } catch (error) {
-    $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not discover provider models')}</p><button class="btn" data-action="provider-profile-discover-models-refresh" data-profile-name="${esc(profileName)}" type="button">Retry discovery</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
+    $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>Native model discovery unavailable</strong><p>${esc(error.message || 'Could not discover provider models')}</p><small>Some OpenAI-compatible gateways do not expose a <code>/models</code> endpoint. You can browse the public model catalogue or type any model ID directly in the profile.</small></div><div class="item-actions" style="padding:0 10px 8px"><button class="btn" data-action="provider-profile-discover-models-refresh" data-profile-name="${esc(profileName)}" type="button">Retry discovery</button><button class="btn" data-action="public-provider-catalog" type="button">Browse public catalogue</button></div><button class="sheet-action" data-action="provider-profiles" type="button">← Back to provider profiles</button>`;
   }
 }
 
@@ -2093,7 +2473,7 @@ async function openPublicProviderCatalog(query = '', providerId = undefined, ref
       return;
     }
     const providers = result.providers || [];
-    const providerMarkup = providers.length ? `<div class="sheet-list">${providers.map(provider => `<div class="sheet-item"><strong>${esc(provider.name)}</strong><small>${esc(provider.id)} · ${Number(provider.modelCount).toLocaleString()} models · ${Number(provider.matchingModelCount).toLocaleString()} candidate adapter matches</small><small>${provider.matchingAdapterId ? `Candidate adapter: ${esc(provider.matchingAdapterId)} (not a compatibility guarantee)` : provider.adapterSupport === 'unsupported' ? `No mapped TermAgent adapter (${esc(provider.sdkPackage || 'SDK unspecified')})` : 'Adapter compatibility unknown'}</small><button class="btn" data-action="public-provider-catalog-provider" data-provider-id="${esc(provider.id)}" type="button">Browse models</button>${provider.doc ? `<a class="sheet-link" href="${esc(provider.doc)}" target="_blank" rel="noopener noreferrer">Provider documentation</a>` : ''}</div>`).join('')}</div>` : '<p class="sheet-note">No providers matched this search.</p>';
+    const providerMarkup = providers.length ? `<div class="sheet-list">${providers.map(provider => `<div class="sheet-item"><strong>${esc(provider.name)}</strong><small>${esc(provider.id)} · ${Number(provider.modelCount).toLocaleString()} models · ${Number(provider.matchingModelCount).toLocaleString()} candidate adapter matches</small><small>${provider.matchingAdapterId ? `Candidate adapter: ${esc(provider.matchingAdapterId)} (not a compatibility guarantee)` : provider.adapterSupport === 'unsupported' ? `No mapped TermAgent adapter (${esc(provider.sdkPackage || 'SDK unspecified')})` : 'Adapter compatibility unknown'}</small><div class="item-actions"><button class="btn" data-action="public-provider-catalog-provider" data-provider-id="${esc(provider.id)}" type="button">Browse models</button>${provider.doc ? `<a class="sheet-link" href="${esc(provider.doc)}" target="_blank" rel="noopener noreferrer">Docs ↗</a>` : ''}</div></div>`).join('')}</div>` : '<p class="sheet-note">No providers matched this search.</p>';
     $('#sheetBody').innerHTML = `<div class="sheet-item"><strong>models.dev · ${Number(result.total).toLocaleString()} providers</strong><small>${freshness}</small>${result.warning ? `<small>${esc(result.warning)}</small>` : ''}<small>Public catalogue data is descriptive only. It does not register providers, authenticate accounts, or guarantee protocol compatibility.</small></div>${searchForm}${providerMarkup}<button class="btn" data-action="public-provider-catalog-refresh" type="button">Refresh catalogue</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
   } catch (error) {
     $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load public provider catalogue')}</p><button class="btn" data-action="public-provider-catalog-refresh" type="button">Retry</button><button class="sheet-action" data-action="provider-profiles" type="button">Back to provider profiles</button>`;
@@ -2143,7 +2523,8 @@ async function openProviderProfiles() {
       return `<div class="sheet-item"><strong>${esc(profile.name)} ${active ? '<span class="tag">Active</span>' : ''}</strong><small>${esc(profile.descriptorId || profile.provider)} · ${esc(profile.model)}</small><small>${esc(profile.baseUrl)} · identity ${esc(identity)}</small><small>Authentication: ${esc(profile.authMethod || 'none')} · ${profile.authMethod === 'cloud-identity' ? 'cloud identity configured' : profile.apiKeyConfigured ? 'credential configured' : 'no usable credential'}</small><small>Attached account: ${attached ? `${esc(attached.label)} (${esc(attached.status)})` : 'none'}</small>${attachControl}${oauthControl}${deviceCodeControl}${commandAuthControl}${discoverModelsControl}${vertexToolsControl}${canManage ? `<div class="item-actions"><button class="btn" data-action="provider-profile-edit" data-profile-name="${esc(profile.name)}" type="button">Edit</button>${active ? '' : `<button class="btn" data-action="provider-profile-activate" data-profile-name="${esc(profile.name)}" type="button">Set active</button>`}<button class="btn btn-danger" data-action="provider-profile-remove" data-profile-name="${esc(profile.name)}" type="button">Remove</button></div>` : ''}</div>`;
     }).join('')}</div>` : '<p class="sheet-note">No provider profiles are configured. Create a profile to keep model and endpoint settings separate from credential accounts.</p>';
     const descriptors = (catalog.descriptors || []).length;
-    $('#sheetBody').innerHTML = `${approval}<button class="btn btn-block" data-action="public-provider-catalog" type="button">Browse public model catalogue</button><div class="sheet-item"><strong>Active provider profile</strong><small>${esc(catalog.activeName || 'Environment / default configuration')} · ${esc(state.info?.provider || 'provider unknown')} · ${esc(state.info?.model || 'model unknown')}</small><small>Profile edits are applied to the daemon router. Running turns keep their already-resolved route.</small></div>${canManage ? '<button class="btn btn-block" data-action="provider-profile-add" type="button">Add provider profile</button>' : ''}<div class="sheet-item"><strong>Configured profiles (${profiles.length})</strong><small>${descriptors} registered provider descriptors · ${accounts.length} stored accounts</small></div>${profileMarkup}<div class="sheet-item"><strong>Account attachment rules</strong><small>An account can only be attached when its provider identity exactly matches the profile identity. Credentials are never copied into profile config or browser storage.</small></div><button class="sheet-action" data-action="provider-profiles-refresh" type="button">Refresh profiles and accounts</button><button class="sheet-action" data-action="provider-accounts" type="button">Open credential accounts</button>`;
+    const accountWord = accounts.length === 1 ? 'stored account' : 'stored accounts';
+    $('#sheetBody').innerHTML = `<button class="sheet-action" data-action="runtime" type="button">← Back to Runtime</button>${approval}<button class="btn btn-block" data-action="public-provider-catalog" type="button">Browse public model catalogue</button><div class="sheet-item"><strong>Active provider profile</strong><small>${esc(catalog.activeName || 'Environment / default configuration')} · ${esc(state.info?.provider || 'provider unknown')} · ${esc(state.info?.model || 'model unknown')}</small><small>Profile edits are applied to the daemon router. Running turns keep their already-resolved route.</small></div>${canManage ? '<button class="btn btn-block" data-action="provider-profile-add" type="button">Add provider profile</button>' : ''}<div class="sheet-item"><strong>Configured profiles (${profiles.length})</strong><small>${descriptors} registered provider descriptors · ${accounts.length} ${accountWord}</small></div>${profileMarkup}<div class="sheet-item"><strong>Account attachment rules</strong><small>An account can only be attached when its provider identity exactly matches the profile identity. Credentials are never copied into profile config or browser storage.</small></div><button class="sheet-action" data-action="provider-profiles-refresh" type="button">Refresh profiles and accounts</button><button class="sheet-action" data-action="provider-accounts" type="button">Open credential accounts${icon('chevron-right')}</button>`;
   } catch (error) {
     $('#sheetBody').innerHTML = `<p class="sheet-note">${esc(error.message || 'Could not load provider profiles')}</p><button class="btn" data-action="provider-profiles-refresh" type="button">Retry</button>`;
   }
@@ -2156,7 +2537,8 @@ async function openRuntime() {
   const deviceMarkup = device
     ? `<div class="sheet-item"><strong>Paired device</strong><small>${esc(device.name || 'TermAgent Web')} · expires ${esc(new Date(Number(device.expiresAt || 0)).toLocaleString())}</small><small>Device ID: ${esc(device.id || 'unknown')}</small><small>Scopes: ${esc((device.scopes || []).join(', '))}</small></div><button class="sheet-action danger" data-action="revoke-device" type="button">Revoke this device token ${icon('lock')}</button>`
     : `<div class="sheet-item"><strong>Authentication</strong><small>${esc(auth?.authType || 'Not reported')} · no paired-device record</small></div>`;
-  openSheet('Runtime', `<div class="sheet-item"><strong>Connection</strong><small>${esc(location.origin)} · ${state.wasConnected ? 'connected' : 'not connected'}</small></div><div class="sheet-item"><strong>Version</strong><small>${esc(info.version || 'Unknown')}</small></div><div class="sheet-item"><strong>Workspace</strong><small>${esc(info.cwd || 'Unknown')}</small></div><div class="sheet-item"><strong>Provider / model</strong><small>${esc(info.provider || 'Unknown')} · ${esc(info.model || 'Unknown')}</small></div>${deviceMarkup}<button class="sheet-action" data-action="provider-profiles" type="button">Provider profiles and activation ${icon('sliders')}</button><button class="sheet-action" data-action="provider-accounts" type="button">Provider accounts and audit ${icon('key')}</button><div class="sheet-item"><strong>Available protocol features</strong><p>${esc((info.features || []).join(', ') || 'Feature list unavailable')}</p></div><button class="sheet-action" data-action="reconnect" type="button">Reconnect runtime ${icon('replay')}</button><button class="sheet-action danger" data-action="disconnect" type="button">Clear in-memory token</button><p class="sheet-note">Device tokens are not written to browser storage. Revoking this device immediately blocks future requests and closes its live streams.</p>`);
+  const features = Array.isArray(info.features) ? info.features : [];
+  openSheet('Runtime', `<div class="sheet-item"><strong>Connection</strong><small>${esc(location.origin)} · ${state.wasConnected ? 'connected' : 'not connected'}</small></div><div class="sheet-item"><strong>Version</strong><small>${esc(info.version || 'Unknown')}</small></div><div class="sheet-item"><strong>Workspace</strong><small>${esc(info.cwd || 'Unknown')}</small></div><div class="sheet-item"><strong>Provider / model</strong><small>${esc(info.provider || 'Unknown')} · ${esc(info.model || 'Unknown')}</small></div>${deviceMarkup}<button class="sheet-action" data-action="provider-profiles" type="button"><span>Provider profiles and activation</span>${icon('chevron-right')}</button><button class="sheet-action" data-action="provider-accounts" type="button"><span>Provider accounts and audit</span>${icon('chevron-right')}</button><details class="sheet-details"><summary>Available protocol features (${features.length})</summary><p>${esc(features.join(', ') || 'Feature list unavailable')}</p></details><button class="sheet-action" data-action="reconnect" type="button"><span>Reconnect runtime</span>${icon('replay')}</button><button class="sheet-action danger" data-action="disconnect" type="button">Clear in-memory token</button><p class="sheet-note">Device tokens are not written to browser storage. Revoking this device immediately blocks future requests and closes its live streams.</p>`);
 }
 function openHelp() {
   openSheet('Web View commands', `<div class="sheet-list">${SLASH_COMMANDS.map((item) => `<div class="sheet-item"><strong>${esc(item.command)}</strong><p>${esc(item.desc)}</p></div>`).join('')}</div><p class="sheet-note">Enter sends on desktop. On touch devices, Enter inserts a newline; use the send button or Ctrl/⌘ + Enter.</p>`);
@@ -2165,9 +2547,366 @@ function openHelp() {
 $('#subagentsBtn').addEventListener('click', () => void openSubagents());
 $('#tasksBtn').addEventListener('click', () => void openTasks());
 $('#checkpointsBtn').addEventListener('click', () => void openCheckpoints());
+$('#memoryBtn').addEventListener('click', () => void openMemory());
+
+/* ── P2 Feature Parity Panels: MCP, Extensions (Plugins & Skills), Automations & Health, Telegram ── */
+async function refreshP2Counts() {
+  if (!state.client) return;
+  try {
+    const [mcpRes, skillsRes, schedRes, tgRes] = await Promise.allSettled([
+      state.client.listMCPServers(),
+      state.client.listSkills(),
+      state.client.listSchedules(false),
+      state.client.telegramStatus(),
+    ]);
+    if (mcpRes.status === 'fulfilled') {
+      const badge = $('#mcpCount');
+      if (badge) badge.textContent = String((mcpRes.value?.servers || []).length);
+    }
+    if (skillsRes.status === 'fulfilled') {
+      const badge = $('#extensionsCount');
+      if (badge) badge.textContent = String((skillsRes.value?.skills || []).length);
+    }
+    if (schedRes.status === 'fulfilled') {
+      const badge = $('#automationsCount');
+      if (badge) badge.textContent = String((schedRes.value?.schedules || []).length);
+    }
+    if (tgRes.status === 'fulfilled') {
+      const badge = $('#telegramBadge');
+      const tg = tgRes.value || {};
+      if (badge) badge.textContent = tg.paired ? 'Paired' : (tg.tokenConfigured ?? tg.configured) ? 'Ready' : 'Off';
+    }
+  } catch {}
+}
+
+function p2StatusTone(status) {
+  const s = String(status || '').toLowerCase();
+  if (['connected', 'healthy', 'active', 'ok', 'delivered', 'paired', 'ready'].includes(s)) return 'ok';
+  if (['connecting', 'paused', 'degraded', 'pending', 'queued', 'reconnecting'].includes(s)) return 'warn';
+  if (['error', 'failed', 'dead_letter', 'unhealthy', 'disconnected', 'revoked'].includes(s)) return 'err';
+  return '';
+}
+
+async function openMcp(showAddForm = false) {
+  setDrawer(false);
+  openSheet('MCP servers', '<p class="sheet-note">Loading MCP servers…</p>', { kind: 'mcp' });
+  try {
+    const data = await state.client.listMCPServers();
+    const servers = data?.servers || [];
+    const badge = $('#mcpCount');
+    if (badge) badge.textContent = String(servers.length);
+    const listHtml = servers.length
+      ? `<div>${servers.map((srv) => {
+          const connected = srv.status === 'connected';
+          const toolsCount = Array.isArray(srv.tools) ? srv.tools.length : Number(srv.toolCount || 0);
+          const promptsCount = Array.isArray(srv.prompts) ? srv.prompts.length : Number(srv.promptCount || 0);
+          const resCount = Array.isArray(srv.resources) ? srv.resources.length : Number(srv.resourceCount || 0);
+          const transport = srv.transport || srv.config?.transport || (srv.config?.url ? 'streamable-http' : 'stdio');
+          return `<div class="p2-card">
+            <div class="p2-head-row">
+              <strong>${esc(srv.name)}</strong>
+              <span class="p2-status" data-tone="${p2StatusTone(srv.status)}">${esc(srv.status || 'disconnected')}</span>
+            </div>
+            <small>${esc(transport)} · ${toolsCount} tools · ${promptsCount} prompts · ${resCount} resources</small>
+            ${srv.lastError ? `<small style="color:var(--red)">${esc(srv.lastError)}</small>` : ''}
+            <div class="p2-actions ${connected ? 'p2-actions-3' : 'p2-actions-2'}">
+              ${connected
+                ? `<button class="p2-btn" type="button" data-action="mcp-disconnect" data-mcp-name="${esc(srv.name)}">Disconnect</button>
+                   <button class="p2-btn" type="button" data-action="mcp-reconnect" data-mcp-name="${esc(srv.name)}">Reconnect</button>`
+                : `<button class="p2-btn is-primary" type="button" data-action="mcp-connect" data-mcp-name="${esc(srv.name)}">Connect</button>`}
+              <button class="p2-btn is-danger" type="button" data-action="mcp-remove" data-mcp-name="${esc(srv.name)}">Remove</button>
+            </div>
+          </div>`;
+        }).join('')}</div>`
+      : '<div class="p2-card"><strong>No MCP servers configured</strong><p>Add a stdio or Streamable HTTP MCP server to expose external tools, prompts, and resources.</p></div>';
+    const addFormHtml = showAddForm ? `
+      <form class="sheet-form p2-card" id="mcpAddForm" style="margin-bottom:10px">
+        <label for="mcpName">Server name</label>
+        <input class="sheet-input" id="mcpName" name="name" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="filesystem" autocomplete="off">
+        <label for="mcpTransport">Transport</label>
+        <select class="sheet-input" id="mcpTransport" name="transport">
+          <option value="stdio">stdio (local command)</option>
+          <option value="streamable-http">streamable-http (remote URL)</option>
+        </select>
+        <div id="mcpStdioFields">
+          <label for="mcpCommand">Command</label>
+          <input class="sheet-input" id="mcpCommand" name="command" placeholder="npx" autocomplete="off">
+          <label for="mcpArgs">Arguments (space-separated)</label>
+          <input class="sheet-input" id="mcpArgs" name="args" placeholder="-y @modelcontextprotocol/server-filesystem ." autocomplete="off">
+        </div>
+        <div id="mcpHttpFields" hidden>
+          <label for="mcpUrl">Server URL</label>
+          <input class="sheet-input" id="mcpUrl" name="url" placeholder="https://mcp.example.com/mcp" autocomplete="url">
+        </div>
+        <div class="p2-actions p2-actions-2" style="margin-top:8px">
+          <button class="p2-btn is-primary" type="submit">Add server</button>
+          <button class="p2-btn" type="button" data-action="mcp">Cancel</button>
+        </div>
+      </form>` : '';
+    openSheet('MCP servers', `
+      <div class="p2-toolbar">
+        <button class="p2-btn is-primary" type="button" data-action="mcp-add-form">+ Add server</button>
+        <button class="p2-btn" type="button" data-action="mcp">Refresh</button>
+      </div>
+      ${addFormHtml}
+      ${listHtml}
+    `, { kind: 'mcp' });
+  } catch (error) {
+    openSheet('MCP servers', `<div class="sheet-item"><strong>Could not load MCP servers</strong><p>${esc(error.message || 'Request failed')}</p></div>`, { kind: 'mcp' });
+  }
+}
+
+function formatInstallsCompact(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
+  return String(num);
+}
+
+async function openExtensions({ tab = 'skills', query = '', refresh = false } = {}) {
+  setDrawer(false);
+  const tabsHtml = `<div class="seg p2-tabs">
+    <button type="button" data-action="extensions-tab" data-tab="skills" aria-pressed="${tab === 'skills'}">Skills</button>
+    <button type="button" data-action="extensions-tab" data-tab="discover" aria-pressed="${tab === 'discover'}">Discover</button>
+    <button type="button" data-action="extensions-tab" data-tab="plugins" aria-pressed="${tab === 'plugins'}">Plugins</button>
+  </div>`;
+  openSheet('Extensions', `${tabsHtml}<p class="sheet-note">Loading ${esc(tab)}…</p>`, { kind: 'extensions' });
+  try {
+    let bodyHtml = '';
+    if (tab === 'skills') {
+      const data = await state.client.listSkills();
+      const skills = data?.skills || [];
+      const badge = $('#extensionsCount');
+      if (badge) badge.textContent = String(skills.length);
+      bodyHtml = skills.length
+        ? `<div>${skills.map((s) => `<div class="p2-card">
+            <div class="p2-head-row">
+              <strong>${esc(s.name || s.id)}</strong>
+              <span class="p2-meta-num">${s.commandName ? `/${esc(s.commandName)}` : 'installed'}</span>
+            </div>
+            <p>${esc(s.description || 'No description provided.')}</p>
+            <small>${s.userInvocable === false ? 'Model-only' : 'User & model invocable'}${s.argumentHint ? ` · args: ${esc(s.argumentHint)}` : ''}</small>
+          </div>`).join('')}</div>`
+        : `<div class="p2-card"><strong>No skills installed yet</strong><p>Switch to Discover to browse and install community skills from skills.sh.</p>
+           <div class="p2-actions"><button class="p2-btn is-primary" type="button" data-action="extensions-tab" data-tab="discover">Browse skills.sh</button></div></div>`;
+    } else if (tab === 'discover') {
+      const data = await state.client.discoverSkills(query, refresh);
+      const items = data?.skills || [];
+      const searchForm = `<form class="p2-search-row" id="skillsDiscoverForm">
+        <input class="sheet-input" id="skillsDiscoverQuery" name="q" type="search" value="${esc(query)}" placeholder="Search skills.sh…" autocomplete="off">
+        <button class="p2-btn is-primary" type="submit">Search</button>
+        <button class="p2-btn" type="button" data-action="extensions-discover-refresh">Refresh</button>
+      </form>`;
+      const metaNote = `<p class="p2-note">${esc(data?.source || 'skills.sh')} · ${items.length} skills · clones full folder (SKILL.md, references, scripts).</p>`;
+      const listHtml = items.length
+        ? `<div>${items.slice(0, 40).map((item) => {
+            const installs = formatInstallsCompact(item.installs);
+            return `<div class="p2-card">
+              <div class="p2-head-row">
+                <strong>${esc(item.name || item.skillId)}</strong>
+                ${installs ? `<span class="p2-meta-num">${esc(installs)} installs</span>` : ''}
+              </div>
+              <small>${esc(item.source)} / ${esc(item.skillId)}</small>
+              ${item.description ? `<p>${esc(item.description)}</p>` : ''}
+              <div class="p2-actions p2-actions-2">
+                <button class="p2-btn is-primary" type="button" data-action="skill-install" data-source="${esc(item.source)}" data-skill-id="${esc(item.skillId)}" data-skill-name="${esc(item.name || item.skillId)}" data-scope="user">Install (User)</button>
+                <button class="p2-btn" type="button" data-action="skill-install" data-source="${esc(item.source)}" data-skill-id="${esc(item.skillId)}" data-skill-name="${esc(item.name || item.skillId)}" data-scope="project">Install (Project)</button>
+              </div>
+            </div>`;
+          }).join('')}</div>`
+        : '<div class="p2-card"><strong>No matching skills found</strong><p>Try a different keyword or refresh the live skills.sh catalog.</p></div>';
+      bodyHtml = searchForm + metaNote + listHtml;
+    } else {
+      const data = await state.client.listPlugins();
+      const packages = data?.packages || [];
+      const installedEntries = Object.entries(data?.installed || {});
+      const marketplaces = Object.entries(data?.marketplaces || {});
+      const pkgHtml = packages.length
+        ? `<p class="sheet-group">Discovered plugin packages (${packages.length})</p><div>${packages.map((pkg) => `<div class="p2-card">
+            <div class="p2-head-row"><strong>${esc(pkg.name)}</strong><span class="p2-status" data-tone="${pkg.enabled ? 'ok' : 'warn'}">${pkg.enabled ? 'enabled' : 'disabled'}</span></div>
+            <small>${esc(pkg.version || 'local')} · ${esc(pkg.source || 'workspace')}</small>
+            ${pkg.description ? `<p>${esc(pkg.description)}</p>` : ''}
+          </div>`).join('')}</div>`
+        : '<div class="p2-card"><strong>No local plugin packages discovered</strong><p>Place plugins in <code>.termagent/plugins/</code> or install from a marketplace via <code>/plugins</code>.</p></div>';
+      const instHtml = installedEntries.length
+        ? `<p class="sheet-group">Installed marketplace plugins (${installedEntries.length})</p><div>${installedEntries.map(([key, val]) => `<div class="p2-card"><strong>${esc(key)}</strong><small>${esc(Array.isArray(val) ? `${val.length} install(s)` : (val?.version || 'installed'))}</small></div>`).join('')}</div>`
+        : '';
+      const mktHtml = marketplaces.length
+        ? `<p class="sheet-group">Configured marketplaces (${marketplaces.length})</p><div>${marketplaces.map(([name, m]) => `<div class="p2-card"><strong>${esc(name)}</strong><small>${esc(m?.source?.repo || m?.source?.url || m?.source?.path || 'registered')}</small></div>`).join('')}</div>`
+        : '';
+      bodyHtml = pkgHtml + instHtml + mktHtml;
+    }
+    openSheet('Extensions', tabsHtml + bodyHtml, { kind: 'extensions' });
+  } catch (error) {
+    openSheet('Extensions', `${tabsHtml}<div class="sheet-item"><strong>Could not load ${esc(tab)}</strong><p>${esc(error.message || 'Request failed')}</p></div>`, { kind: 'extensions' });
+  }
+}
+
+async function openTelegram(pairingInfo = null) {
+  setDrawer(false);
+  openSheet('Telegram companion', '<p class="sheet-note">Loading Telegram companion status…</p>', { kind: 'telegram' });
+  try {
+    const status = await state.client.telegramStatus();
+    const isConfigured = Boolean(status?.tokenConfigured ?? status?.configured);
+    const badge = $('#telegramBadge');
+    if (badge) badge.textContent = status?.paired ? 'Paired' : isConfigured ? 'Ready' : 'Off';
+    const tone = status?.paired ? 'ok' : isConfigured ? 'warn' : '';
+    const stateLabel = status?.paired ? 'Paired' : isConfigured ? 'Configured (unpaired)' : 'Not configured';
+    const pairingBox = pairingInfo?.code
+      ? `<div class="p2-card" style="margin-top:8px">
+          <strong>One-time pairing code</strong>
+          <div class="p2-code-box">${esc(pairingInfo.code)}</div>
+          <small>Send <code>/pair ${esc(pairingInfo.code)}</code> to your bot before ${esc(new Date(Number(pairingInfo.expiresAt || Date.now())).toLocaleTimeString())}.</small>
+        </div>`
+      : '';
+    openSheet('Telegram companion', `
+      <div class="p2-grid-2">
+        <div class="p2-stat"><small>Status</small><span class="p2-status" data-tone="${tone}">${esc(stateLabel)}</span></div>
+        <div class="p2-stat"><small>Ingress mode</small><strong>${esc(status?.ingressMode || 'polling')}</strong></div>
+      </div>
+      <div class="p2-card">
+        <strong>Bot configuration</strong>
+        <small>Bot token: ${isConfigured ? 'configured' : 'missing (set TERMAGENT_TELEGRAM_BOT_TOKEN)'}</small>
+        ${status?.paired ? `<small>Owner paired${status?.owner?.username ? ` (@${esc(status.owner.username)})` : ''}${status?.owner?.chatIdMasked ? ` · chat ${esc(status.owner.chatIdMasked)}` : ''}</small>` : '<small>No owner chat paired yet</small>'}
+        ${status?.hasPendingChallenge ? '<small>Pending pairing challenge active</small>' : ''}
+        ${Number(status?.lastUpdateId || 0) > 0 ? `<small>Last update ID: ${esc(status.lastUpdateId)}</small>` : ''}
+      </div>
+      ${pairingBox}
+      <div class="p2-actions p2-actions-2" style="margin-top:10px">
+        <button class="p2-btn is-primary" type="button" data-action="telegram-pair">Create pairing code</button>
+        <button class="p2-btn" type="button" data-action="telegram-poll">Poll updates</button>
+        <button class="p2-btn" type="button" data-action="telegram-dispatch">Dispatch pending</button>
+        <button class="p2-btn" type="button" data-action="telegram">Refresh</button>
+      </div>
+      ${status?.paired ? '<div class="p2-actions" style="margin-top:8px"><button class="p2-btn is-danger" type="button" data-action="telegram-revoke">Revoke paired owner</button></div>' : ''}
+      <p class="sheet-note">Telegram bot credentials stay strictly on the daemon host and are never sent to the browser.</p>
+    `, { kind: 'telegram' });
+  } catch (error) {
+    openSheet('Telegram companion', `<div class="sheet-item"><strong>Could not load Telegram status</strong><p>${esc(error.message || 'Request failed')}</p></div>`, { kind: 'telegram' });
+  }
+}
+
+async function openAutomations({ tab = 'schedules', showCreateForm = false } = {}) {
+  setDrawer(false);
+  const tabsHtml = `<div class="seg p2-tabs">
+    <button type="button" data-action="automations-tab" data-tab="schedules" aria-pressed="${tab === 'schedules'}">Schedules</button>
+    <button type="button" data-action="automations-tab" data-tab="health" aria-pressed="${tab === 'health'}">Health</button>
+    <button type="button" data-action="automations-tab" data-tab="notifications" aria-pressed="${tab === 'notifications'}">Outbox</button>
+  </div>`;
+  openSheet('Automations & Health', `${tabsHtml}<p class="sheet-note">Loading ${esc(tab)}…</p>`, { kind: 'automations' });
+  try {
+    let bodyHtml = '';
+    if (tab === 'schedules') {
+      const [schedData, ledgerData] = await Promise.all([
+        state.client.listSchedules(false),
+        state.client.listAutomationLedger(10).catch(() => ({ entries: [] })),
+      ]);
+      const schedules = schedData?.schedules || [];
+      const ledger = ledgerData?.entries || [];
+      const badge = $('#automationsCount');
+      if (badge) badge.textContent = String(schedules.length);
+      const formHtml = showCreateForm ? `
+        <form class="sheet-form p2-card" id="scheduleCreateForm" style="margin-bottom:10px">
+          <label for="schedName">Schedule name</label>
+          <input class="sheet-input" id="schedName" name="name" required maxlength="80" placeholder="Daily repo health check" autocomplete="off">
+          <label for="schedPrompt">Prompt</label>
+          <textarea class="sheet-textarea" id="schedPrompt" name="prompt" required rows="2" placeholder="Run tests and summarize any regressions."></textarea>
+          <label for="schedInterval">Interval (seconds, e.g. 3600)</label>
+          <input class="sheet-input" id="schedInterval" name="intervalSeconds" type="number" min="60" value="3600" required>
+          <div class="p2-actions p2-actions-2" style="margin-top:8px">
+            <button class="p2-btn is-primary" type="submit">Create schedule</button>
+            <button class="p2-btn" type="button" data-action="automations-tab" data-tab="schedules">Cancel</button>
+          </div>
+        </form>` : '';
+      const schedList = schedules.length
+        ? `<div>${schedules.map((sc) => {
+            const paused = sc.status === 'paused';
+            const trig = sc.trigger?.kind === 'every' ? `Every ${Math.round((sc.trigger.intervalMs || 0) / 1000)}s` : sc.trigger?.kind === 'cron' ? `Cron: ${sc.trigger.expression}` : (sc.trigger?.kind || 'scheduled');
+            return `<div class="p2-card">
+              <div class="p2-head-row">
+                <strong>${esc(sc.name || sc.id)}</strong>
+                <span class="p2-status" data-tone="${p2StatusTone(sc.status)}">${esc(sc.status || 'active')}</span>
+              </div>
+              <small>${esc(trig)}${sc.nextRunAt ? ` · next ${esc(new Date(Number(sc.nextRunAt)).toLocaleString())}` : ''}</small>
+              <p>${esc(sc.prompt || '')}</p>
+              <div class="p2-actions p2-actions-3">
+                <button class="p2-btn is-primary" type="button" data-action="schedule-trigger" data-schedule-id="${esc(sc.id)}">Run now</button>
+                ${paused
+                  ? `<button class="p2-btn" type="button" data-action="schedule-resume" data-schedule-id="${esc(sc.id)}">Resume</button>`
+                  : `<button class="p2-btn" type="button" data-action="schedule-pause" data-schedule-id="${esc(sc.id)}">Pause</button>`}
+                <button class="p2-btn is-danger" type="button" data-action="schedule-remove" data-schedule-id="${esc(sc.id)}">Remove</button>
+              </div>
+            </div>`;
+          }).join('')}</div>`
+        : '<div class="p2-card"><strong>No scheduled automations</strong><p>Create a recurring schedule to run prompts automatically on a timer.</p></div>';
+      const ledgerHtml = ledger.length
+        ? `<p class="sheet-group">Recent runs (${ledger.length})</p><div>${ledger.slice(0, 6).map((e) => `<div class="p2-card">
+            <div class="p2-head-row"><strong>${esc(e.scheduleId || e.id)}</strong><span class="p2-status" data-tone="${p2StatusTone(e.status)}">${esc(e.status)}</span></div>
+            <small>${esc(e.triggerKind || 'run')} · ${esc(new Date(Number(e.admittedAt || e.createdAt || Date.now())).toLocaleString())}</small>
+          </div>`).join('')}</div>`
+        : '';
+      bodyHtml = `<div class="p2-toolbar">
+        <button class="p2-btn is-primary" type="button" data-action="schedule-new-form">+ New schedule</button>
+        <button class="p2-btn" type="button" data-action="automations-tab" data-tab="schedules">Refresh</button>
+      </div>${formHtml}${schedList}${ledgerHtml}`;
+    } else if (tab === 'health') {
+      const data = await state.client.operationalHealth();
+      const health = data?.health || {};
+      const watchdog = data?.watchdog || {};
+      const overall = watchdog.status || health.status || 'healthy';
+      bodyHtml = `
+        <div class="p2-grid-2">
+          <div class="p2-stat"><small>Daemon status</small><span class="p2-status" data-tone="${p2StatusTone(overall)}">${esc(overall)}</span></div>
+          <div class="p2-stat"><small>Outbox pending</small><strong>${esc(health.outbox?.pending ?? 0)}</strong></div>
+          <div class="p2-stat"><small>Dead letters</small><strong>${esc(health.outbox?.deadLetter ?? 0)}</strong></div>
+          <div class="p2-stat"><small>Active schedules</small><strong>${esc(health.automations?.activeSchedules ?? 0)}</strong></div>
+        </div>
+        <div class="p2-card">
+          <strong>Operational snapshot</strong>
+          <small>Collected: ${esc(new Date(Number(health.collectedAt || Date.now())).toLocaleString())}</small>
+          <small>Stale ticks: ${esc(watchdog.consecutiveStaleTicks ?? 0)} · Process failure: ${watchdog.processFailure ? 'yes' : 'no'}</small>
+          <small>Telegram: ${esc(health.telegram?.paired ? 'paired' : (health.telegram?.tokenConfigured ?? health.telegram?.configured) ? 'configured' : 'not configured')}</small>
+        </div>
+        <div class="p2-actions p2-actions-2" style="margin-top:10px">
+          <button class="p2-btn is-primary" type="button" data-action="health-recover">Run recovery</button>
+          <button class="p2-btn" type="button" data-action="automations-tab" data-tab="health">Refresh</button>
+        </div>`;
+    } else {
+      const data = await state.client.listNotifications({});
+      const records = data?.records || [];
+      bodyHtml = `<div class="p2-toolbar">
+          <button class="p2-btn is-primary" type="button" data-action="telegram-dispatch">Dispatch pending</button>
+          <button class="p2-btn" type="button" data-action="automations-tab" data-tab="notifications">Refresh</button>
+        </div>` + (records.length
+        ? `<div>${records.slice(0, 30).map((rec) => `<div class="p2-card">
+            <div class="p2-head-row"><strong>${esc(rec.title || rec.category || 'Notification')}</strong><span class="p2-status" data-tone="${p2StatusTone(rec.status)}">${esc(rec.status)}</span></div>
+            <p>${esc(rec.summary || '')}</p>
+            <small>${esc(rec.category || 'general')} · ${esc(new Date(Number(rec.createdAt || Date.now())).toLocaleString())}</small>
+          </div>`).join('')}</div>`
+        : '<div class="p2-card"><strong>Notification outbox is empty</strong><p>Task completions, alerts, and approval notices queued for delivery will appear here.</p></div>');
+    }
+    openSheet('Automations & Health', tabsHtml + bodyHtml, { kind: 'automations' });
+  } catch (error) {
+    openSheet('Automations & Health', `${tabsHtml}<div class="sheet-item"><strong>Could not load ${esc(tab)}</strong><p>${esc(error.message || 'Request failed')}</p></div>`, { kind: 'automations' });
+  }
+}
+
+$('#mcpBtn')?.addEventListener('click', () => { void openMcp(); });
+$('#extensionsBtn')?.addEventListener('click', () => { void openExtensions(); });
+$('#automationsBtn')?.addEventListener('click', () => { void openAutomations(); });
+$('#telegramBtn')?.addEventListener('click', () => { void openTelegram(); });
 $('#runtimeBtn').addEventListener('click', () => { void openRuntime(); });
 
 document.addEventListener('change', (event) => {
+  if (event.target.matches('#mcpTransport')) {
+    const isHttp = event.target.value === 'streamable-http';
+    const stdioEl = $('#mcpStdioFields');
+    const httpEl = $('#mcpHttpFields');
+    if (stdioEl) stdioEl.hidden = isHttp;
+    if (httpEl) httpEl.hidden = !isHttp;
+    return;
+  }
   const form = event.target.closest('#providerProfileForm');
   if (!form) return;
   if (event.target.matches('#providerProfileDescriptor, #providerProfileIdentity')) {
@@ -2178,18 +2917,41 @@ document.addEventListener('change', (event) => {
         baseUrl.value = nextDefault;
       }
       if (baseUrl) baseUrl.dataset.descriptorDefaultBaseUrl = nextDefault;
+      const idField = $('#providerProfileIdentity', form);
+      const nextId = event.target.selectedOptions?.[0]?.dataset.identity || 'provider identity';
+      if (idField) idField.placeholder = `Defaults to ${nextId}`;
       const vertexSettings = $('#providerProfileVertexSettings', form);
       const isGoogleAdc = event.target.selectedOptions?.[0]?.dataset.cloudIdentityStrategy === 'google-adc';
       if (vertexSettings) vertexSettings.hidden = !isGoogleAdc;
       const project = $('#providerProfileVertexProject', form);
       if (project) project.required = isGoogleAdc;
+      const cfSettings = $('#providerProfileCloudflareSettings', form);
+      const cfAcc = $('#providerProfileCloudflareAccountId', form);
+      const cfGwWrap = $('#providerProfileCloudflareGatewayWrap', form);
+      const cfGw = $('#providerProfileCloudflareGatewayId', form);
+      const selectedId = event.target.value;
+      const isCf = isCloudflareDescriptor(selectedId);
+      const isCfGw = selectedId === 'cloudflare-ai-gateway';
+      if (cfSettings) cfSettings.hidden = !isCf;
+      if (cfAcc) { cfAcc.disabled = !isCf; cfAcc.required = isCf; }
+      if (cfGwWrap) cfGwWrap.hidden = !isCfGw;
+      if (cfGw) { cfGw.disabled = !isCfGw; cfGw.required = isCfGw; }
+      if (isCf) syncCloudflareFormBaseUrl(form);
     }
     updateProviderProfileAuthOptions(form);
   }
+  if (event.target.matches('#providerProfileCloudflareAccountId, #providerProfileCloudflareGatewayId')) {
+    syncCloudflareFormBaseUrl(form);
+  }
   if (event.target.matches('#providerProfileAuth')) {
-    const envField = $('#providerProfileApiKeyEnv', form);
-    const useEnv = event.target.value === 'environment';
-    if (envField) { envField.disabled = !useEnv; envField.required = useEnv; }
+    updateProviderProfileAuthOptions(form);
+  }
+});
+
+document.addEventListener('input', (event) => {
+  if (event.target.matches('#providerProfileCloudflareAccountId, #providerProfileCloudflareGatewayId')) {
+    const form = event.target.closest('#providerProfileForm');
+    if (form) syncCloudflareFormBaseUrl(form);
   }
 });
 
@@ -2205,7 +2967,165 @@ document.addEventListener('click', async (event) => {
   if (!actionButton) return;
   const action = actionButton.dataset.action;
   try {
-    if (action === 'provider-accounts') await openProviderAccounts();
+    if (action === 'memory-open') await openMemory();
+    else if (action === 'memory-new') openMemoryCreateForm();
+    else if (action === 'memory-derived') await openMemoryDerived();
+    else if (action === 'memory-export') await openMemoryExport();
+    else if (action === 'memory-copy-export') {
+      if (state.lastMemoryExport && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(state.lastMemoryExport);
+        toast('Export JSON copied to clipboard');
+      } else {
+        toast('Select and copy the JSON text below');
+      }
+    }
+    else if (action === 'memory-import-form') openMemoryImportForm();
+    else if (action === 'memory-import-dryrun') {
+      const raw = $('#memoryImportJson')?.value?.trim() || '';
+      const mode = $('#memoryImportMode')?.value === 'replace' ? 'replace' : 'merge';
+      if (!raw) { toast('Paste a knowledge export bundle JSON first'); return; }
+      const parsed = JSON.parse(raw);
+      const res = await state.client.importKnowledge(parsed, { mode, dryRun: true });
+      const el = $('#memoryImportPreview');
+      if (el) el.innerHTML = `<div class="sheet-item"><strong>Dry-run preview (${esc(res.mode)})</strong><p>+${res.added.length} added · ~${res.updated.length} updated · =${res.unchanged.length} unchanged · -${res.removed.length} removed · total after: ${res.totalAfter}</p></div>`;
+    }
+    else if (action === 'memory-backups') await openMemoryBackups();
+    else if (action === 'memory-check') {
+      const report = await state.client.checkKnowledgeInvalidations();
+      toast(report.markedStale.length ? `Marked ${report.markedStale.length} record(s) stale` : `Checked ${report.checked} record(s): all fresh`);
+      await openMemory();
+    }
+    else if (action === 'memory-verify') {
+      const id = actionButton.dataset.recordId;
+      await state.client.verifyKnowledge(id, { refreshFileRefs: true });
+      toast('Record re-verified and file hashes refreshed');
+      await openMemory();
+    }
+    else if (action === 'memory-invalidate') {
+      const id = actionButton.dataset.recordId;
+      const reason = prompt('Reason for invalidating this knowledge record:', 'Outdated or superseded');
+      if (!reason) return;
+      await state.client.invalidateKnowledge(id, { reason });
+      toast('Record invalidated');
+      await openMemory();
+    }
+    else if (action === 'memory-rollback') {
+      const backupId = actionButton.dataset.backupId;
+      if (!confirm(`Roll back project memory to ${backupId}?`)) return;
+      const res = await state.client.rollbackKnowledgeImport(backupId);
+      toast(`Restored ${res.recordCount} record(s) from ${res.restoredBackupId}`);
+      await refreshMemoryCount();
+      await openMemory();
+    }
+    else if (action === 'runtime') await openRuntime();
+    else if (action === 'mcp') await openMcp(false);
+    else if (action === 'mcp-add-form') await openMcp(true);
+    else if (action === 'mcp-connect') {
+      const name = actionButton.dataset.mcpName;
+      actionButton.disabled = true;
+      await state.client.connectMCPServer(name);
+      toast(`Connected MCP server “${name}”`);
+      await openMcp(false);
+    }
+    else if (action === 'mcp-disconnect') {
+      const name = actionButton.dataset.mcpName;
+      actionButton.disabled = true;
+      await state.client.disconnectMCPServer(name);
+      toast(`Disconnected MCP server “${name}”`);
+      await openMcp(false);
+    }
+    else if (action === 'mcp-reconnect') {
+      const name = actionButton.dataset.mcpName;
+      actionButton.disabled = true;
+      await state.client.reconnectMCPServer(name);
+      toast(`Reconnected MCP server “${name}”`);
+      await openMcp(false);
+    }
+    else if (action === 'mcp-remove') {
+      const name = actionButton.dataset.mcpName;
+      if (!confirm(`Remove MCP server “${name}”?`)) return;
+      await state.client.removeMCPServer(name);
+      toast(`Removed MCP server “${name}”`);
+      await openMcp(false);
+    }
+    else if (action === 'extensions') await openExtensions({ tab: 'skills' });
+    else if (action === 'extensions-tab') await openExtensions({ tab: actionButton.dataset.tab || 'skills' });
+    else if (action === 'extensions-discover-refresh') {
+      const q = $('#skillsDiscoverQuery')?.value.trim() || '';
+      await openExtensions({ tab: 'discover', query: q, refresh: true });
+    }
+    else if (action === 'skill-install') {
+      const source = actionButton.dataset.source;
+      const skillId = actionButton.dataset.skillId;
+      const name = actionButton.dataset.skillName || skillId;
+      const scope = actionButton.dataset.scope === 'project' ? 'project' : 'user';
+      actionButton.disabled = true;
+      actionButton.textContent = 'Installing…';
+      try {
+        const res = await state.client.installSkill({ source, skillId, name, scope });
+        const count = res?.installed?.fileCount || 1;
+        toast(`Installed skill “${name}” (${count} file${count === 1 ? '' : 's'})`);
+        await refreshP2Counts();
+        await openExtensions({ tab: 'skills' });
+      } catch (err) {
+        toast(err.message || 'Skill installation failed');
+        actionButton.disabled = false;
+        actionButton.textContent = scope === 'project' ? 'Install (Project)' : 'Install (User)';
+      }
+    }
+    else if (action === 'telegram') await openTelegram();
+    else if (action === 'telegram-pair') {
+      const challenge = await state.client.telegramCreatePairing();
+      toast('Telegram pairing code created');
+      await openTelegram(challenge);
+    }
+    else if (action === 'telegram-poll') {
+      const res = await state.client.telegramPoll();
+      toast(`Polled Telegram (${res?.processed ?? (res?.updates?.length || 0)} update(s))`);
+      await openTelegram();
+    }
+    else if (action === 'telegram-dispatch') {
+      const res = await state.client.telegramDispatchPending();
+      toast(`Dispatched ${res?.delivered ?? 0} notification(s)`);
+      if (state.sheetKind === 'automations') await openAutomations({ tab: 'notifications' });
+      else await openTelegram();
+    }
+    else if (action === 'telegram-revoke') {
+      if (!confirm('Revoke the paired Telegram owner?')) return;
+      await state.client.telegramRevoke();
+      toast('Telegram owner revoked');
+      await openTelegram();
+    }
+    else if (action === 'automations') await openAutomations({ tab: 'schedules' });
+    else if (action === 'automations-tab') await openAutomations({ tab: actionButton.dataset.tab || 'schedules' });
+    else if (action === 'schedule-new-form') await openAutomations({ tab: 'schedules', showCreateForm: true });
+    else if (action === 'schedule-pause') {
+      await state.client.pauseSchedule(actionButton.dataset.scheduleId);
+      toast('Schedule paused');
+      await openAutomations({ tab: 'schedules' });
+    }
+    else if (action === 'schedule-resume') {
+      await state.client.resumeSchedule(actionButton.dataset.scheduleId);
+      toast('Schedule resumed');
+      await openAutomations({ tab: 'schedules' });
+    }
+    else if (action === 'schedule-trigger') {
+      await state.client.triggerSchedule(actionButton.dataset.scheduleId);
+      toast('Manual schedule run triggered');
+      await openAutomations({ tab: 'schedules' });
+    }
+    else if (action === 'schedule-remove') {
+      if (!confirm('Remove this schedule?')) return;
+      await state.client.removeSchedule(actionButton.dataset.scheduleId);
+      toast('Schedule removed');
+      await openAutomations({ tab: 'schedules' });
+    }
+    else if (action === 'health-recover') {
+      await state.client.recoverOperationalState();
+      toast('Operational state recovery completed');
+      await openAutomations({ tab: 'health' });
+    }
+    else if (action === 'provider-accounts') await openProviderAccounts();
     else if (action === 'provider-accounts-refresh') await openProviderAccounts();
     else if (action === 'provider-profiles' || action === 'provider-profiles-refresh') await openProviderProfiles();
     else if (action === 'request-provider-manage') {
@@ -2485,6 +3405,39 @@ $('#sheetBody').addEventListener('submit', async (event) => {
       $('#connectError').textContent = error.message || 'Connection failed';
       submit.disabled = false;
     }
+  } else if (form.id === 'memorySearchForm') {
+    event.preventDefault();
+    const query = $('#memorySearchQuery', form)?.value.trim() || '';
+    const includeInvalidated = Boolean($('#memoryIncludeInvalidated', form)?.checked);
+    await openMemory({ query, includeInvalidated });
+  } else if (form.id === 'memoryCreateForm') {
+    event.preventDefault();
+    const kind = $('#memoryKind', form)?.value || 'project-decision';
+    const title = $('#memoryTitle', form)?.value.trim() || '';
+    const content = $('#memoryContent', form)?.value.trim() || '';
+    const tags = ($('#memoryTags', form)?.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const fileRefs = ($('#memoryFileRefs', form)?.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+    try {
+      await state.client.saveKnowledge({ kind, title, content, tags, fileRefs });
+      toast('Saved project knowledge record');
+      await refreshMemoryCount();
+      await openMemory();
+    } catch (error) {
+      toast(error.message || 'Could not save knowledge record');
+    }
+  } else if (form.id === 'memoryImportForm') {
+    event.preventDefault();
+    const raw = $('#memoryImportJson', form)?.value?.trim() || '';
+    const mode = $('#memoryImportMode', form)?.value === 'replace' ? 'replace' : 'merge';
+    try {
+      const parsed = JSON.parse(raw);
+      const res = await state.client.importKnowledge(parsed, { mode, dryRun: false });
+      toast(`Imported (${res.mode}): +${res.added.length} ~${res.updated.length} -${res.removed.length}${res.backupId ? ` · backup ${res.backupId}` : ''}`);
+      await refreshMemoryCount();
+      await openMemory();
+    } catch (error) {
+      toast(error.message || 'Could not import knowledge bundle');
+    }
   } else if (form.id === 'publicProviderCatalogSearchForm') {
     event.preventDefault();
     const query = $('#publicProviderCatalogQuery', form)?.value.trim() || '';
@@ -2661,15 +3614,45 @@ $('#sheetBody').addEventListener('submit', async (event) => {
     if (!descriptor) { toast('Select a registered provider descriptor'); return; }
     const name = $('#providerProfileName').value.trim();
     const model = $('#providerProfileModel').value.trim();
-    const baseUrl = $('#providerProfileBaseUrl').value.trim();
+    let baseUrl = $('#providerProfileBaseUrl').value.trim();
+    if (isCloudflareDescriptor(descriptorId)) {
+      const cfAcc = $('#providerProfileCloudflareAccountId')?.value.trim() || '';
+      const cfGw = $('#providerProfileCloudflareGatewayId')?.value.trim() || '';
+      if (!cfAcc) { toast('Enter your Cloudflare Account ID'); $('#providerProfileCloudflareAccountId')?.focus(); return; }
+      if (descriptorId === 'cloudflare-ai-gateway' && !cfGw) { toast('Enter your Cloudflare Gateway ID'); $('#providerProfileCloudflareGatewayId')?.focus(); return; }
+      if (baseUrl.includes('YOUR_ACCOUNT_ID') || baseUrl.includes('YOUR_GATEWAY_ID') || !baseUrl) {
+        baseUrl = buildCloudflareBaseUrl(descriptorId, cfAcc, cfGw, baseUrl);
+      }
+    }
     const providerId = $('#providerProfileIdentity').value.trim();
     const authMethod = $('#providerProfileAuth').value;
-    const apiKeyEnv = $('#providerProfileApiKeyEnv').value.trim();
+    const apiKeyEnv = $('#providerProfileApiKeyEnv')?.value.trim() || '';
+    const inlineApiKeyField = $('#providerProfileInlineApiKey');
+    const inlineApiKey = inlineApiKeyField ? inlineApiKeyField.value.trim() : '';
+    const headersRaw = $('#providerProfileHeaders')?.value || '';
+    const parsedHeaders = {};
+    for (const rawLine of headersRaw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const idx = line.indexOf(':');
+      if (idx <= 0) { toast(`Invalid header line: "${line}". Use "Header-Name: value".`); $('#providerProfileHeaders')?.focus(); return; }
+      const hKey = line.slice(0, idx).trim();
+      const hVal = line.slice(idx + 1).trim();
+      if (!hKey) { toast(`Invalid header name in "${line}".`); return; }
+      parsedHeaders[hKey] = hVal;
+    }
     const existingName = form.dataset.existingName || undefined;
+    const canReuseAccount = form.dataset.hasCredential === 'true' && descriptor.id === form.dataset.originalDescriptor;
     if (!name || !model || !baseUrl) return;
-    if (authMethod === 'environment' && !apiKeyEnv) { toast('Enter the environment-variable name for this profile'); $('#providerProfileApiKeyEnv').focus(); return; }
+    if (authMethod === 'environment' && !apiKeyEnv) { toast('Enter the environment-variable name for this profile'); $('#providerProfileApiKeyEnv')?.focus(); return; }
+    if (authMethod === 'api-key' && !inlineApiKey && !canReuseAccount) { toast('Enter an API key to save and attach'); inlineApiKeyField?.focus(); return; }
     submit.disabled = true;
+    if (inlineApiKeyField) inlineApiKeyField.value = '';
     try {
+      const resolvedIdentity = providerId || profileDescriptorIdentity(descriptor);
+      const needsInlineAttach = authMethod === 'api-key' && Boolean(inlineApiKey);
+      const initialAuthMethod = (needsInlineAttach && !canReuseAccount) ? 'environment' : authMethod;
+      const fallbackEnv = apiKeyEnv || `${resolvedIdentity.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`;
       await state.client.saveProviderProfile({
         name,
         provider: descriptor.adapterId,
@@ -2678,15 +3661,28 @@ $('#sheetBody').addEventListener('submit', async (event) => {
         model,
         baseUrl,
         ...(providerId ? { providerId } : {}),
-        authMethod,
-        ...(authMethod === 'environment' ? { apiKeyEnv } : {}),
+        authMethod: initialAuthMethod,
+        ...(initialAuthMethod === 'environment' ? { apiKeyEnv: fallbackEnv } : {}),
+        ...(Object.keys(parsedHeaders).length ? { headers: parsedHeaders } : {}),
         ...(descriptor.cloudIdentity?.strategy === 'google-adc' ? {
           vertexProject: $('#providerProfileVertexProject').value.trim(),
           vertexLocation: $('#providerProfileVertexLocation').value.trim() || 'global',
         } : {}),
       }, existingName);
+      if (needsInlineAttach) {
+        const created = await state.client.createProviderCredential({
+          providerId: resolvedIdentity,
+          label: `${name} API key`,
+          value: inlineApiKey,
+        });
+        const credId = created?.account?.id || created?.id;
+        if (credId) {
+          await state.client.attachProviderCredential(name, credId);
+        }
+      }
       state.info = await state.client.info();
-      toast(`Provider profile “${name}” saved`);
+      renderHeader();
+      toast(needsInlineAttach ? `Provider profile “${name}” saved & API key attached` : `Provider profile “${name}” saved`);
       await openProviderProfiles();
     } catch (error) {
       toast(error.message || 'Could not save provider profile');
@@ -2721,6 +3717,52 @@ $('#sheetBody').addEventListener('submit', async (event) => {
     const submit = $('button[type="submit"]', form); submit.disabled = true;
     try { await state.client.resumeTask(id, prompt); closeSheet(); toast('Task continuation queued'); await openTasks(); }
     catch (error) { toast(error.message || 'Could not resume task'); submit.disabled = false; }
+  } else if (form.id === 'mcpAddForm') {
+    event.preventDefault();
+    const name = $('#mcpName')?.value.trim() || '';
+    const transport = $('#mcpTransport')?.value || 'stdio';
+    if (!name) return;
+    const submit = $('button[type="submit"]', form); submit.disabled = true;
+    try {
+      const config = transport === 'streamable-http'
+        ? { transport: 'streamable-http', url: ($('#mcpUrl')?.value.trim() || '') }
+        : {
+            transport: 'stdio',
+            command: ($('#mcpCommand')?.value.trim() || ''),
+            args: ($('#mcpArgs')?.value.trim() || '').split(/\s+/).filter(Boolean),
+          };
+      if (transport === 'streamable-http' && !config.url) throw new Error('Enter the MCP server URL');
+      if (transport === 'stdio' && !config.command) throw new Error('Enter the MCP command');
+      await state.client.addMCPServer(name, config);
+      toast(`Added MCP server “${name}”`);
+      await openMcp(false);
+    } catch (error) {
+      toast(error.message || 'Could not add MCP server');
+      submit.disabled = false;
+    }
+  } else if (form.id === 'skillsDiscoverForm') {
+    event.preventDefault();
+    const q = $('#skillsDiscoverQuery')?.value.trim() || '';
+    await openExtensions({ tab: 'discover', query: q });
+  } else if (form.id === 'scheduleCreateForm') {
+    event.preventDefault();
+    const name = $('#schedName')?.value.trim() || '';
+    const promptText = $('#schedPrompt')?.value.trim() || '';
+    const intervalSeconds = Math.max(60, Number($('#schedInterval')?.value || 3600));
+    if (!name || !promptText) return;
+    const submit = $('button[type="submit"]', form); submit.disabled = true;
+    try {
+      await state.client.createSchedule({
+        name,
+        prompt: promptText,
+        trigger: { kind: 'every', intervalMs: intervalSeconds * 1000 },
+      });
+      toast(`Created schedule “${name}”`);
+      await openAutomations({ tab: 'schedules' });
+    } catch (error) {
+      toast(error.message || 'Could not create schedule');
+      submit.disabled = false;
+    }
   }
 });
 

@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import os from 'node:os'
@@ -9,7 +10,7 @@ type Lease = { path: string; token: string }
 
 function stateFile(cwd: string) {
   const id = crypto.createHash('sha256').update(path.resolve(cwd)).digest('hex').slice(0, 24)
-  return path.join(process.env.HOME || os.homedir(), '.termagent', 'drafts', `${id}.json`)
+  return path.join(resolveRuntimeStateRoot(), 'drafts', `${id}.json`)
 }
 
 function lockFile(cwd: string) { return `${stateFile(cwd)}.lock` }

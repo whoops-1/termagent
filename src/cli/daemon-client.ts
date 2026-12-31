@@ -1,5 +1,6 @@
 import process from 'node:process'
 import path from 'node:path'
+import { promises as fs } from 'node:fs'
 import readline from 'node:readline/promises'
 import { loadConfig } from '../config/config.js'
 import { TermAgentClient, TermAgentError } from '../client/client.js'
@@ -10,7 +11,11 @@ import { loadTerminalDeviceCredential, removeTerminalDeviceCredential, saveTermi
 import { banner } from './renderer.js'
 import { PromptEditor, defaultCompletionItems, type CompletionItem } from './input.js'
 import { connectProviderProfile, listProviderConnectProfiles, providerConnectMethodLabel, resolveProviderConnectMethod, type ProviderConnectMethod } from './provider-connect.js'
+import { parseProviderAddCommand } from './provider-add-parser.js'
+import { mergeModelCatalogue, resolveCatalogProviderId } from './provider-model-picker.js'
 import { TerminalUI } from './ui.js'
+import type { PluginManagerMode } from './tui/plugin-manager.js'
+import { createExtensionsHubCallbacks } from './tui/extensions-hub.js'
 import { parseSkillArguments } from '../skills/arguments.js'
 import type { DiffResult } from '../diff/render.js'
 import { readDaemonOwner, type DaemonOwnerPublicInfo } from '../server/daemon-owner.js'
@@ -75,18 +80,46 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
     }
     if (staticToken) throw new Error('The running TermAgent server rejected TERMAGENT_SERVER_TOKEN.')
     if (savedCredential) await removeTerminalDeviceCredential(owner.workspaceId)
-    let pairingCode = process.env.TERMAGENT_PAIRING_CODE?.trim()
-    if (!pairingCode) {
+    const unauthenticated = new TermAgentClient({ baseUrl: owner.endpoint })
+    let paired!: Awaited<ReturnType<TermAgentClient['pair']>>
+    const envPairingCode = process.env.TERMAGENT_PAIRING_CODE?.trim()
+    if (envPairingCode) {
+      if (!/^[A-Fa-f0-9]{10}$/.test(envPairingCode)) {
+        process.stderr.write('Pairing failed: TERMAGENT_PAIRING_CODE must contain exactly 10 hexadecimal characters.\n')
+        process.exitCode = 1
+        return
+      }
+      paired = await unauthenticated.pair(envPairingCode, `TermAgent Terminal · ${process.platform}`)
+    } else {
       if (!process.stdin.isTTY) {
         throw new Error('This daemon requires device pairing. Start an interactive terminal or set TERMAGENT_PAIRING_CODE for a one-time pairing attempt.')
       }
+      const maxAttempts = 3
+      let succeeded = false
       const prompt = readline.createInterface({ input: process.stdin, output: process.stderr })
-      try { pairingCode = (await prompt.question('Enter the one-time pairing code printed by the TermAgent server: ')).trim() }
-      finally { prompt.close() }
+      try {
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          const rawCode = (await prompt.question('Enter the one-time pairing code printed by the TermAgent server: ')).trim()
+          if (!/^[A-Fa-f0-9]{10}$/.test(rawCode)) {
+            process.stderr.write(`Pairing code must contain exactly 10 hexadecimal characters.${attempt < maxAttempts ? ` (${maxAttempts - attempt} attempt${maxAttempts - attempt === 1 ? '' : 's'} remaining)` : ''}\n`)
+            continue
+          }
+          try {
+            paired = await unauthenticated.pair(rawCode, `TermAgent Terminal · ${process.platform}`)
+            succeeded = true
+            break
+          } catch (pairAttemptError) {
+            process.stderr.write(`Pairing failed: ${messageOf(pairAttemptError)}${attempt < maxAttempts ? ` (${maxAttempts - attempt} attempt${maxAttempts - attempt === 1 ? '' : 's'} remaining)` : ''}\n`)
+          }
+        }
+      } finally {
+        prompt.close()
+      }
+      if (!succeeded) {
+        process.exitCode = 1
+        return
+      }
     }
-    if (!/^[A-Fa-f0-9]{10}$/.test(pairingCode)) throw new Error('Pairing code must contain exactly 10 hexadecimal characters.')
-    const unauthenticated = new TermAgentClient({ baseUrl: owner.endpoint })
-    const paired = await unauthenticated.pair(pairingCode, `TermAgent Terminal · ${process.platform}`)
     const device = paired.device as Record<string, unknown>
     if (typeof device.id !== 'string' || typeof device.expiresAt !== 'number') throw new Error('The pairing server returned an invalid device record.')
     await saveTerminalDeviceCredential({
@@ -121,7 +154,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
   const userSkillCommands = availableSkills.filter(skill => skill.userInvocable && skill.commandName)
   const skillCommandByName = new Map(userSkillCommands.map(skill => [skill.commandName!, skill]))
   const mcpPromptByName = new Map(initialMcpPrompts.commands.map(command => [command.name.toLowerCase(), command]))
-  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'mcp', 'skill', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
+  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
   const commands = [...baseCommands, ...initialMcpPrompts.commands.map(command => command.name)]
   let commandCompletionProvider = defaultCompletionItems([
     ...baseCommands.filter(name => !userSkillCommands.some(skill => skill.commandName === name)),
@@ -141,6 +174,33 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
   }
   let editor!: PromptEditor
   let ui: TerminalUI | null = null
+  const extensionsHubCallbacks = createExtensionsHubCallbacks({
+    cwd,
+    setStatus: message => ui?.setStatus(message),
+    mcp: {
+      list: async () => (await client.listMCPServers()).servers,
+      connect: async name => {
+        const res = await client.connectMCPServer(name)
+        await refreshMcpPromptCommands().catch(() => undefined)
+        return `${res.server.name}: ${res.server.state} · ${res.server.toolCount} tool(s)`
+      },
+      disconnect: async name => {
+        const res = await client.disconnectMCPServer(name)
+        await refreshMcpPromptCommands().catch(() => undefined)
+        return `${res.server.name}: ${res.server.state}`
+      },
+      reconnect: async name => {
+        const res = await client.reconnectMCPServer(name)
+        await refreshMcpPromptCommands().catch(() => undefined)
+        return `${res.server.name}: ${res.server.state} · ${res.server.toolCount} tool(s)`
+      },
+      remove: async name => {
+        await client.removeMCPServer(name)
+        await refreshMcpPromptCommands().catch(() => undefined)
+        return `Removed MCP server ${name}.`
+      },
+    },
+  })
   let session: SessionMeta
   let snapshot: SessionSnapshot
   let mode = 'build'
@@ -718,9 +778,38 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       switch (commandName) {
         case 'quit': case 'exit': return true
         case 'help':
-          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
+          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
           return false
+        case 'plugins': {
+          if (!ui) { write('Extensions hub is only available in interactive mode'); return false }
+          const first = (parts[0] || '').toLowerCase()
+          const modeMap: Record<string, PluginManagerMode> = { plugins: 'plugins', marketplaces: 'marketplaces', marketplace: 'marketplaces', skills: 'skills', discover: 'discover', popular: 'discover', mcp: 'mcp' }
+          const mode: PluginManagerMode = modeMap[first] || 'plugins'
+          const query = modeMap[first] ? parts.slice(1).join(' ') : parts.join(' ')
+          await ui.openPluginManager(extensionsHubCallbacks, mode, query)
+          return false
+        }
+        case 'marketplace': {
+          if (!ui) { write('Marketplace browser is only available in interactive mode'); return false }
+          const first = (parts[0] || '').toLowerCase()
+          const mode: PluginManagerMode = first === 'discover' || first === 'popular' ? 'discover' : 'marketplaces'
+          const query = mode === 'discover' ? parts.slice(1).join(' ') : parts.join(' ')
+          await ui.openPluginManager(extensionsHubCallbacks, mode, query)
+          return false
+        }
+        case 'skills': {
+          if (!ui) {
+            write(availableSkills.length ? availableSkills.map(s => `${s.id}  ${s.description}`).join('\n') : 'No skills discovered')
+            return false
+          }
+          await ui.openPluginManager(extensionsHubCallbacks, 'skills', parts.join(' '))
+          return false
+        }
         case 'mcp': {
+          if (parts.length === 0 && ui) {
+            await ui.openPluginManager(extensionsHubCallbacks, 'mcp')
+            return false
+          }
           const action = (parts.shift() || 'list').toLowerCase()
           const name = parts.shift()
           if (action === 'list') {
@@ -767,7 +856,24 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
         }
         case 'status': {
           const [runtime, current] = await Promise.all([client.status(), client.getSessionStatus(session.id)])
-          write(`Daemon ${owner.pid} · ${runtime.provider}:${runtime.model} · session ${session.id} · ${current.running ? 'running' : 'idle'} · seq ${current.sequence}`)
+          const lines = [
+            `Daemon ${owner.pid} · ${runtime.provider}:${runtime.model} · session ${session.id} · ${current.running ? 'running' : 'idle'} · seq ${current.sequence}`,
+          ]
+          const diag = runtime.providerDiagnostics
+          if (diag) {
+            const caps = Object.entries(diag.active.capabilities || {}).filter(([, enabled]) => enabled === true).map(([k]) => k)
+            lines.push(
+              `Provider: ${diag.active.providerId} · adapter=${diag.active.adapterId}${diag.active.protocol ? ` (${diag.active.protocol})` : ''} · auth=${diag.active.credentialSource}${diag.active.accountId ? ` · account=${diag.active.accountId}` : ''}`,
+              `Limits: context ${diag.active.contextWindow.toLocaleString()} (${diag.active.contextSource}) · output ${diag.active.maxOutputTokens.toLocaleString()} (${diag.active.outputSource})`,
+              `Capabilities (${diag.active.capabilityProvenance.source}): ${caps.length ? caps.join(', ') : 'none'}`,
+              `Routing: fallbacks=${diag.fallbacks} · errors=${diag.errors}${diag.lastError ? ` · lastError=${diag.lastError.category}` : ''}`,
+            )
+          }
+          if (runtime.lockDiagnostics) {
+            const lock = runtime.lockDiagnostics
+            lines.push(`Locks: acquisitions=${lock.acquisitions} · contentions=${lock.contentions} · timeouts=${lock.timeouts} · reclaims=${lock.reclaims}`)
+          }
+          write(lines.join('\n'))
           return false
         }
         case 'models': {
@@ -796,10 +902,77 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
             return false
           }
           if (mode !== 'discover') {
-            const current = await client.listModels()
-            write([`active: ${current.active.provider}:${current.active.model}`,
-              ...current.profiles.map(profile => `${profile.name}: ${profile.provider}:${profile.model}`),
-              'Usage: /models discover [profile] [--refresh] · /models catalog [search <text>|<provider-id> [model-search]]'].join('\n'))
+            const refresh = parts.includes('--refresh')
+            const [current, profileCatalog] = await Promise.all([
+              client.listModels(),
+              client.listProviderProfiles(),
+            ])
+            const activeProfileName = profileCatalog.activeName
+            const activeProfile = activeProfileName
+              ? profileCatalog.profiles.find(p => p.name === activeProfileName)
+              : undefined
+            const providerLabel = activeProfileName || current.active.provider || 'provider'
+            const catalogProviderId = resolveCatalogProviderId(activeProfile?.descriptorId || activeProfile?.provider || current.active.provider || '')
+            const loadCatalogue = async (forceRefresh = false) => {
+              let discovered: Array<{ id: string; label?: string; contextWindow?: number; maxOutputTokens?: number; family?: string; capabilities?: Record<string, unknown> }> = []
+              let liveNote = ''
+              if (activeProfileName) {
+                try {
+                  const res = await client.discoverProviderModels(activeProfileName, forceRefresh)
+                  discovered = res.models
+                  liveNote = `${res.models.length} live (${res.cacheStatus})`
+                } catch (err) {
+                  liveNote = `live discovery unavailable (${messageOf(err).slice(0, 80)})`
+                }
+              }
+              let catalogModels: Array<{ id: string; name?: string; contextWindow?: number; outputTokens?: number; family?: string; capabilities?: object }> = []
+              if (catalogProviderId) {
+                try {
+                  const cat = await client.getPublicProviderCatalogModels(catalogProviderId, { limit: 150, refresh: forceRefresh })
+                  catalogModels = cat.models || []
+                } catch {}
+              }
+              const models = mergeModelCatalogue({
+                activeModel: current.active.model,
+                discovered,
+                catalog: catalogModels,
+              })
+              const note = [liveNote, catalogModels.length ? `${catalogModels.length} catalog` : ''].filter(Boolean).join(' · ')
+              return { models, note }
+            }
+            if (interactive && ui) {
+              await ui.openModelPicker({
+                providerLabel,
+                activeModel: current.active.model,
+                load: (forceRefresh) => loadCatalogue(Boolean(forceRefresh || refresh)),
+                select: async (modelId: string) => {
+                  if (!activeProfile) {
+                    throw new Error('Save and activate a provider profile via /provider before switching models.')
+                  }
+                  await client.saveProviderProfile({
+                    name: activeProfile.name,
+                    provider: activeProfile.descriptorId || activeProfile.provider,
+                    descriptorId: activeProfile.descriptorId,
+                    adapterId: activeProfile.adapterId,
+                    model: modelId,
+                    baseUrl: activeProfile.baseUrl,
+                    ...(activeProfile.apiKeyEnv ? { apiKeyEnv: activeProfile.apiKeyEnv } : {}),
+                    ...(activeProfile.authMethod ? { authMethod: activeProfile.authMethod } : {}),
+                  }, activeProfile.name)
+                  ui?.setModel(modelId, activeProfile.name)
+                  return `Switched ${activeProfile.name} model to ${modelId}.`
+                },
+              })
+              return false
+            }
+            const { models, note } = await loadCatalogue(refresh)
+            write(`Model catalogue · ${providerLabel} · ${models.length} models${note ? ` (${note})` : ''}`)
+            for (const m of models.slice(0, 60)) {
+              const marker = m.active ? ' ← active' : ''
+              const ctx = m.contextWindow ? ` · ${Math.round(m.contextWindow / 1000)}k` : ''
+              write(`  ${m.id}${marker}${ctx} · ${m.source}`)
+            }
+            if (models.length > 60) write(`  … ${models.length - 60} more models`)
             return false
           }
           const args = parts.slice(1)
@@ -843,7 +1016,37 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           return false
         }
         case 'provider': case 'connect': {
-          const subcommand = commandName === 'connect' ? 'connect' : (parts[0] || 'accounts').toLowerCase()
+          if (commandName === 'provider' && !parts.length && interactive && ui) {
+            await ui.openProviderManager({
+              refresh: async () => {
+                const cat = await client.listProviderProfiles()
+                return { profiles: cat.profiles, activeName: cat.activeName }
+              },
+              setActive: async (name: string) => {
+                if (name === '__environment__') return 'Select a saved profile to activate in daemon mode.'
+                const updated = await client.activateProviderProfile(name)
+                const active = updated.profiles.find(p => p.name === (updated.activeName || name))
+                if (active) ui?.setModel(active.model, active.name)
+                return `Active provider switched to ${updated.activeName || name}.`
+              },
+              save: async (draft, existingName) => {
+                const { apiKey, ...metadataDraft } = draft
+                await client.saveProviderProfile(metadataDraft, existingName)
+                if (apiKey?.trim()) {
+                  const providerId = metadataDraft.descriptorId || metadataDraft.provider
+                  const created = await client.createProviderCredential({ providerId, value: apiKey.trim(), label: metadataDraft.name })
+                  await client.attachProviderCredential(metadataDraft.name, created.account.id)
+                }
+                return `Saved provider ${metadataDraft.name} (${metadataDraft.model}).`
+              },
+              remove: async (name: string) => {
+                await client.removeProviderProfile(name)
+                return `Removed provider ${name}.`
+              },
+            })
+            return false
+          }
+          const subcommand = commandName === 'connect' ? 'connect' : (parts[0] || 'list').toLowerCase()
           if (subcommand === 'connect') {
             if (!interactive) { warn('Provider sign-in requires an interactive terminal. Run /connect in the TermAgent TUI.'); return false }
             const args = commandName === 'connect' ? parts : parts.slice(1)
@@ -932,15 +1135,250 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
             else for (const item of [...events].reverse()) write(`${new Date(item.at).toLocaleString()} · ${item.action} · ${item.providerId} · account ${item.accountId} · ${item.actor.type}${item.actor.type === 'device' ? ` (${item.actor.id})` : ''}`)
             return false
           }
+          if (subcommand === 'list') {
+            const catalog = await client.listProviderProfiles()
+            if (!catalog.profiles.length) write('No saved provider profiles.')
+            else {
+              for (const profile of catalog.profiles) {
+                const active = profile.name === catalog.activeName ? ' ← active' : ''
+                write(`${profile.name}${active} · ${profile.providerId || profile.provider}/${profile.adapterId || profile.provider} · ${profile.model || '(unset)'} · auth=${profile.authMethod || 'default'}`)
+              }
+            }
+            return false
+          }
+          if (subcommand === 'add') {
+            const parsed = parseProviderAddCommand(arg.replace(/^add\s*/i, ''))
+            const saved = await client.saveProviderProfile(parsed.draft)
+            let credentialNote = ''
+            if (parsed.apiKey) {
+              const providerId = parsed.draft.descriptorId || parsed.draft.provider
+              const created = await client.createProviderCredential({ providerId, value: parsed.apiKey, label: parsed.draft.name })
+              await client.attachProviderCredential(parsed.draft.name, created.account.id)
+              credentialNote = ` · credential stored (${created.account.id})`
+            }
+            if (parsed.activate) {
+              await client.activateProviderProfile(parsed.draft.name)
+            }
+            const activeNote = parsed.activate || saved.activeName === parsed.draft.name ? ' · active' : ''
+            write(`Saved provider profile ${parsed.draft.name} (${parsed.draft.provider} · ${parsed.draft.model})${credentialNote}${activeNote}.`)
+            return false
+          }
+          if (subcommand === 'use') {
+            const target = parts.slice(1).join(' ').trim()
+            if (!target) { warn('Usage: /provider use <profile>'); return false }
+            const updated = await client.activateProviderProfile(target)
+            write(`Active provider switched to ${updated.activeName || target}.`)
+            return false
+          }
+          if (subcommand === 'remove' || subcommand === 'rm') {
+            const target = parts.slice(1).join(' ').trim()
+            if (!target) { warn('Usage: /provider remove <profile>'); return false }
+            await client.removeProviderProfile(target)
+            write(`Removed provider profile ${target}.`)
+            return false
+          }
+          if (subcommand === 'status') {
+            const runtime = await client.status()
+            const diag = runtime.providerDiagnostics
+            if (!diag) { write(`${runtime.provider}:${runtime.model}`); return false }
+            const caps = Object.entries(diag.active.capabilities || {}).filter(([, enabled]) => enabled === true).map(([k]) => k)
+            write([
+              `Active: ${diag.active.providerId} · model=${diag.active.model} · adapter=${diag.active.adapterId}${diag.active.protocol ? ` (${diag.active.protocol})` : ''}`,
+              `Auth: ${diag.active.credentialSource}${diag.active.accountId ? ` · account=${diag.active.accountId}` : ''}`,
+              `Limits: context ${diag.active.contextWindow.toLocaleString()} (${diag.active.contextSource}) · output ${diag.active.maxOutputTokens.toLocaleString()} (${diag.active.outputSource})`,
+              `Capabilities (${diag.active.capabilityProvenance.source}): ${caps.length ? caps.join(', ') : 'none'}`,
+              `Routing: fallbacks=${diag.fallbacks} · errors=${diag.errors}${diag.lastError ? ` · lastError=${diag.lastError.category} (${diag.lastError.reason})` : ''}`,
+            ].join('\n'))
+            return false
+          }
+          if (subcommand === 'test') {
+            const catalog = await client.listProviderProfiles()
+            const target = parts.slice(1).join(' ').trim() || catalog.activeName || catalog.profiles[0]?.name
+            if (!target) { warn('No saved provider profile is available to test.'); return false }
+            const discovered = await client.discoverProviderModels(target, true)
+            write(`Provider ${target} OK · method=${discovered.discoveryMethod} · ${discovered.models.length} models discovered · cache=${discovered.cacheStatus}`)
+            return false
+          }
           if (subcommand === 'accounts') {
             const providerId = commandName === 'provider' ? parts.slice(1).join(' ').trim() : ''
             const { accounts } = await client.listProviderCredentials(providerId || undefined)
             if (!accounts.length) write('No provider credential accounts are stored.')
             else for (const item of accounts) write(`${item.label} · ${item.providerId} · ${item.status} · ${item.type} · ${item.id}`)
-            write('Credentials are metadata-only here. Use the Web View Provider accounts panel for owner-approved changes; the standalone /provider editor manages active profiles.')
+            write('Credentials are metadata-only here. Use the Web View Provider accounts panel for owner-approved changes.')
             return false
           }
-          warn('Usage: /provider accounts [provider-id] | /provider audit | /provider connect [profile] [oauth|device-code|command|cloud-identity] | /connect [profile] [oauth|device-code|command|cloud-identity]')
+          warn('Usage: /provider [list|add <name> --provider <id> --model <m> [--url <u>|--account-id <id>] [--api-key <k>|--api-key-env <E>] [--header K:V] [--use]|use <name>|remove <name>|status|test [name]|accounts [provider-id]|audit|connect [profile] [method]] | /connect [profile] [method]')
+          return false
+        }
+        case 'memory': {
+          const parts = arg.split(/\s+/).filter(Boolean)
+          const subcommand = (parts[0] || 'list').toLowerCase()
+          if (subcommand === 'list') {
+            const { records } = await client.listKnowledge({ includeStale: true, includeInvalidated: parts.includes('--all') })
+            if (!records.length) write('No durable project knowledge records stored in this workspace.')
+            else for (const rec of records) write(`${rec.id} · ${rec.kind} · ${rec.status} · ${rec.title}${rec.tags.length ? ` [${rec.tags.join(', ')}]` : ''}`)
+            return false
+          }
+          if (subcommand === 'search') {
+            const query = parts.slice(1).join(' ').trim()
+            const res = await client.searchKnowledge(query, { includeStale: true })
+            if (!res.records.length) write('No matching durable project knowledge records found.')
+            else for (const rec of res.records) write(`${rec.id} · ${rec.kind} · ${rec.status} · ${rec.title}`)
+            return false
+          }
+          if (subcommand === 'check') {
+            const report = await client.checkKnowledgeInvalidations()
+            if (!report.markedStale.length) write(`Checked ${report.checked} knowledge records: all active records are fresh.`)
+            else write(`Checked ${report.checked} records; marked ${report.markedStale.length} stale:\n` + report.markedStale.map(item => `- ${item.id} (${item.trigger}): ${item.reason}`).join('\n'))
+            return false
+          }
+          if (subcommand === 'derived') {
+            const { facts } = await client.derivedRepoFacts()
+            if (!facts.length) write('No repository-derived instruction facts found.')
+            else for (const fact of facts) write(`[repo-derived · ${fact.scope}] ${fact.sourcePath} (${fact.sha256.slice(0, 12)})`)
+            return false
+          }
+          if (subcommand === 'export') {
+            const target = parts.find((p, i) => i > 0 && !p.startsWith('--'))
+            if (!target) { warn('Usage: /memory export <file.json> [--all]'); return false }
+            const resolved = path.resolve(process.cwd(), target)
+            const bundle = await client.exportKnowledge(parts.includes('--all'))
+            await fs.mkdir(path.dirname(resolved), { recursive: true })
+            await fs.writeFile(resolved, `${JSON.stringify(bundle, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+            write(`Exported ${bundle.recordCount} durable knowledge records to ${target} (checksum ${bundle.checksum.slice(0, 12)}).`)
+            return false
+          }
+          if (subcommand === 'import') {
+            const target = parts.find((p, i) => i > 0 && !p.startsWith('--'))
+            if (!target) { warn('Usage: /memory import <file.json> [--dry-run] [--replace]'); return false }
+            const resolved = path.resolve(process.cwd(), target)
+            const bundle = JSON.parse(await fs.readFile(resolved, 'utf8'))
+            const res = await client.importKnowledge(bundle, { dryRun: parts.includes('--dry-run'), mode: parts.includes('--replace') ? 'replace' : 'merge' })
+            write(`${res.dryRun ? '[DRY RUN] ' : ''}Import (${res.mode}): +${res.added.length} added, ~${res.updated.length} updated, =${res.unchanged.length} unchanged, -${res.removed.length} removed (total=${res.totalAfter})${res.backupId ? ` · backup=${res.backupId}` : ''}`)
+            return false
+          }
+          if (subcommand === 'backups') {
+            const { backups } = await client.listKnowledgeBackups()
+            if (!backups.length) write('No knowledge import backups available.')
+            else for (const b of backups) write(`${b.backupId} · ${b.recordCount} records · ${b.reason}`)
+            return false
+          }
+          if (subcommand === 'rollback') {
+            const backupId = parts[1]
+            if (!backupId) { warn('Usage: /memory rollback <backupId>'); return false }
+            const res = await client.rollbackKnowledgeImport(backupId)
+            write(`Rolled back project knowledge to ${res.restoredBackupId} (${res.recordCount} records restored).`)
+            return false
+          }
+          warn('Usage: /memory [list [--all]|search <query>|check|derived|export <file>|import <file> [--dry-run] [--replace]|backups|rollback <backupId>]')
+          return false
+        }
+        case 'health': {
+          const { health, watchdog } = await client.operationalHealth()
+          write(`Daemon health: ${health.status} · owner=${health.owner?.id || 'none'} (pid=${health.owner?.pid || '-'}) · heartbeatAge=${health.heartbeat.ageMs}ms · watchdogProcessFailure=${String(watchdog.processFailure)}`)
+          write(`Outbox: pending=${health.outbox.pending}, claimed=${health.outbox.claimed}, delivered=${health.outbox.delivered}, failed=${health.outbox.failed}, unknown=${health.outbox.unknown}`)
+          write(`Scheduler: active=${health.scheduler.activeSchedules}, paused=${health.scheduler.pausedSchedules}, running=${health.scheduler.runningJobs}, recentFailures=${health.scheduler.failedRecentJobs}`)
+          write(`Telegram: configured=${health.telegram.configured}, paired=${health.telegram.paired}, connected=${health.telegram.connected}`)
+          if (health.degradedReasons.length) {
+            write('Degraded reasons:\n' + health.degradedReasons.map(r => `- [${r.component}] ${r.message}`).join('\n'))
+          }
+          return false
+        }
+        case 'notify': {
+          const parts = arg.split(/\s+/).filter(Boolean)
+          const sub = (parts[0] || 'list').toLowerCase()
+          if (sub === 'list') {
+            const { records } = await client.listNotifications()
+            if (!records.length) write('Notification outbox is empty.')
+            else for (const rec of records.slice(-20)) write(`${rec.id} · ${rec.status} · ${rec.category} (${rec.importance}) · ${rec.title}`)
+            return false
+          }
+          if (sub === 'prefs') {
+            const { preferences } = await client.getNotificationPreferences()
+            write(`Notifications enabled=${preferences.enabled} · minImportance=${preferences.minImportance} · coalesce=${preferences.coalesceWindowMs}ms · rateLimit=${preferences.rateLimit.maxPerWindow}/${preferences.rateLimit.windowMs}ms`)
+            return false
+          }
+          if (sub === 'audit') {
+            const { entries } = await client.notificationAudit(20)
+            if (!entries.length) write('No notification audit entries yet.')
+            else for (const e of entries) write(`${new Date(e.ts).toISOString()} · ${e.id} · ${e.status} · ${e.category}${e.reason ? ` (${e.reason})` : ''}`)
+            return false
+          }
+          if (sub === 'recover') {
+            const r = await client.recoverOutboxClaims()
+            write(`Recovered ${r.recoveredPending} stale pending claim(s); marked ${r.markedUnknown} post-dispatch claim(s) unknown.`)
+            return false
+          }
+          warn('Usage: /notify [list|prefs|audit|recover]')
+          return false
+        }
+        case 'telegram': {
+          const parts = arg.split(/\s+/).filter(Boolean)
+          const sub = (parts[0] || 'status').toLowerCase()
+          if (sub === 'status') {
+            const st = await client.telegramStatus()
+            write(`Telegram companion: ingress=${st.ingressMode} · tokenConfigured=${st.tokenConfigured} · paired=${st.paired}${st.owner ? ` (${st.owner.chatIdMasked})` : ''} · lastUpdateId=${st.lastUpdateId}`)
+            return false
+          }
+          if (sub === 'pair') {
+            const ch = await client.telegramCreatePairing()
+            write(`One-time Telegram pairing code (expires ${new Date(ch.expiresAt).toISOString()}): /start ${ch.code}`)
+            return false
+          }
+          if (sub === 'revoke') {
+            await client.telegramRevoke()
+            write('Telegram owner pairing revoked.')
+            return false
+          }
+          if (sub === 'dispatch') {
+            const res = await client.telegramDispatchPending()
+            write(`Telegram dispatch: attempted=${res.attempted}, delivered=${res.delivered}, retried=${res.retried}, failed=${res.failed}, unknown=${res.unknown}`)
+            return false
+          }
+          if (sub === 'poll') {
+            const res = await client.telegramPoll()
+            write(`Telegram poll: processed=${res.processed}${res.paired ? ' · owner paired' : ''}`)
+            return false
+          }
+          warn('Usage: /telegram [status|pair|poll|revoke|dispatch]')
+          return false
+        }
+        case 'schedule': {
+          const parts = arg.split(/\s+/).filter(Boolean)
+          const sub = (parts[0] || 'list').toLowerCase()
+          if (sub === 'list') {
+            const { schedules } = await client.listSchedules(parts.includes('--all'))
+            if (!schedules.length) write('No scheduled automations configured.')
+            else for (const s of schedules) write(`${s.id} · ${s.status} · ${s.name} · tz=${s.timezone} · next=${s.nextRunAt ? new Date(s.nextRunAt).toISOString() : '-'}`)
+            return false
+          }
+          if (sub === 'pause' && parts[1]) {
+            const { schedule } = await client.pauseSchedule(parts[1])
+            write(`Paused schedule ${schedule.id} (${schedule.name}).`)
+            return false
+          }
+          if (sub === 'resume' && parts[1]) {
+            const { schedule } = await client.resumeSchedule(parts[1])
+            write(`Resumed schedule ${schedule.id} (next=${schedule.nextRunAt ? new Date(schedule.nextRunAt).toISOString() : '-'}).`)
+            return false
+          }
+          if (sub === 'trigger' && parts[1]) {
+            const { entry } = await client.triggerSchedule(parts[1])
+            write(`Triggered schedule ${parts[1]} -> ledger=${entry.id}, session=${entry.sessionId}.`)
+            return false
+          }
+          if (sub === 'remove' && parts[1]) {
+            const { schedule } = await client.removeSchedule(parts[1])
+            write(`Removed schedule ${schedule.id}.`)
+            return false
+          }
+          if (sub === 'ledger') {
+            const { entries } = await client.listAutomationLedger(20)
+            if (!entries.length) write('Automation execution ledger is empty.')
+            else for (const e of entries) write(`${e.id} · ${e.source} · ${e.status} · session=${e.sessionId}${e.deliveryStatus ? ` · delivery=${e.deliveryStatus}` : ''}`)
+            return false
+          }
+          warn('Usage: /schedule [list [--all]|pause <id>|resume <id>|trigger <id>|remove <id>|ledger]')
           return false
         }
         case 'sessions': {

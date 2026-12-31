@@ -2,14 +2,18 @@ import crypto from 'node:crypto'
 import type { Provider, ProviderConfig, StreamEvent } from './types.js'
 import type { ChatMessage } from '../session/store.js'
 import type { ToolRegistry } from '../tools/registry.js'
-import { isRetryableError } from '../agent/retry.js'
 import { chooseSmartRoute, type SmartRoutingConfig, type RoutingDecision } from '../agent/smart-routing.js'
 import { createProviderRouteSnapshot, type ProviderRouteSnapshot } from './route.js'
 import { getProviderAdapter } from './registry.js'
+import { classifyProviderError, type ProviderErrorCategory } from './errors.js'
+import { resolveContextLimits } from '../context/model-limits.js'
+import { resolveModelCapabilities } from './model-metadata.js'
+import type { ProviderMetadataProvenance, ProviderModelCapabilities } from './descriptors.js'
 
 type RoleMap = Partial<Record<string, Provider[]>>
 
 export type ProviderRouteSource = 'explicit' | 'role' | 'smart' | 'default'
+export type ProviderCredentialSource = 'credential-store' | 'environment' | 'cloud-identity' | 'in-memory' | 'none'
 
 export interface ProviderSelection {
   readonly provider: Provider
@@ -48,6 +52,43 @@ export interface ProviderRouteResolution {
   readonly model: string
   readonly routeId?: string
   readonly decision?: RoutingDecision
+}
+
+export interface ProviderRouterDiagnostics {
+  readonly active: {
+    readonly providerId: string
+    readonly descriptorId?: string
+    readonly adapterId: string
+    readonly protocol?: string
+    readonly model: string
+    readonly accountId?: string
+    readonly credentialSource: ProviderCredentialSource
+    readonly contextWindow: number
+    readonly contextSource: string
+    readonly maxOutputTokens: number
+    readonly outputSource: string
+    readonly capabilities: Readonly<ProviderModelCapabilities>
+    readonly capabilityProvenance: Readonly<ProviderMetadataProvenance>
+  }
+  readonly fallbacks: number
+  readonly errors: number
+  readonly lastSwitch?: {
+    readonly from: string
+    readonly to: string
+    readonly category: ProviderErrorCategory
+    readonly reason: string
+    readonly at: number
+  }
+  readonly lastError?: {
+    readonly providerId: string
+    readonly model: string
+    readonly category: ProviderErrorCategory
+    readonly retryable: boolean
+    readonly fallbackEligible: boolean
+    readonly status?: number
+    readonly reason: string
+    readonly at: number
+  }
 }
 
 export interface ProviderExecution extends Provider {
@@ -109,15 +150,28 @@ function selectionIdentity(provider: Provider, config: ProviderConfig, route?: P
 
 function toSelection(provider: Provider): ProviderSelection {
   const config = runtimeConfig(provider)
-  const route = config.baseUrl ? createProviderRouteSnapshot(provider, config) : undefined
+  const route = config.baseUrl && (provider.model || config.model) ? createProviderRouteSnapshot(provider, config) : undefined
   const identity = selectionIdentity(provider, config, route)
   return Object.freeze({ provider, config, ...(route ? { route } : {}), identity })
+}
+
+export function describeCredentialSource(config?: ProviderConfig): ProviderCredentialSource {
+  if (!config) return 'none'
+  if (config.authMethod === 'cloud-identity' || config.resolveAuthToken || config.resolveAwsCredentials) return 'cloud-identity'
+  if (config.credentialRef || config.accountId) return 'credential-store'
+  if (config.apiKeyEnv) return 'environment'
+  if (config.apiKey) return 'in-memory'
+  return 'none'
 }
 
 export class ProviderRouter implements Provider {
   private role = 'default'
   private turnNumber = 0
   private decision: RoutingDecision | null = null
+  private fallbackCount = 0
+  private errorCount = 0
+  private lastSwitchRecord?: ProviderRouterDiagnostics['lastSwitch']
+  private lastErrorRecord?: ProviderRouterDiagnostics['lastError']
 
   constructor(
     private providers: Provider[],
@@ -154,6 +208,34 @@ export class ProviderRouter implements Provider {
 
   getActiveConfig(): ProviderConfig {
     return this.select(this.role).config
+  }
+
+  /** Return a secret-free diagnostic projection for `/status`, `/doctor`, terminal, and Web View. */
+  diagnostics(): ProviderRouterDiagnostics {
+    const active = this.select(this.role)
+    const limits = resolveContextLimits({ providerConfig: active.config })
+    const caps = resolveModelCapabilities(active.config)
+    return Object.freeze({
+      active: Object.freeze({
+        providerId: active.route?.providerId || active.config.providerId || active.config.provider || active.provider.id,
+        ...(active.config.descriptorId ? { descriptorId: active.config.descriptorId } : {}),
+        adapterId: active.provider.adapterId || active.config.adapterId || active.config.provider || active.provider.id,
+        ...(active.provider.protocol || active.config.protocol ? { protocol: active.provider.protocol || active.config.protocol } : {}),
+        model: active.provider.model,
+        ...(active.config.accountId ? { accountId: active.config.accountId } : {}),
+        credentialSource: describeCredentialSource(active.config),
+        contextWindow: limits.contextWindow,
+        contextSource: limits.contextSource,
+        maxOutputTokens: limits.maxOutputTokens,
+        outputSource: limits.outputSource,
+        capabilities: caps.capabilities,
+        capabilityProvenance: caps.provenance,
+      }),
+      fallbacks: this.fallbackCount,
+      errors: this.errorCount,
+      ...(this.lastSwitchRecord ? { lastSwitch: this.lastSwitchRecord } : {}),
+      ...(this.lastErrorRecord ? { lastError: this.lastErrorRecord } : {}),
+    })
   }
 
   setTurnContext(input: { userText: string; turnNumber?: number; hasNonTextContent?: boolean }) {
@@ -313,15 +395,34 @@ export class ProviderRouter implements Provider {
         return
       } catch (error) {
         last = error
-        const message = String((error as Error).message || error)
-        const permanent = /\b(?:400|401|402|403|404|422)\b/.test(message) && !/429/.test(message)
+        const classified = classifyProviderError(error)
+        this.errorCount += 1
+        this.lastErrorRecord = Object.freeze({
+          providerId: current.route?.providerId || current.config.provider || current.provider.id,
+          model: current.provider.model,
+          category: classified.category,
+          retryable: classified.retryable,
+          fallbackEligible: classified.fallbackEligible,
+          ...(classified.status !== undefined ? { status: classified.status } : {}),
+          reason: classified.reason,
+          at: Date.now(),
+        })
         if (
-          signal.aborted || emitted || permanent
-          || (!isRetryableError(error) && !/^(?:down|temporary|unavailable|network)/i.test(message))
+          signal.aborted
+          || emitted
+          || !classified.fallbackEligible
           || index + 1 >= plan.candidates.length
         ) throw error
         const next = plan.candidates[index + 1]!
-        this.onSwitch?.(current.provider.id, next.provider.id, message.slice(0, 300))
+        this.fallbackCount += 1
+        this.lastSwitchRecord = Object.freeze({
+          from: current.provider.id,
+          to: next.provider.id,
+          category: classified.category,
+          reason: classified.reason,
+          at: Date.now(),
+        })
+        this.onSwitch?.(current.provider.id, next.provider.id, classified.reason)
       }
     }
     throw last

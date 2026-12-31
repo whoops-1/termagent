@@ -993,7 +993,8 @@ export class Agent {
           : actualInputTokens+actualOutputTokens
         const nonCachedInputTokens=Math.max(0,actualInputTokens-(providerUsage?.cacheReadTokens||0)-(providerUsage?.cacheWriteTokens||0))
         const measuredContextTokens=providerUsage?.contextTokens??actualInputTokens
-        const driftPercent=providerUsage?.inputTokens!==undefined ? Math.round(((measuredContextTokens-estimatedInputTokens)/Math.max(1,measuredContextTokens))*1000)/10 : undefined
+        const driftBaselineTokens=accounting.total>0 ? accounting.total : estimatedInputTokens
+        const driftPercent=providerUsage?.inputTokens!==undefined ? Math.round(((measuredContextTokens-driftBaselineTokens)/Math.max(1,measuredContextTokens))*1000)/10 : undefined
         const usageReport=normalizeProviderUsageReport({
           inputTokens:actualInputTokens,
           contextTokens:providerUsage?.contextTokens,

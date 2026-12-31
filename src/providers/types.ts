@@ -237,7 +237,7 @@ export function aggregateProviderUsageReports(reports: Iterable<ProviderUsageRep
     if (!report.estimated && report.driftPercent !== undefined) {
       result.driftSamples++
       measuredContextTokenSum = add(measuredContextTokenSum, report.contextTokens ?? report.inputTokens)
-      measuredEstimateTokenSum = add(measuredEstimateTokenSum, report.estimateInputTokens)
+      measuredEstimateTokenSum = add(measuredEstimateTokenSum, report.estimateRequestTokens ?? report.estimateInputTokens)
     }
     if (report.recordedAt !== undefined) {
       result.firstRecordedAt = Math.min(result.firstRecordedAt ?? report.recordedAt, report.recordedAt)
@@ -303,7 +303,34 @@ export type StreamEvent =
   | { type:'tool_result'; call:ToolCall; output:string; error?:string; providerExecuted?:boolean; providerMetadata?:unknown }
   | { type:'done'; finishReason?:string }
 
-export interface ProviderConfig extends ProviderProfileMetadata { provider?:string; model:string; apiKey?:string; apiKeyEnv?:string; baseUrl:string; /** Runtime-only credential resolver. Never persist or serialize this callback or its result. */ resolveAuthToken?: (signal?:AbortSignal)=>Promise<string>; /** Runtime-only AWS credentials; never persisted or serialized. */ resolveAwsCredentials?: (signal?:AbortSignal)=>Promise<{accessKeyId:string;secretAccessKey:string;sessionToken?:string}>; temperature?:number; maxTokens?:number; maxOutputTokens?:number; contextWindow?:number; variant?:string; reasoningEffort?:'low'|'medium'|'high'|'max'; streamIdleTimeoutMs?:number; extra?:Record<string,unknown> }
+export type ProviderResponseFormat =
+  | { readonly type: 'text' }
+  | { readonly type: 'json_object' }
+  | {
+      readonly type: 'json_schema'
+      readonly name: string
+      readonly description?: string
+      readonly schema: Record<string, unknown>
+      readonly strict?: boolean
+    }
+
+export type ProviderThinkingMode = 'enabled' | 'adaptive' | 'disabled'
+
+export interface ProviderCachePolicy {
+  readonly enabled?: boolean
+  readonly mode?: 'auto' | 'none' | 'explicit'
+  readonly ttl?: '5m' | '1h'
+  readonly promptCacheKey?: string
+  readonly cachedContent?: string
+  readonly maxBreakpoints?: number
+  readonly targets?: {
+    readonly system?: boolean
+    readonly tools?: boolean
+    readonly messages?: 'tail' | 'latest-user' | false
+  }
+}
+
+export interface ProviderConfig extends ProviderProfileMetadata { provider?:string; model:string; apiKey?:string; apiKeyEnv?:string; baseUrl:string; /** Runtime-only credential resolver. Never persist or serialize this callback or its result. */ resolveAuthToken?: (signal?:AbortSignal)=>Promise<string>; /** Runtime-only AWS credentials; never persisted or serialized. */ resolveAwsCredentials?: (signal?:AbortSignal)=>Promise<{accessKeyId:string;secretAccessKey:string;sessionToken?:string}>; temperature?:number; maxTokens?:number; maxOutputTokens?:number; contextWindow?:number; variant?:string; reasoningEffort?:'low'|'medium'|'high'|'max'; thinkingMode?:ProviderThinkingMode; thinkingBudgetTokens?:number; responseFormat?:ProviderResponseFormat; cache?:ProviderCachePolicy; streamIdleTimeoutMs?:number; extra?:Record<string,unknown> }
 /** Safe, normalized metadata returned by a provider's native model-list endpoint. */
 export interface ProviderDiscoveredModel {
   id: string

@@ -598,3 +598,315 @@ registerProviderDescriptor({
   authMethods: ['none', 'api-key', 'environment'],
   defaultBaseUrl: 'http://127.0.0.1:8080/v1',
 })
+
+const PLACEHOLDER_PATTERN = /(?:YOUR_[A-Z0-9_]+|\{[^\s{}]+\}|<[^\s<>]+>|%7[bB][^\s%]+%7[dD]|%3[cC][^\s%]+%3[eE])/
+
+export function findUnreplacedEndpointPlaceholder(rawUrl: string): string | undefined {
+  const match = String(rawUrl || '').match(PLACEHOLDER_PATTERN)
+  return match ? match[0] : undefined
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  return lower === 'localhost'
+    || lower === 'localhost.localdomain'
+    || lower === '::1'
+    || lower === '[::1]'
+    || /^127(?:\.\d{1,3}){3}$/.test(lower)
+}
+
+export interface ValidatedProviderEndpoint {
+  readonly url: string
+  readonly hostname: string
+  readonly protocol: 'https:' | 'http:'
+  readonly loopback: boolean
+}
+
+/**
+ * Validate a provider base URL before making outbound requests.
+ * Remote endpoints require HTTPS. Plain HTTP is allowed only for explicit
+ * loopback hosts (or when an insecure exception is explicitly approved).
+ * Embedded credentials, URL fragments, and unreplaced template placeholders are always rejected.
+ */
+export function validateProviderEndpoint(
+  rawUrl: string,
+  options: { allowInsecureRemote?: boolean } = {},
+): ValidatedProviderEndpoint {
+  const trimmed = String(rawUrl || '').trim()
+  const placeholder = findUnreplacedEndpointPlaceholder(trimmed)
+  if (placeholder) {
+    throw new Error(`Provider endpoint URL contains an unreplaced placeholder (${placeholder}). Replace it with your actual account or resource value.`)
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid provider endpoint URL: ${JSON.stringify(rawUrl)}`)
+  }
+  if (!parsed.hostname) throw new Error('Provider endpoint URL must include a hostname')
+  if (parsed.username || parsed.password) throw new Error('Provider endpoint URL must not embed credentials')
+  if (parsed.hash) throw new Error('Provider endpoint URL must not include a fragment')
+  const hostname = parsed.hostname.toLowerCase()
+  const loopback = isLoopbackHost(hostname)
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '')
+  const normalizedUrl = `${parsed.origin}${normalizedPath}${parsed.search}`
+  if (parsed.protocol === 'https:') {
+    return Object.freeze({ url: normalizedUrl, hostname, protocol: 'https:', loopback })
+  }
+  if (parsed.protocol === 'http:' && (loopback || options.allowInsecureRemote === true)) {
+    return Object.freeze({ url: normalizedUrl, hostname, protocol: 'http:', loopback })
+  }
+  throw new Error(`Provider endpoint "${parsed.origin}" must use HTTPS (plain HTTP is allowed only for local loopback hosts).`)
+}
+
+// Maintained built-in hosted vendor and gateway descriptors (OpenAI Chat Completions adapter).
+// Catalog membership declares the verified wire protocol and canonical base URL; it does not
+// bypass explicit adapter selection or model capability checks.
+const HOSTED_OPENAI_COMPATIBLE_DESCRIPTORS: readonly ProviderDescriptor[] = [
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    kind: 'vendor',
+    vendorId: 'openai',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4.1',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    kind: 'gateway',
+    gatewayId: 'openrouter',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    kind: 'vendor',
+    vendorId: 'deepseek',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+  },
+  {
+    id: 'moonshot',
+    label: 'Moonshot / Kimi',
+    kind: 'vendor',
+    vendorId: 'moonshot',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.moonshot.ai/v1',
+    defaultModel: 'kimi-k2-0711-preview',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral AI',
+    kind: 'vendor',
+    vendorId: 'mistral',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.mistral.ai/v1',
+    defaultModel: 'mistral-large-latest',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    kind: 'vendor',
+    vendorId: 'groq',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+  },
+  {
+    id: 'together',
+    label: 'Together AI',
+    kind: 'gateway',
+    gatewayId: 'together',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.together.xyz/v1',
+  },
+  {
+    id: 'fireworks',
+    label: 'Fireworks AI',
+    kind: 'gateway',
+    gatewayId: 'fireworks',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.fireworks.ai/inference/v1',
+  },
+  {
+    id: 'cerebras',
+    label: 'Cerebras',
+    kind: 'vendor',
+    vendorId: 'cerebras',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.cerebras.ai/v1',
+  },
+  {
+    id: 'xai',
+    label: 'xAI (Grok)',
+    kind: 'vendor',
+    vendorId: 'xai',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.x.ai/v1',
+    defaultModel: 'grok-3',
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA NIM',
+    kind: 'gateway',
+    gatewayId: 'nvidia',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://integrate.api.nvidia.com/v1',
+  },
+  {
+    id: 'novita',
+    label: 'Novita AI',
+    kind: 'gateway',
+    gatewayId: 'novita',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.novita.ai/v3/openai',
+  },
+  {
+    id: 'chutes',
+    label: 'Chutes',
+    kind: 'gateway',
+    gatewayId: 'chutes',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://llm.chutes.ai/v1',
+  },
+  {
+    id: 'perplexity',
+    label: 'Perplexity',
+    kind: 'vendor',
+    vendorId: 'perplexity',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.perplexity.ai',
+  },
+  {
+    id: 'cohere',
+    label: 'Cohere (OpenAI-compatible)',
+    kind: 'vendor',
+    vendorId: 'cohere',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.cohere.ai/compatibility/v1',
+  },
+  {
+    id: 'huggingface',
+    label: 'Hugging Face Inference Router',
+    kind: 'gateway',
+    gatewayId: 'huggingface',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://router.huggingface.co/v1',
+  },
+  {
+    id: 'cloudflare-workers-ai',
+    label: 'Cloudflare Workers AI',
+    kind: 'vendor',
+    vendorId: 'cloudflare',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1',
+    defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  },
+  {
+    id: 'cloudflare-ai-gateway',
+    label: 'Cloudflare AI Gateway',
+    kind: 'gateway',
+    vendorId: 'cloudflare',
+    gatewayId: 'cloudflare-ai-gateway',
+    adapterId: 'openai-compatible',
+    protocol: 'openai-chat-completions',
+    authMethods: ['api-key', 'environment'],
+    defaultBaseUrl: 'https://gateway.ai.cloudflare.com/v1/YOUR_ACCOUNT_ID/YOUR_GATEWAY_ID/compat',
+  },
+]
+
+const CLOUDFLARE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
+
+export const CLOUDFLARE_API_KEY_ENV_NAMES = Object.freeze([
+  'CLOUDFLARE_API_KEY',
+  'CLOUDFLARE_WORKERS_AI_TOKEN',
+  'CLOUDFLARE_API_TOKEN',
+] as const)
+
+/**
+ * Resolve Cloudflare Workers AI / AI Gateway template placeholders from
+ * explicit options or environment variables (`CLOUDFLARE_ACCOUNT_ID`,
+ * `CLOUDFLARE_GATEWAY_ID`), adapted from OpenCode's Cloudflare provider plugins.
+ */
+export function resolveCloudflareEndpoint(
+  descriptorId: string | undefined,
+  baseUrl: string,
+  options: {
+    accountId?: string
+    gatewayId?: string
+    env?: Record<string, string | undefined>
+  } = {},
+): string {
+  if (descriptorId !== 'cloudflare-workers-ai' && descriptorId !== 'cloudflare-ai-gateway') {
+    return baseUrl
+  }
+  const env = options.env ?? process.env
+  let resolved = String(baseUrl || '').trim()
+  const rawAccountId = (options.accountId ?? env.CLOUDFLARE_ACCOUNT_ID ?? '').trim()
+  if (rawAccountId && resolved.includes('YOUR_ACCOUNT_ID')) {
+    if (!CLOUDFLARE_ID_RE.test(rawAccountId)) {
+      throw new Error(`Invalid Cloudflare Account ID: ${JSON.stringify(rawAccountId)}`)
+    }
+    resolved = resolved.replaceAll('YOUR_ACCOUNT_ID', encodeURIComponent(rawAccountId))
+  }
+  if (descriptorId === 'cloudflare-ai-gateway') {
+    const rawGatewayId = (options.gatewayId ?? env.CLOUDFLARE_GATEWAY_ID ?? '').trim()
+    if (rawGatewayId && resolved.includes('YOUR_GATEWAY_ID')) {
+      if (!CLOUDFLARE_ID_RE.test(rawGatewayId)) {
+        throw new Error(`Invalid Cloudflare Gateway ID: ${JSON.stringify(rawGatewayId)}`)
+      }
+      resolved = resolved.replaceAll('YOUR_GATEWAY_ID', encodeURIComponent(rawGatewayId))
+    }
+  }
+  return resolved
+}
+
+/** Resolve Cloudflare API token from OpenCode-compatible environment variable fallback order. */
+export function resolveCloudflareApiKey(env: Record<string, string | undefined> = process.env): string | undefined {
+  for (const name of CLOUDFLARE_API_KEY_ENV_NAMES) {
+    const value = env[name]?.trim()
+    if (value) return value
+  }
+  return undefined
+}
+
+for (const descriptor of HOSTED_OPENAI_COMPATIBLE_DESCRIPTORS) {
+  registerProviderDescriptor(descriptor)
+}

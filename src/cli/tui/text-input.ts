@@ -32,45 +32,71 @@ export function clamp(n: number, min: number, max: number) {
 }
 
 export function promptTextWidth(columns: number) {
-  // Keep the established prompt rail while reserving one cell for the caret
-  // for the declared caret. The editor and renderer share this exact width.
-  return Math.max(12, Math.max(20, columns) - 4)
+  // Exact inner text width inside the composer dock:
+  // ┃ (1) + " ❯ " (3) + right margin/caret/scroll indicator (3) = 7 cells.
+  return Math.max(10, Math.max(20, columns) - 7)
 }
 
 /**
- * TermAgent's text-input state keeps the cursor separate from the rendered
- * value and tracks a viewport over the rendered rows. TermAgent mirrors that
- * invariant without importing the renderer itself.
+ * Word-aware visual line layout for multi-line prompt input.
+ * Wraps cleanly at word boundaries when possible (falling back to character
+ * wrap only for single tokens wider than the box) so prompt text never gets
+ * truncated with "..." at the edge of the terminal.
  */
 export function layoutTextInput(value: string, cursor: number, width: number, maxVisibleLines: number): TextInputLayout {
   const safeWidth = Math.max(8, width)
   const chars = Array.from(value)
   const cursorIndex = clamp(cursor, 0, chars.length)
   const rows: VisualInputRow[] = []
-  let start = 0
-  let text = ''
-  let used = 0
 
-  const push = (end: number) => {
-    rows.push({ text, start, end })
-    text = ''
-    used = 0
-    start = end
+  let rowStart = 0
+  let rowChars: string[] = []
+  let rowWidth = 0
+  let lastBreakIdx = -1 // index within rowChars right after whitespace
+
+  const pushRow = (end: number) => {
+    rows.push({ text: rowChars.join(''), start: rowStart, end })
+    rowChars = []
+    rowWidth = 0
+    lastBreakIdx = -1
+    rowStart = end
   }
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]!
     if (ch === '\n') {
-      push(i)
-      start = i + 1
+      pushRow(i)
+      rowStart = i + 1
       continue
     }
     const w = widthOf(ch)
-    if (text && used + w > safeWidth) push(i)
-    text += ch
-    used += w
+    if (rowChars.length && rowWidth + w > safeWidth) {
+      if (lastBreakIdx > 0) {
+        // Wrap cleanly at the last word boundary in this row
+        const keep = rowChars.slice(0, lastBreakIdx)
+        const carry = rowChars.slice(lastBreakIdx)
+        const splitPos = rowStart + keep.length
+        rows.push({ text: keep.join(''), start: rowStart, end: splitPos })
+        rowStart = splitPos
+        rowChars = carry
+        rowWidth = carry.reduce((sum, item) => sum + widthOf(item), 0)
+        lastBreakIdx = -1
+        for (let k = 0; k < rowChars.length; k++) {
+          if (/\s/.test(rowChars[k]!)) lastBreakIdx = k + 1
+        }
+        // If carried token + new char still exceeds safeWidth, hard-wrap
+        if (rowChars.length && rowWidth + w > safeWidth) {
+          pushRow(i)
+        }
+      } else {
+        pushRow(i)
+      }
+    }
+    rowChars.push(ch)
+    rowWidth += w
+    if (/\s/.test(ch)) lastBreakIdx = rowChars.length
   }
-  push(chars.length)
+  pushRow(chars.length)
 
   let cursorRow = rows.length - 1
   let cursorColumn = 0
@@ -88,9 +114,6 @@ export function layoutTextInput(value: string, cursor: number, width: number, ma
   const maxLines = Math.max(1, maxVisibleLines)
   let windowStart = 0
   if (rows.length > maxLines) {
-    // Keep a little context above the caret while guaranteeing the caret is
-    // visible. This is the same basic viewport model used by TermAgent's
-    // BaseTextInput rather than scrolling the whole prompt as one string.
     windowStart = clamp(cursorRow - Math.max(1, Math.floor(maxLines / 2)), 0, rows.length - maxLines)
   }
   const windowRows = rows.slice(windowStart, windowStart + maxLines)

@@ -1,4 +1,4 @@
->_ TermAgent v1.18.0                                                                                
+┃ ■ Answer the responsive question.                                                         v1.19.0 
                                                                                                     
                                                                                                     
                                                                                                     
@@ -8,23 +8,23 @@
                                                                                                     
                                                                                                     
                                                                                                     
-│  You                                                                                              
-│  Answer the responsive question.                                                                  
-  … waiting for response                                                                            
+┃                                                                                                   
+┃  Answer the responsive question.                                                                  
+┃                                                                                                   
                                                                                                     
-  ╭─ Question ───────────────────────────────────────────────────────────────────────────────────╮  
-  │ Which responsive layout should be preserved?                                                 │  
-  │ choose one                                                                                   │  
-  │ › 1. bounded                                                                                 │  
-  │   2. stacked                                                                                 │  
-  │   3. wide                                                                                    │  
-  │   4. adaptive                                                                                │  
-  │ … showing 1-4 of 5                                                                           │  
-  │ ↑↓ select · Enter choose · Esc dismiss                                                       │  
-  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  
-╭─ ? Needs your answer  provider/mock  ctx 0/128k──────────────────────────────────────────────────╮
-│                                                                                                │  
-│ Build · mock provider /workspace/project Tip: ↑↓ history · Ctrl+P commands · ↵ send│              
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-esc interrupt                                                 ↑↓ select   Enter confirm   Esc cancel
-/workspace/project                                                                                  
+  ~ Thinking…                                                                                       
+                                                                                                    
+  ┃ ■ Question                                                                                      
+  ┃ Which responsive layout should be preserved?                                                    
+  ┃ choose one                                                                                      
+  ┃ › 1. bounded                                                                                    
+  ┃   2. stacked                                                                                    
+  ┃   3. wide                                                                                       
+  ┃   4. adaptive                                                                                   
+  ┃ … showing 1-4 of 5                                                                              
+  ┃ ↑↓ select · Enter choose · Esc dismiss                                                          
+────────────────────────────────────────────────────────────────────────────────────────────────────
+┃ ❯ Ask TermAgent anything…  (/ commands · \↵ or ctrl+j newline)                                    
+┃ Build  mock provider                                                               ? Needs answer 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ • esc interrupt                                                 ↑↓ select   ↵ confirm   esc cancel 

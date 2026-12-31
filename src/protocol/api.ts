@@ -4,6 +4,18 @@ import type { ProviderAdapterDescriptor, ProviderDescriptorCatalogEntry, Provide
 import type { ProviderManagerProfile, ProviderProfileDraft } from '../providers/manager.js'
 import type { ProviderDiscoveredModel } from '../providers/types.js'
 import type { PublicProviderCatalogResult } from '../providers/public-catalog.js'
+import type {
+  DerivedRepoFact,
+  KnowledgeBackupSummary,
+  KnowledgeExportBundle,
+  KnowledgeImportOptions,
+  KnowledgeImportResult,
+  KnowledgeInvalidationReport,
+  KnowledgeKind,
+  KnowledgeRecord,
+  KnowledgeSearchHit,
+  SaveKnowledgeInput,
+} from '../context/knowledge.js'
 
 export type ChatMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -79,6 +91,53 @@ export interface SessionStatus {
   revision: string
 }
 
+export interface RuntimeProviderDiagnostics {
+  active: {
+    providerId: string
+    descriptorId?: string
+    adapterId: string
+    protocol?: string
+    model: string
+    accountId?: string
+    credentialSource: 'credential-store' | 'environment' | 'cloud-identity' | 'in-memory' | 'none'
+    contextWindow: number
+    contextSource: string
+    maxOutputTokens: number
+    outputSource: string
+    capabilities: Record<string, boolean | undefined>
+    capabilityProvenance: { source: string; detail?: string }
+  }
+  fallbacks: number
+  errors: number
+  lastSwitch?: {
+    from: string
+    to: string
+    category: string
+    reason: string
+    at: number
+  }
+  lastError?: {
+    providerId: string
+    model: string
+    category: string
+    retryable: boolean
+    fallbackEligible: boolean
+    status?: number
+    reason: string
+    at: number
+  }
+}
+
+export interface RuntimeLockDiagnostics {
+  acquisitions: number
+  contentions: number
+  reclaims: number
+  timeouts: number
+  retries: number
+  maxWaitMs: number
+  maxHoldMs: number
+}
+
 export interface RuntimeStatus {
   name: 'termagent'
   version: string
@@ -87,6 +146,8 @@ export interface RuntimeStatus {
   model: string
   mode: string
   runningSessions: string[]
+  providerDiagnostics?: RuntimeProviderDiagnostics
+  lockDiagnostics?: RuntimeLockDiagnostics
 }
 
 export interface ServerInfo {
@@ -343,6 +404,9 @@ export const API_ROUTES: readonly ApiRouteDefinition[] = [
   { id: 'models.list', method: 'GET', path: '/api/v1/models' },
   { id: 'agents.list', method: 'GET', path: '/api/v1/agents' },
   { id: 'skills.list', method: 'GET', path: '/api/v1/skills' },
+  { id: 'skills.discover', method: 'GET', path: '/api/v1/skills/discover' },
+  { id: 'skills.install', method: 'POST', path: '/api/v1/skills/install' },
+  { id: 'plugins.list', method: 'GET', path: '/api/v1/plugins' },
   { id: 'mcp.list', method: 'GET', path: '/api/v1/mcp' },
   { id: 'mcp.prompts.list', method: 'GET', path: '/api/v1/mcp/prompts' },
   { id: 'mcp.prompts.get', method: 'POST', path: '/api/v1/mcp/prompts/get' },
@@ -490,6 +554,61 @@ export const apiPath = {
   models: () => '/api/v1/models',
   agents: () => '/api/v1/agents',
   skills: () => '/api/v1/skills',
+  skillsDiscover: (q?: string, refresh = false) => {
+    const params = new URLSearchParams()
+    if (q) params.set('q', q)
+    if (refresh) params.set('refresh', '1')
+    const qs = params.toString()
+    return `/api/v1/skills/discover${qs ? `?${qs}` : ''}`
+  },
+  skillsInstall: () => '/api/v1/skills/install',
+  plugins: () => '/api/v1/plugins',
+  knowledge: (options: { query?: string; kind?: KnowledgeKind; tag?: string; includeStale?: boolean; includeInvalidated?: boolean; checkDrift?: boolean; limit?: number } = {}) => {
+    const params = new URLSearchParams()
+    if (options.query) params.set('q', options.query)
+    if (options.kind) params.set('kind', options.kind)
+    if (options.tag) params.set('tag', options.tag)
+    if (options.includeStale === false) params.set('includeStale', '0')
+    if (options.includeInvalidated) params.set('includeInvalidated', '1')
+    if (options.checkDrift) params.set('checkDrift', '1')
+    if (options.limit !== undefined) params.set('limit', String(Math.max(1, Math.min(50, Math.floor(options.limit)))))
+    const query = params.toString()
+    return `/api/v1/knowledge${query ? `?${query}` : ''}`
+  },
+  knowledgeRecord: (id: string) => `/api/v1/knowledge/${encodeURIComponent(id)}`,
+  knowledgeInvalidate: (id: string) => `/api/v1/knowledge/${encodeURIComponent(id)}/invalidate`,
+  knowledgeVerify: (id: string) => `/api/v1/knowledge/${encodeURIComponent(id)}/verify`,
+  knowledgeCheck: () => '/api/v1/knowledge/check',
+  knowledgeDerived: () => '/api/v1/knowledge/derived',
+  knowledgeExport: (includeInvalidated = false) => `/api/v1/knowledge/export${includeInvalidated ? '?includeInvalidated=1' : ''}`,
+  knowledgeImport: () => '/api/v1/knowledge/import',
+  knowledgeBackups: () => '/api/v1/knowledge/backups',
+  knowledgeRollback: (backupId: string) => `/api/v1/knowledge/backups/${encodeURIComponent(backupId)}/rollback`,
+  operationalHealth: () => '/api/v1/health/operational',
+  operationalRecover: () => '/api/v1/health/recover',
+  notifications: (options: { status?: string; category?: string; projectId?: string; sessionId?: string } = {}) => {
+    const query = new URLSearchParams()
+    if (options.status) query.set('status', options.status)
+    if (options.category) query.set('category', options.category)
+    if (options.projectId) query.set('projectId', options.projectId)
+    if (options.sessionId) query.set('sessionId', options.sessionId)
+    const suffix = query.toString()
+    return `/api/v1/notifications${suffix ? `?${suffix}` : ''}`
+  },
+  notificationPreferences: () => '/api/v1/notifications/preferences',
+  notificationAudit: (limit?: number) => `/api/v1/notifications/audit${limit ? `?limit=${Math.floor(limit)}` : ''}`,
+  notificationRecover: () => '/api/v1/notifications/recover',
+  telegramStatus: () => '/api/v1/telegram/status',
+  telegramPair: () => '/api/v1/telegram/pair',
+  telegramRevoke: () => '/api/v1/telegram/revoke',
+  telegramDispatch: () => '/api/v1/telegram/dispatch',
+  telegramPoll: () => '/api/v1/telegram/poll',
+  schedules: (includeRemoved = false) => `/api/v1/schedules${includeRemoved ? '?includeRemoved=1' : ''}`,
+  schedule: (id: string) => `/api/v1/schedules/${encodeURIComponent(id)}`,
+  scheduleAction: (id: string, action: 'pause' | 'resume' | 'trigger') => `/api/v1/schedules/${encodeURIComponent(id)}/${action}`,
+  schedulesAdmit: () => '/api/v1/schedules/admit',
+  schedulesLedger: (limit?: number) => `/api/v1/schedules/ledger${limit ? `?limit=${Math.floor(limit)}` : ''}`,
+  webhooks: () => '/api/v1/webhooks',
 }
 
 export type ProviderCredentialList = { accounts: ProviderCredentialAccount[] }
@@ -550,3 +669,26 @@ export type ApiCommand = CommandEnvelope<Record<string, unknown>>
 export type ApiCommandResult = CommandResult
 export type ApiEvent = EventEnvelope
 export type ApiSnapshot = SessionSnapshot
+
+export type KnowledgeListResponse = {
+  records: readonly KnowledgeRecord[]
+  hits?: readonly KnowledgeSearchHit[]
+  retrievalMode?: 'lexical' | 'hybrid'
+  totalExamined?: number
+}
+export type KnowledgeRecordResponse = { record: KnowledgeRecord }
+export type KnowledgeDerivedResponse = { facts: readonly DerivedRepoFact[] }
+export type KnowledgeBackupsResponse = { backups: readonly KnowledgeBackupSummary[] }
+export type KnowledgeRollbackResponse = { restoredBackupId: string; recordCount: number }
+export type {
+  DerivedRepoFact,
+  KnowledgeBackupSummary,
+  KnowledgeExportBundle,
+  KnowledgeImportOptions,
+  KnowledgeImportResult,
+  KnowledgeInvalidationReport,
+  KnowledgeKind,
+  KnowledgeRecord,
+  KnowledgeSearchHit,
+  SaveKnowledgeInput,
+}

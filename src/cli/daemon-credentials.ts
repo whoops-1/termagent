@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -13,7 +14,7 @@ export interface TerminalDeviceCredential {
 
 function credentialPath(workspaceId: string, home = process.env.HOME || os.homedir()): string {
   if (!/^[a-f0-9]{32}$/i.test(workspaceId)) throw new Error('Invalid daemon workspace identity')
-  return path.join(home, '.termagent', 'devices', `${workspaceId}.json`)
+  return path.join(resolveRuntimeStateRoot({ homeDir: home }), 'devices', `${workspaceId}.json`)
 }
 
 function decodeCredential(value: unknown, workspaceId: string): TerminalDeviceCredential | undefined {

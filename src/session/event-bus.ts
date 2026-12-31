@@ -2,6 +2,7 @@ import type { DurableEventEnvelope, LiveEventEnvelope } from '../protocol/types.
 
 type Wake = {
   dirty: boolean
+  durableDirty: boolean
   waiter?: () => void
   closed: boolean
   live: LiveEventEnvelope[]
@@ -22,7 +23,7 @@ export class SessionEventBus {
   private readonly subscribers = new Map<string, Set<Wake>>()
 
   subscribe(sessionId: string) {
-    const wake: Wake = { dirty: false, closed: false, live: [], liveOverflowed: false }
+    const wake: Wake = { dirty: false, durableDirty: false, closed: false, live: [], liveOverflowed: false }
     let set = this.subscribers.get(sessionId)
     if (!set) {
       set = new Set()
@@ -66,6 +67,12 @@ export class SessionEventBus {
         wake.liveOverflowed = false
         return result
       },
+      /** Returns true and clears flag if a durable event woke this subscriber since last check. */
+      consumeDurableDirty: (): boolean => {
+        if (!wake.durableDirty) return false
+        wake.durableDirty = false
+        return true
+      },
       /** Backwards-compatible frame-only drain. */
       drainLive: (): LiveEventEnvelope[] => {
         const result = wake.live
@@ -91,6 +98,7 @@ export class SessionEventBus {
     for (const wake of current) {
       if (wake.closed) continue
       wake.dirty = true
+      wake.durableDirty = true
       wake.waiter?.()
     }
   }

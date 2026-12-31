@@ -1,3 +1,4 @@
+                                                            
           ████████╗ ███████╗ ██████╗  ███╗   ███╗           
           ╚══██╔══╝ ██╔════╝ ██╔══██╗ ████╗ ████║           
              ██║    █████╗   ██████╔╝ ██╔████╔██║           
@@ -10,15 +11,14 @@
       ██╔══██║ ██║   ██║ ██╔══╝   ██║╚██╗██║    ██║         
       ██║  ██║ ╚██████╔╝ ███████╗ ██║ ╚████║    ██║         
       ╚═╝  ╚═╝  ╚═════╝  ╚══════╝ ╚═╝  ╚═══╝    ╚═╝         
-               ✦ Open terminal for any LLM ✦                
-                     termagent v1.18.0                      
-Build · mock provider                                       
+                                                            
+         ■ TermAgent v1.19.0  ·  Local coding agent         
   ⠦ Starting TermAgent                                      
                                                             
                                                             
                                                             
-╭─ ● Ready  provider/mock  ctx 0/128k──────────────────────╮
-│                                                        │  
-│ Build · mock provider Tip: ↑↓ history · Ctrl+P commands…│ 
-╰──────────────────────────────────────────────────────────╯
-esc      Ctrl+P commands   Ctrl+E reasoning   Ctrl+O details
+────────────────────────────────────────────────────────────
+┃ ❯   Ask TermAgent anything…  (/ commands · \↵ newline)    
+┃ Build  mock provider                                      
+────────────────────────────────────────────────────────────
+ /workspace/project              tab mode   ctrl+p commands 

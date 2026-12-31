@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import os from 'node:os'
 import path from 'node:path'
 import { promises as fs } from 'node:fs'
@@ -61,7 +62,7 @@ function homeDir(): string {
 }
 
 export function getProviderCredentialStorePath(home = homeDir()): string {
-  return path.join(home, '.termagent', 'credentials.json')
+  return path.join(resolveRuntimeStateRoot({ homeDir: home }), 'credentials.json')
 }
 
 function validateProviderId(value: string): string {

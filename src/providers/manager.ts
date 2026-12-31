@@ -24,6 +24,7 @@ import { verifyAwsCliIdentity } from './aws-bedrock-identity.js'
 import { verifyGoogleAdcIdentity } from './google-vertex-identity.js'
 import { resolveGoogleVertexProject, resolveGoogleVertexLocation, validateGoogleVertexProject, validateGoogleVertexLocation } from './google-vertex.js'
 import { validateBedrockBaseUrl } from './bedrock.js'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 
 export type ProviderManagerProfile = Omit<ProviderProfile, 'apiKey' | 'headers' | 'extra'> & {
   name: string
@@ -52,6 +53,7 @@ export type ProviderProfileDraft = {
   awsProfile?: string | null
   vertexProject?: string | null
   vertexLocation?: string | null
+  headers?: Record<string, string>
 }
 
 const HOME = () => process.env.HOME || process.cwd()
@@ -59,7 +61,7 @@ const HOME = () => process.env.HOME || process.cwd()
 export async function getProviderConfigPath(cwd: string): Promise<string> {
   const projectPath = path.join(cwd, '.termagent', 'config.json')
   if (await exists(projectPath)) return projectPath
-  return path.join(HOME(), '.termagent', 'config.json')
+  return path.join(resolveRuntimeStateRoot({ homeDir: HOME() }), 'config.json')
 }
 
 async function readConfigObject(filePath: string): Promise<Record<string, unknown>> {
@@ -317,6 +319,21 @@ export function profileFromDraft(draft: ProviderProfileDraft, existing?: Provide
   if (sameIdentity && existing?.credentialRef) profile.credentialRef = existing.credentialRef
   if (sameIdentity && existing?.accountId) profile.accountId = existing.accountId
   if (!sameIdentity) { delete profile.credentialRef; delete profile.accountId; delete profile.authMethod }
+  if (draft.headers !== undefined) {
+    const validatedHeaders: Record<string, string> = {}
+    for (const [rawKey, rawVal] of Object.entries(draft.headers)) {
+      const key = String(rawKey).trim()
+      const val = String(rawVal).trim()
+      if (!key || !/^[A-Za-z0-9-]+$/.test(key) || key.length > 128) throw new Error(`Invalid provider header name: ${rawKey}`)
+      if (!val || /[\r\n]/.test(val) || val.length > 1024) throw new Error(`Invalid provider header value for ${key}`)
+      if (/^(?:authorization|proxy-authorization|cookie|x-api-key|api-key)$/i.test(key)) {
+        throw new Error(`Header "${key}" cannot be stored in profile headers; use apiKey or apiKeyEnv instead.`)
+      }
+      validatedHeaders[key] = val
+    }
+    if (Object.keys(validatedHeaders).length) profile.headers = validatedHeaders
+    else delete profile.headers
+  }
   const envName = draft.apiKeyEnv?.trim() || existing?.apiKeyEnv
   if (envName) profile.apiKeyEnv = validateEnvironmentName(envName)
   else delete profile.apiKeyEnv

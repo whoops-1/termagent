@@ -202,30 +202,62 @@ function renderPlainParagraph(text: string, options: MarkdownOptions) {
 }
 
 function renderHeading(text: string, depth: number, options: MarkdownOptions) {
-  const content = renderSegments(inlineSegments(text, options.theme), options.capability)
-  const styled = paint(content, {
-    fg: depth === 1 ? options.theme.primary : options.theme.markdownHeading,
+  const wrapped = wrapSegments(inlineSegments(text, options.theme), Math.max(8, options.width), options.capability)
+  const fg = depth === 1 ? options.theme.primary : options.theme.markdownHeading
+  const rows = wrapped.map(line => paint(line, {
+    fg,
     capability: options.capability,
     attrs: { bold: true },
-  })
-  const rows = [clip(styled, options.width)]
-  if (depth === 1 && options.width >= 12) rows.push(paint('─'.repeat(Math.min(options.width, Math.max(8, widthOf(styled)))), { fg: options.theme.border, capability: options.capability }))
+  }))
+  const maxWidth = Math.max(...wrapped.map(line => widthOf(line)), 8)
+  if (depth === 1 && options.width >= 12) rows.push(paint('─'.repeat(Math.min(options.width, maxWidth)), { fg: options.theme.border, capability: options.capability }))
   return rows
 }
 
+function splitPlainByWidth(text: string, maxWidth: number): string[] {
+  const safe = Math.max(4, maxWidth)
+  if (!text) return ['']
+  const out: string[] = []
+  let rest = text
+  while (rest.length > 0) {
+    let used = 0
+    let idx = 0
+    for (const ch of rest) {
+      const w = widthOf(ch)
+      if (used > 0 && used + w > safe) break
+      used += w
+      idx += ch.length
+    }
+    if (idx === 0) idx = 1
+    out.push(rest.slice(0, idx))
+    rest = rest.slice(idx)
+  }
+  return out.length ? out : ['']
+}
+
 function renderCodeBlock(codeLines: string[], language: string, options: MarkdownOptions) {
-  const inner = Math.max(10, options.width - 4)
+  const codeWidth = Math.max(8, options.width - 8)
   const visibleLines = codeLines.slice(0, options.maxCodeLines ?? 160)
   const title = language || 'text'
   const topLead = `╭─ ${title} `
   const top = `${topLead}${'─'.repeat(Math.max(0, options.width - widthOf(topLead) - 1))}╮`
-  const body = visibleLines.map((line, index) => {
-    const highlighted = highlightLine(line, title, options.theme, options.capability)
-    const gutter = paint(String(index + 1).padStart(3), { fg: options.theme.muted, capability: options.capability })
-    const content = `│ ${gutter} ${clip(highlighted, Math.max(1, inner - 6))}`
-    return padRight(content + paint('│', { fg: options.theme.border, capability: options.capability }), options.width)
+  const borderPipe = paint('│', { fg: options.theme.border, capability: options.capability })
+  const body: string[] = []
+  visibleLines.forEach((line, index) => {
+    const chunks = splitPlainByWidth(line, codeWidth)
+    chunks.forEach((chunk, chunkIdx) => {
+      const highlighted = highlightLine(chunk, title, options.theme, options.capability)
+      const gutterText = chunkIdx === 0 ? String(index + 1).padStart(3) : '   '
+      const gutter = paint(gutterText, { fg: options.theme.muted, capability: options.capability })
+      const padLen = Math.max(0, codeWidth - widthOf(chunk))
+      body.push(`${borderPipe} ${gutter} ${highlighted}${' '.repeat(padLen)} ${borderPipe}`)
+    })
   })
-  if (visibleLines.length < codeLines.length) body.push(padRight(`│ ${paint('… truncated', { fg: options.theme.muted, capability: options.capability })}`, options.width))
+  if (visibleLines.length < codeLines.length) {
+    const note = paint('… truncated', { fg: options.theme.muted, capability: options.capability })
+    const padLen = Math.max(0, options.width - 4 - widthOf('… truncated'))
+    body.push(`${borderPipe} ${note}${' '.repeat(padLen)} ${borderPipe}`)
+  }
   const bottom = `╰${'─'.repeat(Math.max(0, options.width - 2))}╯`
   return [
     paint(clip(top, options.width), { fg: options.theme.border, capability: options.capability }),
@@ -321,7 +353,7 @@ function tableGrid(table: TableModel, options: MarkdownOptions, widths: number[]
     if (i < table.rows.length - 1) out.push(borderLine(widths, '├', '┼', '┤', options.theme, options.capability))
   }
   out.push(borderLine(widths, '└', '┴', '┘', options.theme, options.capability))
-  return out.map(line => padRight(clip(line, options.width), options.width))
+  return out.map(line => padRight(line, options.width))
 }
 
 function tableCompact(table: TableModel, options: MarkdownOptions, widths: number[]) {
@@ -348,25 +380,33 @@ function tableCompact(table: TableModel, options: MarkdownOptions, widths: numbe
     if (i < table.rows.length - 1) out.push(borderLine(widths, '├', '┼', '┤', options.theme, options.capability))
   }
   out.push(borderLine(widths, '└', '┴', '┘', options.theme, options.capability))
-  return out.map(line => padRight(clip(line, options.width), options.width))
+  return out.map(line => padRight(line, options.width))
 }
 
 function tableCards(table: TableModel, options: MarkdownOptions) {
   const inner = Math.max(12, options.width - 4)
+  const borderPipe = paint('│', { fg: options.theme.border, capability: options.capability })
   const out: string[] = []
   const rowCount = Math.max(table.rows.length, 1)
   const rows = table.rows.length ? table.rows : [table.header.map(() => ({ source: '', segments: [] }))]
   for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
     const row = rows[rowIndex]!
     const title = ` ${rowIndex + 1}/${rowCount || 1} `
-    out.push(padRight(paint(`╭─${title}${'─'.repeat(Math.max(0, inner - widthOf(title) - 3))}╮`, { fg: options.theme.border, capability: options.capability }), options.width))
+    out.push(padRight(paint(`╭─${title}${'─'.repeat(Math.max(0, options.width - widthOf(title) - 3))}╮`, { fg: options.theme.border, capability: options.capability }), options.width))
     for (let column = 0; column < table.header.length; column++) {
-      const label = clip(table.header[column]!.source || `Column ${column + 1}`, Math.max(6, inner - 4))
-      const valueLines = wrapTableCell(row[column]!, Math.max(6, inner - Math.min(20, widthOf(label)) - 3), options.capability)
-      const labelPrefix = paint(`${clip(label, Math.max(6, Math.min(18, inner - 8)))}:`, { fg: options.theme.markdownHeading, capability: options.capability, attrs: { bold: true } })
+      const rawLabel = table.header[column]!.source || `Column ${column + 1}`
+      const maxLabelWidth = Math.max(6, Math.min(18, Math.floor(inner * 0.4)))
+      const labelLines = splitPlainByWidth(rawLabel, maxLabelWidth)
+      const labelWidth = Math.min(maxLabelWidth, widthOf(labelLines[0] ?? rawLabel))
+      const valueWidth = Math.max(6, inner - labelWidth - 2)
+      const valueLines = wrapTableCell(row[column]!, valueWidth, options.capability)
+      const labelPrefix = paint(`${labelLines[0] ?? rawLabel}:`, { fg: options.theme.markdownHeading, capability: options.capability, attrs: { bold: true } })
       for (let lineIndex = 0; lineIndex < Math.max(1, valueLines.length); lineIndex++) {
-        const prefix = lineIndex === 0 ? `${labelPrefix} ` : `${' '.repeat(Math.min(20, widthOf(label)) + 2)}`
-        out.push(padRight(clip(`│ ${prefix}${valueLines[lineIndex] ?? ''}`, options.width - 1) + paint('│', { fg: options.theme.border, capability: options.capability }), options.width))
+        const prefix = lineIndex === 0 ? `${labelPrefix} ` : ' '.repeat(labelWidth + 2)
+        const val = valueLines[lineIndex] ?? ''
+        const linePlainW = (lineIndex === 0 ? labelWidth + 2 : labelWidth + 2) + widthOf(val)
+        const padLen = Math.max(0, inner - linePlainW)
+        out.push(`${borderPipe} ${prefix}${val}${' '.repeat(padLen)} ${borderPipe}`)
       }
     }
     out.push(padRight(paint(`╰${'─'.repeat(Math.max(0, options.width - 2))}╯`, { fg: options.theme.border, capability: options.capability }), options.width))
@@ -381,7 +421,7 @@ export function tableLayout(table: TableModel, width: number): { mode: TableLayo
   const separatorWidth = columns * 3 + 1
   const available = Math.max(0, width - separatorWidth)
   const minimum = table.header.map((cell, i) => Math.max(4, Math.min(8, longestWordWidth(cell), plainCellWidth(cell)), ...table.rows.map(row => Math.min(8, longestWordWidth(row[i]!)))) )
-  const preferred = table.header.map((cell, i) => Math.max(8, Math.min(28, plainCellWidth(cell), ...table.rows.map(row => Math.min(28, plainCellWidth(row[i]!))))))
+  const preferred = table.header.map((cell, i) => Math.max(8, Math.min(36, Math.max(plainCellWidth(cell), ...table.rows.map(row => plainCellWidth(row[i]!))))))
   const minimumTotal = minimum.reduce((sum, value) => sum + value, 0)
   if (columns === 2 && width >= 34 && minimumTotal <= available) {
     return { mode: available >= 62 ? 'grid' : 'compact', widths: distributeWidths(preferred, minimum, available) }

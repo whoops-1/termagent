@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -52,7 +53,7 @@ const DEFAULT_HEARTBEAT_MS = 2_000
 const MALFORMED_LOCK_GRACE_MS = 15_000
 
 function stateRoot(options: AcquireDaemonOwnerOptions): string {
-  return options.stateRoot || path.join(process.env.HOME || os.homedir(), '.termagent', 'daemons')
+  return options.stateRoot || path.join(resolveRuntimeStateRoot(), 'daemons')
 }
 
 async function canonicalWorkspace(cwd: string): Promise<string> {
@@ -183,7 +184,7 @@ function publicProjection(metadata: OwnerMetadata): DaemonOwnerPublicInfo {
 export async function readDaemonOwner(cwd: string, options: { stateRoot?: string } = {}): Promise<DaemonOwnerPublicInfo | undefined> {
   const canonical = await canonicalWorkspace(cwd)
   const id = workspaceId(canonical)
-  const root = options.stateRoot || path.join(process.env.HOME || os.homedir(), '.termagent', 'daemons')
+  const root = options.stateRoot || path.join(resolveRuntimeStateRoot(), 'daemons')
   const lockFile = path.join(root, `${id}.lock`)
   const metadataFile = path.join(root, `${id}.json`)
   const [lock, metadata] = await Promise.all([

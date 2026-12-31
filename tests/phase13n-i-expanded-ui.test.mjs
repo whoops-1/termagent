@@ -99,13 +99,12 @@ test('13N-I responsive composer exposes state, context, model identity, and pres
     assertRowsFit(rows, width)
     const plain = rows.map(stripAnsi).join('\n')
     assert.match(plain, /Working/)
-    if (width >= 52) assert.match(plain, /ctx 6k\/12k/)
-    else assert.match(plain, /ctx 6k/)
-    if (width >= 52) assert.match(plain, /Build · claude\/test/)
+    if (width >= 50) assert.match(plain, /6\.1K \(51%\)/)
+    if (width >= 50) assert.match(plain, /Build\s+claude\/test/)
     if (width < 52) assert.equal(rows.length <= 5, true)
   }
   const estimatedRows = renderComposer({ width: 80, inputLines: ['hello world'], inputCursor: { row: 0, column: 5 }, showCursor: true, meta: { ...meta, contextEstimated: true }, theme, capability: noColor })
-  assert.match(estimatedRows.map(stripAnsi).join('\n'), /ctx ~6k\/12k/, 'locally recomputed post-compaction usage must be visibly marked as estimated')
+  assert.match(estimatedRows.map(stripAnsi).join('\n'), /~6\.1K \(51%\)/, 'locally recomputed post-compaction usage must be visibly marked as estimated')
 })
 test('13N-I user transcript surface stays visually separate from the composer', async () => {
   const input = new (await import('node:events')).EventEmitter()
@@ -121,7 +120,7 @@ test('13N-I user transcript surface stays visually separate from the composer', 
   try {
     ui.enter(); ui.addUser('hello from user'); ui.setInput('draft in composer'); await new Promise(r => setTimeout(r, 10))
     const plain = stripAnsi(writes.join(''))
-    assert.match(plain, /You/)
+    assert.match(plain, /┃/)
     assert.match(plain, /hello from user/)
     assert.match(plain, /draft in composer/)
     assert.doesNotMatch(plain, /◆ You/)

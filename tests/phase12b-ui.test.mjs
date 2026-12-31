@@ -27,7 +27,7 @@ test('Phase 12B transcript removes repeated speaker badges and keeps user panel 
 
     assert.doesNotMatch(plain, /◆ You/)
     assert.doesNotMatch(plain, /◆ TermAgent/)
-    assert.match(stripAnsi(user[0]), /^│  /)
+    assert.match(stripAnsi(user[0]), /^┃/)
     assert.match(plain, /Explain the new terminal UI\./)
     assert.match(plain, /The content is now the identity/)
     assert.match(plain, /cue\./)

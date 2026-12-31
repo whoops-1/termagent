@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import path from 'node:path'
 import crypto from 'node:crypto'
 
@@ -161,7 +162,7 @@ export function parseToolOutputReference(value: string): string | null {
 }
 
 export function toolOutputStoreRoot(): string {
-  return process.env.TERMAGENT_TOOL_OUTPUT_ROOT || path.join(process.env.HOME || process.cwd(), '.termagent', 'tool-output')
+  return process.env.TERMAGENT_TOOL_OUTPUT_ROOT || path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || process.cwd() }), 'tool-output')
 }
 
 function fileNames(key: string, root: string) {

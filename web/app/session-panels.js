@@ -102,7 +102,10 @@ export function renderQueueMarkup(queue) {
 
 export function renderFilesView(diff, readFiles) {
   const files = Array.isArray(diff?.files) ? diff.files : [];
-  const changedHtml = files.map(file => {
+  const readEntries = readFiles instanceof Map ? [...readFiles.values()] : [];
+  readEntries.sort((a, b) => Number(b?.time || 0) - Number(a?.time || 0));
+
+  let changedHtml = files.map(file => {
     const path = String(file?.path || 'Unknown file');
     const additions = Math.max(0, Number(file?.additions || 0));
     const deletions = Math.max(0, Number(file?.deletions || 0));
@@ -110,19 +113,25 @@ export function renderFilesView(diff, readFiles) {
     return `<li title="${escapeHTML(path)}">${fileIcon}<span class="fpath">${escapeHTML(path)}</span><span class="tag">${detail}</span></li>`;
   }).join('');
 
-  const readEntries = readFiles instanceof Map ? [...readFiles.values()] : [];
-  readEntries.sort((a, b) => Number(b?.time || 0) - Number(a?.time || 0));
+  const changedFallback = !files.length ? readEntries.filter(f => f?.status === 'Changed') : [];
+  if (!changedHtml && changedFallback.length) {
+    changedHtml = changedFallback.map(file => {
+      const path = String(file?.path || 'Unknown file');
+      return `<li title="${escapeHTML(path)}">${fileIcon}<span class="fpath">${escapeHTML(path)}</span><span class="tag" data-k="live">Modified</span></li>`;
+    }).join('');
+  }
+
   const readHtml = readEntries.slice(0, 80).map(file => {
     const path = String(file?.path || 'Unknown file');
     const status = file?.status === 'Changed' ? 'Changed' : 'Read';
     return `<li title="${escapeHTML(path)}">${fileIcon}<span class="fpath">${escapeHTML(path)}</span><span class="tag" data-k="${status === 'Changed' ? 'live' : 'read'}">${status}</span></li>`;
   }).join('');
   const rawDiff = String(diff?.text || '');
-  const hasDiff = files.length > 0 || (rawDiff && rawDiff !== 'No changes.');
+  const hasDiff = files.length > 0 || changedFallback.length > 0 || (rawDiff && rawDiff !== 'No changes.');
   return {
     changedHtml,
     readHtml: readHtml || '<li><span class="empty">No file activity recorded yet.</span></li>',
     hasChanges: Boolean(hasDiff),
-    diffText: hasDiff ? rawDiff : '',
+    diffText: (files.length > 0 || (rawDiff && rawDiff !== 'No changes.')) ? rawDiff : '',
   };
 }

@@ -18,10 +18,21 @@ import {
   getProviderConfigPath,
 } from '../providers/manager.js'
 import { createProvider, getProviderDescriptor, listProviderAdapters, listProviderDescriptorCatalog } from '../providers/registry.js'
+import { describeCredentialSource, type ProviderRouter } from '../providers/router.js'
+import { resolveContextLimits } from '../context/model-limits.js'
+import { resolveModelCapabilities } from '../providers/model-metadata.js'
 import { resolveProviderConfig } from '../config/config.js'
 import { getPublicProviderCatalog } from '../providers/public-catalog.js'
 import { listAwsCliProfiles } from '../providers/aws-bedrock-identity.js'
 import { GoogleVertexPlatformClient, type VertexEmbeddingInput, type VertexImageInput } from '../providers/google-vertex-platform.js'
+import { ProjectKnowledgeStore, type KnowledgeImportOptions, type KnowledgeKind, type SaveKnowledgeInput } from '../context/knowledge.js'
+import { NotificationOutbox, TelegramCompanion, type NotificationIntent, type NotificationPreferences, type OutboxListFilter, type TelegramIngressMode } from '../notifications/index.js'
+import { AutomationManager, type CreateScheduleInput, type EditScheduleInput, type RegisterWebhookInput } from '../automation/index.js'
+import { DaemonWatchdog, collectDaemonHealth, recoverDaemonAfterRestart } from '../runtime/health.js'
+import { fetchSkillsShCatalog, installSkillsShSkill, searchSkillsSh } from '../skills/skills-sh.js'
+import { loadSkillCatalog } from '../skills/catalog.js'
+import { discoverPluginPackages } from '../plugins/registry.js'
+import { loadInstalledPlugins, loadKnownMarketplacesSafe } from '../plugins/marketplace.js'
 
 export type ApiQuestionAsked = (request: Awaited<ReturnType<ReturnType<typeof createApi>['questions']>>[number]) => void | Promise<void>
 
@@ -52,6 +63,20 @@ export function createApi(runtime: Runtime) {
   const providerModelCacheMaxStaleMs = 24 * 60 * 60_000
   const providerModelCacheMaxEntries = 64
   const workspaceRoot = path.resolve(runtime.cwd)
+  const knowledgeStore = new ProjectKnowledgeStore(workspaceRoot)
+  const notificationOutbox = new NotificationOutbox()
+  const telegramIngressEnv = (process.env.TERMAGENT_TELEGRAM_INGRESS_MODE || 'polling').trim().toLowerCase()
+  const telegramIngressMode: TelegramIngressMode = telegramIngressEnv === 'webhook' || telegramIngressEnv === 'none' ? telegramIngressEnv : 'polling'
+  const telegramCompanion = new TelegramCompanion({
+    botToken: process.env.TERMAGENT_TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN,
+    webhookSecret: process.env.TERMAGENT_TELEGRAM_WEBHOOK_SECRET || process.env.TELEGRAM_WEBHOOK_SECRET,
+    ingressMode: telegramIngressMode,
+  })
+  const automationManager = new AutomationManager()
+  const daemonWatchdog = new DaemonWatchdog({
+    ownerId: (runtime.getDaemonInfo?.() ?? runtime.daemonInfo?.())?.id || `daemon-${process.pid}`,
+    outbox: notificationOutbox,
+  })
   const isWithinWorkspace = (target: string) => {
     const relative = path.relative(workspaceRoot, path.resolve(target))
     return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
@@ -478,7 +503,7 @@ export function createApi(runtime: Runtime) {
       cwd: runtime.cwd,
       provider: runtime.getProvider().id,
       model: runtime.getProvider().model,
-      features: ['sessions', 'history', 'events', 'streaming', 'permissions', 'questions', 'tasks', 'subagents', 'diff', 'context', 'runtime-status', 'client-sdk', 'commands', 'provider-credentials', 'provider-credential-audit', 'provider-scope-approval', 'provider-profiles', 'provider-account-attachment', 'provider-oauth-pkce', 'provider-oauth-refresh', 'provider-oauth-device-code', 'provider-command-auth', 'provider-native-model-discovery', 'provider-public-model-catalog', 'provider-google-vertex-model-garden-discovery', 'provider-google-vertex-embeddings', 'provider-google-vertex-imagen', 'provider-google-vertex-endpoint-lifecycle', 'provider-google-vertex-tuning-jobs', 'provider-google-vertex-control-plane', 'mcp-server-management', 'mcp-resources', 'mcp-prompts', 'mcp-resource-subscriptions', 'mcp-roots', 'mcp-stdio', 'mcp-streamable-http', 'mcp-oauth-pkce', 'mcp-oauth-resource-binding', 'mcp-oauth-refresh'],
+      features: ['sessions', 'history', 'events', 'streaming', 'permissions', 'questions', 'tasks', 'subagents', 'diff', 'context', 'runtime-status', 'client-sdk', 'commands', 'provider-credentials', 'provider-credential-audit', 'provider-scope-approval', 'provider-profiles', 'provider-account-attachment', 'provider-oauth-pkce', 'provider-oauth-refresh', 'provider-oauth-device-code', 'provider-command-auth', 'provider-native-model-discovery', 'provider-public-model-catalog', 'provider-google-vertex-model-garden-discovery', 'provider-google-vertex-embeddings', 'provider-google-vertex-imagen', 'provider-google-vertex-endpoint-lifecycle', 'provider-google-vertex-tuning-jobs', 'provider-google-vertex-control-plane', 'mcp-server-management', 'mcp-resources', 'mcp-prompts', 'mcp-resource-subscriptions', 'mcp-roots', 'mcp-stdio', 'mcp-streamable-http', 'mcp-oauth-pkce', 'mcp-oauth-resource-binding', 'mcp-oauth-refresh', 'knowledge', 'operational-health', 'notifications', 'telegram-companion', 'automations'],
     }),
     mcpServers: async () => ({ servers: runtime.mcp.list() }),
     mcpPromptCommands: async () => ({ commands: runtime.mcp.promptCommandSummaries() }),
@@ -573,19 +598,72 @@ export function createApi(runtime: Runtime) {
     startProviderCommandAuth: async (profileName: string, actor: ProviderCredentialActor) => runtime.commandAuth.start(profileName, actor),
     providerCommandAuthStatus: async (attemptId: string) => runtime.commandAuth.status(attemptId),
     cancelProviderCommandAuth: async (attemptId: string) => runtime.commandAuth.cancel(attemptId),
-    status: async () => ({
-      name: 'termagent' as const,
-      version: VERSION,
-      cwd: runtime.cwd,
-      provider: runtime.getProvider().id,
-      model: runtime.getProvider().model,
-      mode: runtime.getMode(),
-      runningSessions: (await runtime.tasks.list())
-        .filter((task: any) => typeof task.cwd === 'string' && isWithinWorkspace(task.cwd))
-        .filter((task: any) => task.kind === 'agent' && (task.status === 'queued' || task.status === 'running'))
-        .map((task: any) => String(task.sessionId ?? ''))
-        .filter(Boolean),
-    }),
+    status: async () => {
+      const currentProvider = runtime.getProvider()
+      const routerDiag = typeof (currentProvider as Partial<ProviderRouter>).diagnostics === 'function'
+        ? (currentProvider as ProviderRouter).diagnostics()
+        : undefined
+      const activeConfig = currentProvider.config
+      const limits = resolveContextLimits({ providerConfig: activeConfig, configuredContextWindow: runtime.cfg.maxContextTokens })
+      const caps = resolveModelCapabilities(activeConfig)
+      const providerDiagnostics = routerDiag
+        ? {
+            ...routerDiag,
+            active: {
+              ...routerDiag.active,
+              contextWindow: limits.contextWindow,
+              contextSource: limits.contextSource,
+              maxOutputTokens: limits.maxOutputTokens,
+              outputSource: limits.outputSource,
+            },
+          }
+        : {
+            active: {
+              providerId: activeConfig?.providerId || activeConfig?.provider || currentProvider.id,
+              ...(activeConfig?.descriptorId ? { descriptorId: activeConfig.descriptorId } : {}),
+              adapterId: currentProvider.adapterId || activeConfig?.adapterId || activeConfig?.provider || currentProvider.id,
+              ...(currentProvider.protocol || activeConfig?.protocol ? { protocol: currentProvider.protocol || activeConfig?.protocol } : {}),
+              model: currentProvider.model,
+              ...(activeConfig?.accountId ? { accountId: activeConfig.accountId } : {}),
+              credentialSource: describeCredentialSource(activeConfig),
+              contextWindow: limits.contextWindow,
+              contextSource: limits.contextSource,
+              maxOutputTokens: limits.maxOutputTokens,
+              outputSource: limits.outputSource,
+              capabilities: { ...caps.capabilities },
+              capabilityProvenance: { source: caps.provenance.source, ...(caps.provenance.detail ? { detail: caps.provenance.detail } : {}) },
+            },
+            fallbacks: 0,
+            errors: 0,
+          }
+      const lockStats = typeof (runtime.store as any).stateLockDiagnostics === 'function'
+        ? (runtime.store as any).stateLockDiagnostics()
+        : undefined
+      const lockDiagnostics = lockStats ? {
+        acquisitions: Number(lockStats.acquisitions || 0),
+        contentions: Number(lockStats.contentions || 0),
+        reclaims: Number(lockStats.staleReclaims || 0),
+        timeouts: Number(lockStats.timeouts || 0),
+        retries: Number(lockStats.retries || 0),
+        maxWaitMs: Number(lockStats.waitMsMax || 0),
+        maxHoldMs: Number(lockStats.holdMsMax || 0),
+      } : undefined
+      return {
+        name: 'termagent' as const,
+        version: VERSION,
+        cwd: runtime.cwd,
+        provider: currentProvider.id,
+        model: currentProvider.model,
+        mode: runtime.getMode(),
+        runningSessions: (await runtime.tasks.list())
+          .filter((task: any) => typeof task.cwd === 'string' && isWithinWorkspace(task.cwd))
+          .filter((task: any) => task.kind === 'agent' && (task.status === 'queued' || task.status === 'running'))
+          .map((task: any) => String(task.sessionId ?? ''))
+          .filter(Boolean),
+        providerDiagnostics,
+        ...(lockDiagnostics ? { lockDiagnostics } : {}),
+      }
+    },
     commands: () => ({
       commands: ['session.queue', 'session.queue.edit', 'session.queue.cancel', 'session.queue.move', 'session.interrupt', 'session.abort', 'session.compact', 'session.undo', 'session.redo', 'session.fork', 'permission.resolve', 'question.answer', 'question.reject', 'question.cancel', 'task.cancel', 'task.resume', 'task.send'],
     }),
@@ -688,6 +766,50 @@ export function createApi(runtime: Runtime) {
       const registered = runtime.customCommands.find((command: any) => command.skillId === s.id)
       return { id: s.id, name: s.name, description: s.description, userInvocable: s.userInvocable !== false, disableModelInvocation: Boolean(s.disableModelInvocation), ...(s.argumentHint ? { argumentHint: s.argumentHint } : {}), ...(registered ? { commandName: registered.name } : {}) }
     }) }),
+    discoverSkills: async (query = '', refresh = false) => {
+      const trimmed = String(query || '').trim()
+      if (trimmed) {
+        const skills = await searchSkillsSh(trimmed, 30)
+        return { skills, source: 'skills.sh/search', fetchedAt: Date.now(), cached: false }
+      }
+      return fetchSkillsShCatalog({ forceRefresh: Boolean(refresh) })
+    },
+    installSkill: async (input: { source?: string; skillId?: string; name?: string; scope?: 'project' | 'user' }) => {
+      const source = String(input?.source || '').trim()
+      const skillId = String(input?.skillId || '').trim()
+      if (!source || !skillId) throw new Error('Skill source and skillId are required.')
+      const scope = input?.scope === 'project' ? 'project' : 'user'
+      const installRoot = scope === 'project' ? workspaceRoot : (process.env.HOME || workspaceRoot)
+      const installed = await installSkillsShSkill(source, skillId, installRoot)
+      const catalog = await loadSkillCatalog(workspaceRoot)
+      const nextSkills = catalog.list()
+      runtime.skills.splice(0, runtime.skills.length, ...nextSkills)
+      const projected = runtime.skills.map((s: any) => {
+        const registered = runtime.customCommands.find((command: any) => command.skillId === s.id)
+        return { id: s.id, name: s.name, description: s.description, userInvocable: s.userInvocable !== false, disableModelInvocation: Boolean(s.disableModelInvocation), ...(s.argumentHint ? { argumentHint: s.argumentHint } : {}), ...(registered ? { commandName: registered.name } : {}) }
+      })
+      return { installed, skills: projected }
+    },
+    plugins: async () => {
+      const [discovered, installed, marketplaces] = await Promise.all([
+        discoverPluginPackages(workspaceRoot, runtime.cfg.plugins || []),
+        loadInstalledPlugins().catch(() => ({ version: 2, plugins: {} })),
+        loadKnownMarketplacesSafe().catch(() => ({ version: 1, marketplaces: {} })),
+      ])
+      return {
+        packages: discovered.packages.map((pkg: any) => ({
+          name: pkg.manifest?.name || pkg.name || path.basename(pkg.rootDir || ''),
+          version: pkg.manifest?.version || '',
+          description: pkg.manifest?.description || '',
+          source: pkg.source || 'local',
+          enabled: pkg.enabled !== false,
+          rootDir: pkg.rootDir || '',
+        })),
+        errors: discovered.errors,
+        installed: installed.plugins || {},
+        marketplaces: (marketplaces as any).marketplaces || marketplaces || {},
+      }
+    },
     tools: () => ({ tools: runtime.registry.list().map((t: any) => ({ name: t.name, description: t.description, risk: t.risk, schema: t.schema })) }),
     models: () => {
       const profiles = Object.entries(runtime.cfg.providers || {}).map(([name, p]: any) => ({
@@ -743,6 +865,77 @@ export function createApi(runtime: Runtime) {
     },
     findQuestion,
     executeCommand,
+    listKnowledge: async (options: { includeStale?: boolean; includeInvalidated?: boolean; kinds?: readonly KnowledgeKind[] } = {}) => ({
+      records: await knowledgeStore.list(options),
+    }),
+    searchKnowledge: async (options: { query: string; kinds?: readonly KnowledgeKind[]; tags?: readonly string[]; includeStale?: boolean; includeInvalidated?: boolean; checkDrift?: boolean; limit?: number }) => {
+      const result = await knowledgeStore.search(options)
+      return {
+        records: result.hits.map(hit => hit.record),
+        hits: result.hits,
+        retrievalMode: result.retrievalMode,
+        totalExamined: result.totalExamined,
+      }
+    },
+    getKnowledge: async (id: string) => {
+      const record = await knowledgeStore.get(id)
+      if (!record) throw new Error(`Knowledge record not found: ${id}`)
+      return { record }
+    },
+    saveKnowledge: async (input: SaveKnowledgeInput) => ({
+      record: await knowledgeStore.save(input),
+    }),
+    invalidateKnowledge: async (id: string, options: { reason: string; by?: string; supersededBy?: string }) => ({
+      record: await knowledgeStore.invalidate(id, options),
+    }),
+    verifyKnowledge: async (id: string, options: { by?: string; refreshFileRefs?: boolean } = {}) => ({
+      record: await knowledgeStore.verify(id, options),
+    }),
+    checkKnowledgeInvalidations: async () => knowledgeStore.checkInvalidations(),
+    derivedRepoFacts: async () => ({
+      facts: await knowledgeStore.collectDerivedRepoFacts(),
+    }),
+    exportKnowledge: async (options: { includeInvalidated?: boolean } = {}) => knowledgeStore.exportKnowledge(options),
+    importKnowledge: async (bundle: unknown, options: KnowledgeImportOptions = {}) => knowledgeStore.importKnowledge(bundle, options),
+    listKnowledgeBackups: async () => ({
+      backups: await knowledgeStore.listBackups(),
+    }),
+    rollbackKnowledgeImport: async (backupId: string) => knowledgeStore.rollbackImport(backupId),
+    operationalHealth: async () => {
+      const health = await collectDaemonHealth({
+        owner: (runtime.getDaemonInfo?.() ?? runtime.daemonInfo?.()) ?? null,
+        outbox: notificationOutbox,
+        automationManager,
+        telegram: telegramCompanion,
+      })
+      const watchdog = await daemonWatchdog.evaluate(health)
+      return { health, watchdog: { status: watchdog.status, processFailure: watchdog.processFailure, consecutiveStaleTicks: watchdog.consecutiveStaleTicks, recommendedExitCode: watchdog.recommendedExitCode, notificationTransition: watchdog.notificationTransition } }
+    },
+    recoverOperationalState: async () => recoverDaemonAfterRestart({ outbox: notificationOutbox, automationManager }),
+    listNotifications: async (filter: OutboxListFilter = {}) => ({ records: await notificationOutbox.list(filter) }),
+    getNotificationPreferences: async () => ({ preferences: await notificationOutbox.getPreferences() }),
+    updateNotificationPreferences: async (patch: Partial<NotificationPreferences>) => ({ preferences: await notificationOutbox.updatePreferences(patch) }),
+    enqueueNotification: async (intent: NotificationIntent) => notificationOutbox.enqueue(intent),
+    notificationAudit: async (limit = 100) => ({ entries: await notificationOutbox.readAuditLog(limit) }),
+    recoverOutboxClaims: async () => notificationOutbox.recoverStaleClaims(),
+    telegramStatus: async () => telegramCompanion.getStatus(),
+    telegramCreatePairing: async () => telegramCompanion.createPairingChallenge(),
+    telegramRevoke: async () => {
+      await telegramCompanion.revokeOwner()
+      return { revoked: true, status: await telegramCompanion.getStatus() }
+    },
+    telegramDispatchPending: async (maxBatch = 10) => notificationOutbox.dispatchPending(telegramCompanion, { maxBatch }),
+    telegramPollUpdates: async () => ({ updates: await telegramCompanion.pollUpdates() }),
+    listSchedules: async (includeRemoved = false) => ({ schedules: await automationManager.listSchedules(includeRemoved) }),
+    createSchedule: async (input: CreateScheduleInput) => ({ schedule: await automationManager.createSchedule({ ...input, workspaceCwd: input.workspaceCwd || workspaceRoot }) }),
+    editSchedule: async (id: string, patch: EditScheduleInput) => ({ schedule: await automationManager.editSchedule(id, patch) }),
+    pauseSchedule: async (id: string) => ({ schedule: await automationManager.pauseSchedule(id) }),
+    resumeSchedule: async (id: string) => ({ schedule: await automationManager.resumeSchedule(id) }),
+    removeSchedule: async (id: string) => ({ schedule: await automationManager.removeSchedule(id) }),
+    triggerSchedule: async (id: string) => ({ entry: await automationManager.triggerManual(id) }),
+    admitDueSchedules: async () => ({ admitted: await automationManager.admitDueSchedules() }),
+    listAutomationLedger: async (limit = 100) => ({ entries: await automationManager.listLedger(limit) }),
+    registerWebhook: async (input: RegisterWebhookInput) => ({ webhook: await automationManager.registerWebhook({ ...input, workspaceCwd: input.workspaceCwd || workspaceRoot }) }),
     newConnectionId: () => `conn_${crypto.randomBytes(8).toString('hex')}`,
   }
 }

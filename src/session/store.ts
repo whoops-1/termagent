@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from '../runtime/state-root.js'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -49,7 +50,7 @@ export class SessionStore {
   private snapshots = new Map<string, SnapshotStore>()
   private readonly mutationContext = new AsyncLocalStorage<ReadonlySet<string>>()
   readonly events?: SessionEventBus
-  constructor(root=path.join(process.env.HOME||process.cwd(),'.termagent','sessions'), eventBus?: SessionEventBus, options:{stateLockWaitMs?:number}={}) { this.root=root; this.events=eventBus; this.stateLockWaitMs=configuredLockWaitMs(options.stateLockWaitMs) }
+  constructor(root=process.env.TERMAGENT_SESSION_ROOT||path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || process.cwd() }),'sessions'), eventBus?: SessionEventBus, options:{stateLockWaitMs?:number}={}) { this.root=root; this.events=eventBus; this.stateLockWaitMs=configuredLockWaitMs(options.stateLockWaitMs) }
   /** Aggregate, redacted state-lock timings. Session IDs are represented only by short SHA-256 references. */
   stateLockDiagnostics():SessionStateLockDiagnostics{return {...this.stateLockDiagnosticsValue}}
   private snapshotStore(cwd:string, id:string) {

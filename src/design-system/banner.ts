@@ -4,10 +4,10 @@ import type { BannerStyle, ColorCapability, Theme } from './types.js'
 import { BANNER_WORD, BANNER_WORD_LINES, composeBannerWordmark, compose3DWord } from './banner-font.js'
 
 export const BANNER_STYLES: ReadonlyArray<{ id: BannerStyle; label: string; detail: string }> = [
-  { id: 'showcase', label: 'Showcase', detail: 'Full wordmark with a three-line color flow' },
-  { id: 'split', label: 'Split Signal', detail: 'Two visual bands for wider terminals' },
+  { id: 'showcase', label: 'Showcase', detail: 'Architectural wordmark with refined tonal finish' },
+  { id: 'split', label: 'Split Signal', detail: 'Two-band identity for wide terminals' },
   { id: 'signal', label: 'Signal', detail: 'Compact framed identity for medium screens' },
-  { id: 'minimal', label: 'Minimal', detail: 'One-line identity for constrained screens' },
+  { id: 'minimal', label: 'Minimal', detail: 'Single-line mark for constrained screens' },
 ]
 
 function center(value: string, width: number) {
@@ -31,7 +31,7 @@ function renderGradientLine(text: string, gradient: readonly string[], lineProgr
   let out = ''
   const count = Math.max(1, Array.from(text).length - 1)
   Array.from(text).forEach((char, index) => {
-    const t = Math.max(0, Math.min(1, lineProgress * 0.35 + (index / count) * 0.65 + pulse))
+    const t = Math.max(0, Math.min(1, lineProgress * 0.45 + (index / count) * 0.55 + pulse))
     const segment = t * (stops.length - 1)
     const left = Math.min(stops.length - 2, Math.floor(segment))
     const local = segment - left
@@ -41,7 +41,7 @@ function renderGradientLine(text: string, gradient: readonly string[], lineProgr
 }
 
 function compactLine(width: number, version: string, theme: Theme, capability: ColorCapability) {
-  const label = `${paint('>_', { fg: theme.primary, capability, attrs: { bold: true } })} ${paint('TermAgent', { fg: theme.text, capability, attrs: { bold: true } })} ${paint(`v${version}`, { fg: theme.muted, capability })}`
+  const label = `${paint('■', { fg: theme.primary, capability })} ${paint('TermAgent', { fg: theme.text, capability, attrs: { bold: true } })} ${paint(`v${version}`, { fg: theme.subtle, capability })}`
   return [padRight(center(clip(label, width), width), width)]
 }
 
@@ -67,36 +67,44 @@ export function renderBanner(options: {
   const style = options.style ?? theme.banner?.style ?? 'showcase'
   const effect = options.animations === false ? 'off' : normalizeBannerEffect(options.effect)
   const frame = options.frame ?? 0
-  const gradient = theme.banner?.gradient ?? [theme.primary, theme.secondary, theme.accent]
-  const tagline = theme.banner?.tagline ?? 'Code. Explore. Verify.'
+  const gradient = theme.banner?.gradient ?? [theme.text, theme.primary]
+  const tagline = theme.banner?.tagline ?? 'Local coding agent'
 
   if (width < 48 || style === 'minimal') return compactLine(width, version, theme, capability)
 
   let rows: string[]
   if (style === 'signal') {
-    const title = `◆ TermAgent  ·  ${version}`
-    const signal = `  ${theme.banner?.highlight ? paint('●', { fg: theme.banner.highlight, capability }) : '●'}  ${tagline}`
+    const title = `${paint('■', { fg: theme.primary, capability })} ${paint('TERMAGENT', { fg: theme.text, capability, attrs: { bold: true } })}  ${paint(`v${version}`, { fg: theme.subtle, capability })}`
+    const sub = paint(tagline, { fg: theme.muted, capability })
     rows = [
-      padRight(center(paint(`╭─ ${clip(title, Math.max(16, width - 8))} ─╮`, { fg: theme.banner?.accent ?? theme.accent, capability, attrs: { bold: true } }), width), width),
-      padRight(center(paint(clip(signal, width - 4), { fg: theme.text, capability }), width), width),
-      padRight(center(paint('inspect · change · verify', { fg: theme.muted, capability }), width), width),
+      '',
+      padRight(center(title, width), width),
+      padRight(center(sub, width), width),
     ]
   } else {
     const logoRows = composeBannerWordmark(BANNER_WORD_LINES, 1)
-    const pulse = effect === 'pulse' ? ((Math.sin(frame / 3) + 1) / 2) * 0.035 : 0
-    rows = logoRows.map((row, i) => {
+    const pulse = effect === 'pulse' ? ((Math.sin(frame / 3) + 1) / 2) * 0.03 : 0
+    rows = ['']
+    rows.push(...logoRows.map((row, i) => {
       const painted = renderGradientLine(clip(row, width), gradient, logoRows.length <= 1 ? 0 : i / (logoRows.length - 1), capability, pulse)
       return padRight(center(painted, width), width)
-    })
+    }))
+    rows.push('')
     if (style === 'split') {
-      rows.push(padRight(center(paint(`▸ ${tagline}`, { fg: theme.banner?.accent ?? theme.accent, capability, attrs: { bold: true } }), width), width))
-      rows.push(padRight(center(paint(`termagent · v${version}`, { fg: theme.muted, capability }), width), width))
+      const line = `${paint('■', { fg: theme.primary, capability })} ${paint(tagline, { fg: theme.text, capability })}  ${paint('·', { fg: theme.border, capability })}  ${paint(`v${version}`, { fg: theme.muted, capability })}`
+      rows.push(padRight(center(line, width), width))
     } else {
-      const legacyDefault = theme.name === 'TermAgent'
-      ? { tagline: 'Open terminal for any LLM', versionLabel: `termagent v${version}` }
-      : { tagline, versionLabel: `TermAgent  v${version}` }
-      rows.push(padRight(center(paint(`✦ ${legacyDefault.tagline} ✦`, { fg: theme.banner?.highlight ?? theme.info, capability, attrs: { bold: true } }), width), width))
-      rows.push(padRight(center(paint(legacyDefault.versionLabel, { fg: theme.muted, capability }), width), width))
+      const meta = `${paint('■', { fg: theme.primary, capability })} ${paint(`TermAgent v${version}`, { fg: theme.text, capability, attrs: { bold: true } })}  ${paint('·', { fg: theme.subtle, capability })}  ${paint(tagline, { fg: theme.muted, capability })}`
+      rows.push(padRight(center(meta, width), width))
+      if (width >= 64) {
+        const shortcuts = [
+          `${paint('/provider', { fg: theme.text, capability })} ${paint('connect', { fg: theme.subtle, capability })}`,
+          `${paint('/models', { fg: theme.text, capability })} ${paint('catalog', { fg: theme.subtle, capability })}`,
+          `${paint('/plugins', { fg: theme.text, capability })} ${paint('extensions', { fg: theme.subtle, capability })}`,
+          `${paint('ctrl+p', { fg: theme.text, capability })} ${paint('commands', { fg: theme.subtle, capability })}`,
+        ].join(paint('   ', { fg: theme.subtle, capability }))
+        rows.push(padRight(center(shortcuts, width), width))
+      }
     }
   }
 

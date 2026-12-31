@@ -1,4 +1,5 @@
->_ TermAgent v1.18.0                                    
+┃ ■ phase12f                                    v1.19.0 
+                                                        
   ⠦ Starting TermAgent                                  
                                                         
                                                         
@@ -12,9 +13,8 @@
                                                         
                                                         
                                                         
-╭─ ● Ready  provider/mock  ctx 0/128k──────────────────╮
-│                                                    │  
-│ Build · mock provider Tip: ↑↓ history · Ctrl+P comm…│ 
-╰──────────────────────────────────────────────────────╯
-esc  Ctrl+P commands   Ctrl+E reasoning   Ctrl+O details
-/workspace/project                                      
+────────────────────────────────────────────────────────
+┃ ❯   Ask TermAgent anything…  (/ commands · \↵ newl…   
+┃ Build  mock provider                                  
+────────────────────────────────────────────────────────
+ /workspace/project          tab mode   ctrl+p commands 

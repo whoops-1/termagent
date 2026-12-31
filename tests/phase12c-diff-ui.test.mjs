@@ -106,7 +106,7 @@ test('Phase 12C TerminalUI renders write/edit diffs inline in the main transcrip
     })
     await wait()
     const plain = stripAnsi(writes.at(-1) || '')
-    assert.match(plain, /edit_file/)
+    assert.match(plain, /± Edit|← Edit|edit_file/)
     assert.match(plain, /src\/demo\.ts/)
     assert.match(plain, /- const before = 1/)
     assert.match(plain, /\+ const before = 2/)

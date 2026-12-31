@@ -4,6 +4,7 @@ import type { ChatDocumentAttachment, ChatImageAttachment } from '../protocol/ap
 import type { ToolRegistry } from '../tools/registry.js'
 import type { ProviderAdapter, ProviderConfig, ProviderDiscoveredModel, ProviderTokenCount, ProviderUsage, StreamEvent } from './types.js'
 import { ProviderHttpError, ProviderStreamError, ProviderStreamIdleError, responseHeaders } from './errors.js'
+import { ANTHROPIC_MIN_THINKING_BUDGET, effortToThinkingBudget, fitThinkingBudget, validateResponseFormat } from './cache-policy.js'
 import type { AwsBedrockCredentials } from './aws-bedrock-identity.js'
 
 const MAX_EVENT_FRAME_BYTES = 16 * 1024 * 1024
@@ -355,20 +356,25 @@ function mergeRecord(...values: unknown[]): Record<string, unknown> {
 
 function claudeThinkingSettings(cfg: ProviderConfig, extra: Record<string, unknown>): Record<string, unknown> {
   const fields = mergeRecord(extra.additionalModelRequestFields)
-  if (isRecord(fields.thinking) || !cfg.reasoningEffort) return fields
+  if (cfg.thinkingMode === 'disabled') return fields
+  if (isRecord(fields.thinking) || (!cfg.reasoningEffort && cfg.thinkingBudgetTokens === undefined && cfg.thinkingMode !== 'adaptive')) return fields
   const model = cfg.model.toLowerCase()
   if (!model.includes('anthropic.claude-')) return fields
   const effort = cfg.reasoningEffort
-  const adaptive = /claude-(?:[a-z]+-)?(?:4-(?:6|7|8)(?:-|\.|:|$)|5(?:-|\.|:|$))/.test(model)
+  const adaptive = cfg.thinkingMode === 'adaptive'
+    || (cfg.thinkingMode !== 'enabled' && /claude-(?:[a-z]+-)?(?:4-(?:6|7|8)(?:-|\.|:|$)|5(?:-|\.|:|$))/.test(model))
   if (adaptive) {
     fields.thinking = { type: 'adaptive' }
-    const configuredOutput = mergeRecord(fields.output_config)
-    fields.output_config = { ...configuredOutput, effort }
+    if (effort) {
+      const configuredOutput = mergeRecord(fields.output_config)
+      fields.output_config = { ...configuredOutput, effort }
+    }
     return fields
   }
   const maxTokens = cfg.maxOutputTokens || cfg.maxTokens || (typeof extra.maxTokens === 'number' ? extra.maxTokens : 4096)
-  const budget = Math.min(({ low: 1024, medium: 4096, high: 8192, max: 16384 } as const)[effort], Math.max(0, maxTokens - 1))
-  if (budget >= 1024) fields.thinking = { type: 'enabled', budget_tokens: budget }
+  const requested = cfg.thinkingBudgetTokens ?? (effort ? effortToThinkingBudget(effort) : ANTHROPIC_MIN_THINKING_BUDGET)
+  const budget = fitThinkingBudget(requested, maxTokens, ANTHROPIC_MIN_THINKING_BUDGET)
+  if (budget !== undefined) fields.thinking = { type: 'enabled', budget_tokens: budget }
   return fields
 }
 
@@ -391,7 +397,15 @@ export function buildBedrockConverseRequest(
   tools: ReturnType<ToolRegistry['schemas']>,
 ): Record<string, unknown> {
   const extra = isRecord(cfg.extra) ? cfg.extra : {}
-  const globalCache = isRecord(extra.promptCache) ? extra.promptCache : extra.promptCache === true ? { enabled: true } : {}
+  const canonicalCache = cfg.cache && cfg.cache.mode !== 'none' && (cfg.cache.enabled === true || cfg.cache.mode === 'auto' || cfg.cache.mode === 'explicit')
+    ? {
+        enabled: true,
+        ...(cfg.cache.ttl ? { ttl: cfg.cache.ttl } : {}),
+        ...(cfg.cache.targets?.tools === false ? { tools: false } : {}),
+        ...(cfg.cache.targets?.system === false ? { system: false } : {}),
+      }
+    : {}
+  const globalCache = mergeRecord(canonicalCache, isRecord(extra.promptCache) ? extra.promptCache : extra.promptCache === true ? { enabled: true } : {})
   const cacheEnabled = globalCache.enabled === true || extra.promptCache === true
   const defaultCacheHint: BedrockCacheHint = {
     type: 'ephemeral',
@@ -534,6 +548,23 @@ export function buildBedrockConverseRequest(
   if (isRecord(extra.guardrailConfig)) body.guardrailConfig = extra.guardrailConfig
   if (isRecord(extra.requestMetadata)) body.requestMetadata = extra.requestMetadata
   if (isRecord(extra.serviceTier)) body.serviceTier = extra.serviceTier
+  if (cfg.responseFormat) {
+    const format = validateResponseFormat(cfg.responseFormat)
+    if (format.type === 'json_schema') {
+      body.outputConfig = {
+        textFormat: {
+          type: 'json_schema',
+          structure: {
+            jsonSchema: {
+              name: format.name,
+              ...(format.description ? { description: format.description } : {}),
+              schema: JSON.stringify(format.schema),
+            },
+          },
+        },
+      }
+    }
+  }
   if (isRecord(extra.outputConfig)) body.outputConfig = extra.outputConfig
   return body
 }

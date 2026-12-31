@@ -21,33 +21,21 @@ export type ComposerMeta = {
 }
 
 function compactTokens(value: number | undefined) {
-  if (value == null || !Number.isFinite(value)) return '—'
-  if (value >= 1000000) return `${(value / 1000000).toFixed(1)}m`
-  if (value >= 1000) return `${Math.round(value / 1000)}k`
+  if (value == null || !Number.isFinite(value)) return '0'
+  if (value >= 1000000) return `${(value / 1000000).toFixed(1)}M`
+  if (value >= 1000) return `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}K`
   return String(Math.max(0, Math.round(value)))
 }
 
 function stateLabel(state: ComposerState, queued: number) {
   switch (state) {
     case 'working': return queued ? `Working · ${queued} queued` : 'Working'
-    case 'queued': return `Queued · ${queued}`
-    case 'question': return 'Needs your answer'
-    case 'permission': return 'Permission needed'
-    case 'compacting': return 'Compacting context'
-    case 'error': return 'Provider error'
-    default: return 'Ready'
-  }
-}
-
-function compactStateLabel(state: ComposerState, queued: number) {
-  switch (state) {
-    case 'working': return queued ? `Working·${queued}q` : 'Working'
-    case 'queued': return `Queued·${queued}`
-    case 'question': return 'Answer needed'
-    case 'permission': return 'Permission'
+    case 'queued': return `${queued} queued`
+    case 'question': return 'Needs answer'
+    case 'permission': return 'Permission required'
     case 'compacting': return 'Compacting'
     case 'error': return 'Error'
-    default: return 'Ready'
+    default: return ''
   }
 }
 
@@ -63,16 +51,15 @@ function stateIcon(state: ComposerState) {
   }
 }
 
-function stateColor(state: ComposerState, theme: Theme) {
-  switch (state) {
-    case 'working': return theme.info
-    case 'queued': return theme.primary
-    case 'question': return theme.info
-    case 'permission': return theme.warning
-    case 'compacting': return theme.secondary
-    case 'error': return theme.error
-    default: return theme.success
-  }
+function railColorFor(state: ComposerState, mode: string | undefined, theme: Theme) {
+  if (state === 'error') return theme.error
+  if (state === 'permission') return theme.warning
+  if (state === 'question') return theme.info
+  if (state === 'compacting') return theme.secondary
+  if (state === 'working') return theme.primary
+  const m = (mode ?? '').toLowerCase()
+  if (m === 'plan' || m === 'explore' || m === 'ask') return theme.secondary
+  return theme.primary
 }
 
 function cursorText(value: string, column: number) {
@@ -87,55 +74,38 @@ function cursorText(value: string, column: number) {
   return `${value}\x1b[7m \x1b[27m`
 }
 
-function frame(width: number, text: string, color: string, capability: ColorCapability) {
-  return padRight(paint(`│${clip(text, Math.max(1, width - 2))}`, { fg: color, capability }), width)
-}
-
-function border(width: number, left: string, fill: string, right: string, theme: Theme, capability: ColorCapability) {
-  return padRight(paint(`${left}${fill}${right}`, { fg: theme.border, capability }), width)
+function wrapInputLine(line: string, maxWidth: number): string[] {
+  const safe = Math.max(8, maxWidth)
+  if (!line || widthOf(line) <= safe) return [line]
+  const out: string[] = []
+  let cur = ''
+  let curW = 0
+  for (const ch of Array.from(line)) {
+    const w = widthOf(ch)
+    if (cur && curW + w > safe) {
+      out.push(cur)
+      cur = ch
+      curW = w
+    } else {
+      cur += ch
+      curW += w
+    }
+  }
+  if (cur) out.push(cur)
+  return out
 }
 
 function densityFor(width: number): 'wide' | 'medium' | 'small' {
-  if (width >= 84) return 'wide'
-  if (width >= 52) return 'medium'
+  if (width >= 80) return 'wide'
+  if (width >= 50) return 'medium'
   return 'small'
 }
 
-function topLine(width: number, meta: ComposerMeta, theme: Theme, capability: ColorCapability, density: 'wide' | 'medium' | 'small') {
-  const state = meta.state ?? 'ready'
-  const queued = meta.queuedCount ?? 0
-  const label = stateLabel(state, queued)
-  const endpoint = meta.provider || meta.model ? `${meta.provider ? meta.provider : ''}${meta.model ? `/${meta.model}` : ''}` : 'provider/model'
-  const ctx = meta.contextLimit != null ? `ctx ${meta.contextEstimated ? '~' : ''}${compactTokens(meta.contextTokens)}/${compactTokens(meta.contextLimit)}` : ''
-  const tool = (density === 'wide' && meta.activeTools) ? `${meta.activeTools} tool${meta.activeTools === 1 ? '' : 's'}` : ''
-  const connection = meta.connection === 'error' ? 'offline' : ''
-  const raw = density === 'small'
-    ? ` ${stateIcon(state)} ${compactStateLabel(state, queued)}${ctx ? `  ${ctx}` : ''}`
-    : ` ${stateIcon(state)} ${label}  ${endpoint}  ${ctx}${tool ? `  ${tool}` : ''}${connection ? `  ${connection}` : ''}`
-  const content = clip(raw.trimStart(), Math.max(1, width - 5))
-  const line = `╭─ ${content}${'─'.repeat(Math.max(0, width - 4 - widthOf(content)))}╮`
-  return paint(line, { fg: stateColor(state, theme), capability, attrs: { bold: true } })
-}
-
-function bottomLine(width: number, meta: ComposerMeta, theme: Theme, capability: ColorCapability, density: 'wide' | 'medium' | 'small', hint?: string) {
-  const inner = Math.max(8, width - 4)
-  const modelLine = meta.modelLine || `${meta.mode ? meta.mode[0]!.toUpperCase() + meta.mode.slice(1) : 'Build'} · ${meta.model || 'No model'} ${meta.provider || 'provider'}`
-  const workspace = meta.workspace ? compactPath(meta.workspace) : ''
-  const rawHint = meta.tip || hint || meta.hint || (meta.queuedCount ? '↑↓ history · Ctrl+P commands · ↵ send · queued safely' : '↑↓ history · Ctrl+P commands · ↵ send')
-  const textHint = density !== 'small' ? `Tip: ${rawHint}` : rawHint
-  const left = density === 'wide' ? clip(modelLine, Math.max(10, Math.floor(inner * 0.48))) : density === 'medium' ? clip(modelLine, Math.max(8, Math.floor(inner * 0.50))) : clip(modelLine, inner)
-  const middle = density === 'wide' && workspace ? clip(workspace, Math.max(8, Math.floor(inner * 0.20))) : ''
-  const remaining = Math.max(8, inner - widthOf(left) - widthOf(middle) - (left ? 1 : 0) - (middle ? 1 : 0))
-  const right = clip(textHint, remaining)
-  const bodyParts = density === 'small' ? [left] : [left, middle, right].filter(Boolean)
-  let body = bodyParts.length > 1 ? bodyParts.join(' ') : (bodyParts[0] || '')
-  if (widthOf(body) > inner) body = clip(body, inner)
-  return padRight(`${paint('│', { fg: theme.border, capability })}${paint(` ${body}`, { fg: theme.muted, capability, attrs: density === 'small' ? undefined : { bold: true } })}${paint('│', { fg: theme.border, capability })}`, width)
-}
-
-function compactPath(value: string) {
-  if (value.length <= 34) return value
-  return `…${value.slice(-33)}`
+function surfaceRow(width: number, railColor: string, inner: string, theme: Theme, capability: ColorCapability) {
+  const rail = paint('┃', { fg: railColor, bg: theme.panel, capability })
+  const padLen = Math.max(0, width - 1 - widthOf(inner))
+  const fill = padLen > 0 ? paint(' '.repeat(padLen), { bg: theme.panel, capability }) : ''
+  return `${rail}${inner}${fill}`
 }
 
 export function composerStateFrom(input: {
@@ -153,6 +123,7 @@ export function composerStateFrom(input: {
   if (input.turnActive) return 'working'
   return input.queuedCount ? 'queued' : 'ready'
 }
+
 export function renderComposer(options: {
   width: number
   inputLines: string[]
@@ -166,33 +137,134 @@ export function renderComposer(options: {
   hint?: string
 }) {
   const width = Math.max(24, options.width)
-  const inner = Math.max(10, width - 4)
   const density = densityFor(width)
+  const { meta, theme, capability } = options
+  const state = meta.state ?? 'ready'
+  const queued = meta.queuedCount ?? 0
+  const railColor = railColorFor(state, meta.mode, theme)
   const out: string[] = []
-  const horizontal = '─'.repeat(Math.max(0, width - 2))
-  const inputLines = options.inputLines.length ? options.inputLines : ['']
-  const maxInputRows = density === 'wide' ? 2 : 1
-  const cursorRow = options.inputCursor?.row ?? 0
-  const start = Math.max(0, Math.min(cursorRow, Math.max(0, inputLines.length - maxInputRows)))
-  const visibleInput = inputLines.slice(start, start + maxInputRows)
 
-  out.push(topLine(width, options.meta, options.theme, options.capability, density))
+  // Exact inner text width matching promptTextWidth(width) = width - 7
+  const innerBudget = Math.max(10, width - 7)
+  const rawInputLines = options.inputLines.length ? options.inputLines : ['']
+  const maxInputRows = density === 'wide' ? 6 : density === 'medium' ? 5 : 4
 
-  visibleInput.forEach((line, index) => {
-    const sourceRow = start + index
-    const atTop = options.hiddenAbove && sourceRow === start && start > 0
-    const atBottom = options.hiddenBelow && sourceRow === start + visibleInput.length - 1 && sourceRow < inputLines.length - 1
-    const marker = atTop ? '↑ ' : '  '
-    const suffix = atBottom ? '  ↓' : ''
-    const cursor = options.showCursor && options.inputCursor && sourceRow === cursorRow
-    const value = cursor ? cursorText(line, options.inputCursor!.column) : line
-    const cleanWidth = Math.max(1, inner - widthOf(marker) - widthOf(suffix))
-    const clipped = clip(value, cleanWidth)
-    const body = `${marker}${clipped}${' '.repeat(Math.max(0, cleanWidth - widthOf(clipped)))}${suffix}`
-    out.push(padRight(`${paint('│', { fg: options.theme.border, capability: options.capability })}${paint(body, { fg: options.theme.text, bg: options.theme.panel, capability: options.capability })}${paint('│', { fg: options.theme.border, capability: options.capability })}`, width))
+  // Guarantee no input line ever clips with "...": re-wrap if a caller passes an unwrapped line
+  const expanded: Array<{ text: string; sourceRow: number; colOffset: number }> = []
+  rawInputLines.forEach((line, sourceRow) => {
+    const chunks = wrapInputLine(line, innerBudget)
+    let offset = 0
+    for (const chunk of chunks) {
+      expanded.push({ text: chunk, sourceRow, colOffset: offset })
+      offset += widthOf(chunk)
+    }
   })
 
-  out.push(bottomLine(width, options.meta, options.theme, options.capability, density, options.hint))
-  out.push(border(width, '╰', horizontal, '╯', options.theme, options.capability))
-  return out
+  const rawCursorRow = options.inputCursor?.row ?? 0
+  const rawCursorCol = options.inputCursor?.column ?? 0
+  let visualCursorRow = expanded.length - 1
+  let visualCursorCol = rawCursorCol
+  for (let i = 0; i < expanded.length; i++) {
+    const item = expanded[i]!
+    if (item.sourceRow !== rawCursorRow) continue
+    const endCol = item.colOffset + widthOf(item.text)
+    const isLastForSource = i === expanded.length - 1 || expanded[i + 1]!.sourceRow !== rawCursorRow
+    if (rawCursorCol <= endCol || isLastForSource) {
+      visualCursorRow = i
+      visualCursorCol = Math.max(0, rawCursorCol - item.colOffset)
+      break
+    }
+  }
+
+  const start = Math.max(0, Math.min(visualCursorRow - Math.floor(maxInputRows / 2), Math.max(0, expanded.length - maxInputRows)))
+  const visibleInput = expanded.slice(start, start + maxInputRows)
+  const isEmpty = rawInputLines.length === 1 && !rawInputLines[0]
+
+  // Crisp top hairline rule (Claude Code inspired separation)
+  out.push(paint('─'.repeat(width), { fg: theme.border, capability }))
+
+  // Prompt input rows — NEVER truncated with "..."
+  visibleInput.forEach((item, index) => {
+    const globalIdx = start + index
+    const atTop = (options.hiddenAbove || start > 0) && index === 0
+    const atBottom = (options.hiddenBelow || start + visibleInput.length < expanded.length) && index === visibleInput.length - 1
+    const prefixGlyph = atTop ? '↑' : index === 0 ? '❯' : '·'
+    const prefix = paint(` ${prefixGlyph} `, {
+      fg: index === 0 ? railColor : theme.subtle,
+      bg: theme.panel,
+      capability,
+      attrs: index === 0 ? { bold: true } : undefined,
+    })
+    const suffix = atBottom ? paint(' ↓', { fg: theme.subtle, bg: theme.panel, capability }) : ''
+    const isCursorRow = options.showCursor && options.inputCursor && globalIdx === visualCursorRow
+
+    let content: string
+    if (isEmpty && index === 0 && !isCursorRow) {
+      const placeholder = density === 'small' ? 'Ask TermAgent…' : 'Ask TermAgent anything…  (/ commands · \\↵ or ctrl+j newline)'
+      content = paint(clip(placeholder, innerBudget), { fg: theme.subtle, bg: theme.panel, capability })
+    } else if (isEmpty && index === 0 && isCursorRow) {
+      const placeholder = density === 'small' ? ' Ask…' : ' Ask TermAgent anything…  (/ commands · \\↵ newline)'
+      content = `${paint('\x1b[7m \x1b[27m', { fg: theme.text, bg: theme.panel, capability })}${paint(clip(placeholder, Math.max(0, innerBudget - 1)), { fg: theme.subtle, bg: theme.panel, capability })}`
+    } else {
+      const rendered = isCursorRow ? cursorText(item.text, visualCursorCol) : item.text
+      content = paint(rendered, { fg: theme.text, bg: theme.panel, capability })
+    }
+
+    out.push(surfaceRow(width, railColor, `${prefix}${content}${suffix}`, theme, capability))
+  })
+
+  // Integrated calm metadata bar inside the bottom of the composer surface
+  const modeRaw = meta.mode ? meta.mode[0]!.toUpperCase() + meta.mode.slice(1) : 'Build'
+  const modeColor = railColorFor('ready', meta.mode, theme)
+  const modelRaw = meta.model || 'unconfigured'
+  const providerRaw = meta.provider ? ` ${meta.provider}` : ''
+
+  const statusText = density === 'small' && state === 'working' && queued
+    ? `Working·${queued}q`
+    : stateLabel(state, queued)
+  const ctxPct = meta.contextLimit && meta.contextTokens
+    ? Math.min(100, Math.round((meta.contextTokens / meta.contextLimit) * 100))
+    : 0
+  const ctxText = meta.contextTokens
+    ? `${meta.contextEstimated ? '~' : ''}${compactTokens(meta.contextTokens)} (${ctxPct}%)`
+    : ''
+
+  const rightSegments: string[] = []
+  let rightRawWidth = 0
+  if (meta.connection === 'error') {
+    rightSegments.push(paint('offline', { fg: theme.error, bg: theme.panel, capability }))
+    rightRawWidth += 7
+  }
+  if (statusText) {
+    const icon = stateIcon(state)
+    const seg = `${icon} ${statusText}`
+    rightSegments.push(paint(seg, { fg: railColor, bg: theme.panel, capability }))
+    rightRawWidth += widthOf(seg) + (rightSegments.length > 1 ? 3 : 0)
+  }
+  if (ctxText && density !== 'small') {
+    rightSegments.push(paint(ctxText, { fg: theme.subtle, bg: theme.panel, capability }))
+    rightRawWidth += widthOf(ctxText) + (rightSegments.length > 1 ? 3 : 0)
+  }
+
+  const leftBudget = Math.max(4, width - 4 - rightRawWidth - (rightSegments.length ? 2 : 0))
+  const modeClipped = clip(modeRaw, leftBudget)
+  const modePainted = paint(modeClipped, { fg: modeColor, bg: theme.panel, capability, attrs: { bold: true } })
+  const sep = paint('  ', { bg: theme.panel, capability })
+  const remainingForModel = Math.max(0, leftBudget - widthOf(modeClipped) - 2)
+  const modelClipped = remainingForModel >= 3 ? clip(modelRaw, remainingForModel) : ''
+  const modelPainted = modelClipped ? paint(modelClipped, { fg: theme.text, bg: theme.panel, capability }) : ''
+  const remainingForProvider = Math.max(0, remainingForModel - widthOf(modelClipped))
+  const providerClipped = density !== 'small' && remainingForProvider > 3 ? clip(providerRaw, remainingForProvider) : ''
+  const providerPainted = providerClipped ? paint(providerClipped, { fg: theme.subtle, bg: theme.panel, capability }) : ''
+
+  const leftInner = ` ${modePainted}${modelPainted ? `${sep}${modelPainted}` : ''}${providerPainted}`
+  const rightInner = rightSegments.length ? rightSegments.join(paint(' · ', { fg: theme.border, bg: theme.panel, capability })) : ''
+  const gapLen = Math.max(1, width - 1 - widthOf(leftInner) - widthOf(rightInner) - 1)
+  const gap = paint(' '.repeat(gapLen), { bg: theme.panel, capability })
+  const metaRow = rightInner ? `${leftInner}${gap}${rightInner} ` : leftInner
+
+  out.push(surfaceRow(width, railColor, metaRow, theme, capability))
+  out.push(paint('─'.repeat(width), { fg: theme.border, capability }))
+
+  return out.map(row => padRight(row, width))
 }

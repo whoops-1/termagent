@@ -1,8 +1,9 @@
->_ TermAgent v1.18.0                    
+┃ ■ Open the command picker.    v1.19.0 
                                         
+┃                                       
+┃  Open the command picker.             
+┃                                       
                                         
-│  You                                  
-│  Open the command picker.             
 ╭─ Command palette ────────────────╮    
 │ Type to search                        
 │ ────────────────────────────────      
@@ -12,9 +13,8 @@
 │   ↑ more  12-14 of 15  ↓ more    │    
 │ ↑↓ select · Enter run · Esc clo…      
 ╰──────────────────────────────────╯    
-╭─ ● Ready  ctx 0/128k─────────────────╮
-│                                    │  
-│ Build · mock provider│                
-╰──────────────────────────────────────╯
-esc ↑↓ select   Enter choose   Esc close
-/workspace/project                      
+────────────────────────────────────────
+┃ ❯   Ask…                              
+┃ Build  mock                           
+────────────────────────────────────────
+ …project ↑↓ select   ↵ choose   esc clo

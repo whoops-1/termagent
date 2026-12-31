@@ -1,3 +1,4 @@
+import { sanitizeDaemonChildEnv } from '../util/child-env.js'
 import { promises as fs } from 'node:fs'
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -8,6 +9,7 @@ import { DEFAULT_DIRECTORY_PAGE, DEFAULT_GLOB_RESULTS, DEFAULT_SEARCH_RESULTS, g
 import type { ToolDefinition } from './types.js'
 import { createWebTools } from './web.js'
 import { createLspNavigationTools } from '../lsp/tools.js'
+import { createKnowledgeTools } from './knowledge.js'
 import { FileReadStateCache, mergeReadRanges } from './file-state.js'
 import { TaskManager } from '../tasks/manager.js'
 import { startManagedShell, looksInteractiveLikely } from '../tasks/shell-command.js'
@@ -163,7 +165,7 @@ function countTextLines(text: string) {
 function safePath(cwd: string, p: string, scopePaths?: string[]) { const target = path.resolve(cwd, p); if (!within(cwd, target)) throw new Error(`Path escapes project: ${p}`); if(scopePaths?.length){ const allowed=scopePaths.some(scope=>within(path.resolve(cwd,scope),target)); if(!allowed) throw new Error(`Path is outside the agent workspace scope: ${p}`) } return target }
 async function run(cmd: string, args: string[], cwd: string, timeout: number, max: number, signal?: AbortSignal) {
   return await new Promise<string>((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, stdio: ['ignore','pipe','pipe'], signal })
+    const child = spawn(cmd, args, { cwd, env: sanitizeDaemonChildEnv(process.env), stdio: ['ignore','pipe','pipe'], signal })
     let out = ''; let err = ''
     const add = (s: string) => { if (out.length < max) out += s.slice(0, max-out.length) }
     child.stdout.on('data', (b:any) => add(b.toString()))
@@ -448,5 +450,5 @@ export function builtinTools(opts: { timeout: number; maxOutput: number; toolOut
   }
   const applyPatch = applyPatchTool()
   const webTools = createWebTools()
-  return [read,write,edit,applyPatch,grep,glob,bash,git,repoMap,...webTools,...createLspNavigationTools()]
+  return [read,write,edit,applyPatch,grep,glob,bash,git,repoMap,...webTools,...createLspNavigationTools(),...createKnowledgeTools()]
 }

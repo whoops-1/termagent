@@ -1,12 +1,13 @@
 import crypto from 'node:crypto'
 import { promises as fs } from 'node:fs'
+import { resolveRuntimeStateRoot } from './runtime/state-root.js'
 import path from 'node:path'
 import { expandHome, exists } from './util/fs.js'
 
 const MIGRATION_VERSION = 1
-const GLOBAL_MIGRATION_PATH = () => expandHome('~/.termagent/migrations.json')
+const GLOBAL_MIGRATION_PATH = () => path.join(resolveRuntimeStateRoot(), 'migrations.json')
 const CONFIG_PATH = (cwd: string) => path.join(cwd, '.termagent', 'config.json')
-const GLOBAL_CONFIG_PATH = () => expandHome('~/.termagent/config.json')
+const GLOBAL_CONFIG_PATH = () => path.join(resolveRuntimeStateRoot(), 'config.json')
 
 export type LegacyLayoutReport = {
   cwd: string

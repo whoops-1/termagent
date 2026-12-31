@@ -11,7 +11,7 @@ test('text input layout keeps cursor and viewport on visual rows', () => {
   assert.equal(layout.hiddenAbove, true)
   assert.equal(layout.hiddenBelow, false)
   assert.equal(layout.cursorRow, 1)
-  assert.equal(layout.cursorColumn, 1)
+  assert.equal(layout.cursorColumn, 10)
 })
 
 test('text input layout treats explicit newlines as row boundaries', () => {

@@ -5,6 +5,14 @@ import { ProviderHttpError, ProviderStreamError, responseHeaders } from './error
 import { discoverGeminiModels } from './model-discovery.js'
 import { googleVertexProjectLocation, googleVertexGeminiModelPath } from './google-vertex.js'
 import { discoverGoogleVertexPublisherModels } from './google-vertex-platform.js'
+import { applySafeCustomHeaders } from './openai-compatible.js'
+import {
+  effortToThinkingBudget,
+  fitThinkingBudget,
+  GEMINI_MIN_THINKING_BUDGET,
+  validateGeminiCachedContent,
+  validateResponseFormat,
+} from './cache-policy.js'
 
 const GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR = 'skip_thought_signature_validator'
 
@@ -94,11 +102,13 @@ export class GeminiProvider implements ProviderAdapter {
     const body = buildGeminiRequest(this.cfg, messages, tools)
     let url=`${this.cfg.baseUrl.replace(/\/$/,'')}/v1beta/models/${encodeURIComponent(this.cfg.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.cfg.apiKey || '')}`
     let headers: Record<string, string> = {'content-type':'application/json'}
+    applySafeCustomHeaders(headers, this.cfg.headers)
     if (isVertex) {
       const { project, location, root } = googleVertexProjectLocation(this.cfg)
       const token = await this.cfg.resolveAuthToken!(signal)
       url = `${root}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}${googleVertexGeminiModelPath(this.cfg.model, 'streamGenerateContent')}?alt=sse`
       headers = {'content-type':'application/json', authorization:`Bearer ${token}`, 'x-goog-user-project':project}
+      applySafeCustomHeaders(headers, this.cfg.headers)
     }
     const res=await fetch(url,{method:'POST',headers,body:JSON.stringify(body),signal});if(!res.ok){const body=await res.text();throw new ProviderHttpError(res.status,body,responseHeaders(res))};if(!res.body)throw new Error('Gemini returned no stream')
     let toolCallSequence=0
@@ -142,7 +152,7 @@ export class GeminiProvider implements ProviderAdapter {
   }
 }
 
-function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
+export function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
   const isVertex = cfg.descriptorId === 'google-vertex-gemini'
   const systemMessage = messages.find(item => item.role === 'system')
   if (systemMessage?.images?.length || systemMessage?.documents?.length) throw new Error('Gemini system instructions support text only; move attachments to a user message.')
@@ -220,11 +230,31 @@ function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[], tools:
   const generationConfig: Record<string, unknown> = { temperature: cfg.temperature ?? 0.2 }
   const maxOutputTokens = cfg.maxOutputTokens ?? cfg.maxTokens
   if (maxOutputTokens) generationConfig.maxOutputTokens = maxOutputTokens
-  if (cfg.reasoningEffort) generationConfig.thinkingConfig = { thinkingBudget: cfg.reasoningEffort === 'low' ? 1024 : cfg.reasoningEffort === 'medium' ? 4096 : cfg.reasoningEffort === 'high' ? 8192 : 16384 }
+  if (cfg.thinkingMode === 'disabled') {
+    generationConfig.thinkingConfig = { thinkingBudget: 0, includeThoughts: false }
+  } else if (cfg.thinkingBudgetTokens !== undefined || cfg.reasoningEffort) {
+    const requested = cfg.thinkingBudgetTokens ?? effortToThinkingBudget(cfg.reasoningEffort!)
+    const fitted = fitThinkingBudget(requested, maxOutputTokens, GEMINI_MIN_THINKING_BUDGET)
+    if (fitted !== undefined) {
+      generationConfig.thinkingConfig = { thinkingBudget: fitted, includeThoughts: true }
+    }
+  }
+  if (cfg.responseFormat) {
+    const format = validateResponseFormat(cfg.responseFormat)
+    if (format.type === 'json_object') {
+      generationConfig.responseMimeType = 'application/json'
+    } else if (format.type === 'json_schema') {
+      generationConfig.responseMimeType = 'application/json'
+      generationConfig.responseJsonSchema = format.schema
+    }
+  }
 
   const body: Record<string, any> = { contents, generationConfig }
   const system = messages.find(message => message.role === 'system')?.content
   if (system) body.systemInstruction = { parts: [{ text: system }] }
+  if (cfg.cache?.cachedContent) {
+    body.cachedContent = validateGeminiCachedContent(cfg.cache.cachedContent)
+  }
   if (cfg.extra && typeof cfg.extra === 'object') Object.assign(body, cfg.extra)
   const declarations = tools.map((tool: any) => ({ name: tool.function.name, description: tool.function.description, parameters: tool.function.parameters }))
   if (declarations.length) body.tools = [{ functionDeclarations: declarations }]

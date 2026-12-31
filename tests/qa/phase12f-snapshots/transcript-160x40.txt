@@ -1,40 +1,40 @@
->_ TermAgent v1.18.0                                                                                                                                            
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-                                                                                                                                                                
-│  You                                                                                                                                                          
-│  USER: Preserve this transcript identity without repeated speaker badges.                                                                                     
-  ASSISTANT: A responsive transcript must keep content primary. ASSISTANT: A responsive transcript must keep content primary. ASSISTANT: A responsive           
-  transcript must keep content primary.                                                                                                                         
-                                                                                                                                                                
-  ⠋ writing response                                                                                                                                            
-╭─ ● Ready  provider/mock  ctx 0/128k──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│                                                                                                                                                            │  
-│ Build · mock provider /workspace/project Tip: ↑↓ history · Ctrl+P commands · ↵ send│                                                                          
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-esc                                                                                                               Ctrl+E reasoning   Ctrl+O details   Tab agents
-/workspace/project                                                                                                                                              
+┃ ■ USER: Preserve this transcript identity without repea...                                                         v1.19.0 │                                  
+                                                                                                                             │  USER: Preserve this transcript  
+                                                                                                                             │  identity without repea...       
+                                                                                                                             │                                  
+                                                                                                                             │  Exploration                     
+                                                                                                                             │  Idle                            
+                                                                                                                             │                                  
+                                                                                                                             │  LSP                             
+                                                                                                                             │  LSPs are disabled               
+                                                                                                                             │                                  
+                                                                                                                             │  Context                         
+                                                                                                                             │  0 tokens                        
+                                                                                                                             │  ─────────────────── 0% used     
+                                                                                                                             │                                  
+                                                                                                                             │  Todo                            
+                                                                                                                             │  No active tasks                 
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+                                                                                                                             │                                  
+┃                                                                                                                            │                                  
+┃  USER: Preserve this transcript identity without repeated speaker badges.                                                  │                                  
+┃                                                                                                                            │                                  
+                                                                                                                             │                                  
+  ASSISTANT: A responsive transcript must keep content primary. ASSISTANT: A responsive transcript must keep content         │                                  
+  primary. ASSISTANT: A responsive transcript must keep content primary.                                                     │                                  
+                                                                                                                             │                                  
+  ■ Build · mock                                                                                                             │                                  
+                                                                                                                             │                                  
+  ⠋ writing response                                                                                                         │                                  
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│                                  
+┃ ❯   Ask TermAgent anything…  (/ commands · \↵ newline)                                                                     │                                  
+┃ Build  mock provider                                                                                                       │                                  
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│  /workspace/project              
+ /workspace/project                                                               tab mode   ctrl+e thought   ctrl+o details │  ● TermAgent 1.19.0              

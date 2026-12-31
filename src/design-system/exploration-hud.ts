@@ -125,6 +125,14 @@ function bar(percent: number, width: number, theme: Theme, capability: ColorCapa
   return `${paint('█'.repeat(filled), { fg: theme.primary, capability })}${paint('░'.repeat(empty), { fg: theme.subtle, capability })}`
 }
 
+export function renderProgressTrack(percent: number, width: number, theme: Theme, capability: ColorCapability, color = theme.primary, bg?: string) {
+  const safeWidth = Math.max(4, width)
+  const clamped = Math.max(0, Math.min(100, percent))
+  const filled = Math.max(0, Math.min(safeWidth, Math.round((clamped / 100) * safeWidth)))
+  const empty = Math.max(0, safeWidth - filled)
+  return `${paint('━'.repeat(filled), { fg: color, bg, capability })}${paint('─'.repeat(empty), { fg: theme.subtle, bg, capability })}`
+}
+
 export function renderExplorationHUD(options: {
   width: number
   theme: Theme

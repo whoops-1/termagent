@@ -37,6 +37,17 @@ import type {
   GoogleVertexControlRequest,
   GoogleVertexImageFile,
   PublicProviderCatalog,
+  KnowledgeBackupsResponse,
+  KnowledgeDerivedResponse,
+  KnowledgeExportBundle,
+  KnowledgeImportOptions,
+  KnowledgeImportResult,
+  KnowledgeInvalidationReport,
+  KnowledgeKind,
+  KnowledgeListResponse,
+  KnowledgeRecordResponse,
+  KnowledgeRollbackResponse,
+  SaveKnowledgeInput,
 } from '../protocol/api.js'
 import type { ProviderCredentialAccount } from '../providers/credentials.js'
 import { apiPath } from '../protocol/api.js'
@@ -226,7 +237,7 @@ export const CLIENT_ROUTE_IDS = [
   'session.queue.mutate', 'session.prompt', 'session.command', 'session.checkpoints', 'session.checkpoint.create',
   'session.checkpoint.restore', 'session.checkpoint.branch', 'tasks.list', 'task.get', 'task.events', 'task.events.stream',
   'task.output', 'task.cancel', 'task.resume', 'task.send', 'subagents.list', 'tools.list', 'models.list', 'agents.list',
-  'skills.list', 'mcp.list', 'mcp.prompts.list', 'mcp.prompts.get', 'mcp.resources.subscriptions', 'mcp.resources.updates', 'mcp.resources.subscribe', 'mcp.resources.unsubscribe', 'mcp.add', 'mcp.remove', 'mcp.connect', 'mcp.disconnect', 'mcp.reconnect',
+  'skills.list', 'skills.discover', 'skills.install', 'plugins.list', 'mcp.list', 'mcp.prompts.list', 'mcp.prompts.get', 'mcp.resources.subscriptions', 'mcp.resources.updates', 'mcp.resources.subscribe', 'mcp.resources.unsubscribe', 'mcp.add', 'mcp.remove', 'mcp.connect', 'mcp.disconnect', 'mcp.reconnect',
   'mcp.oauth.start', 'mcp.oauth.status', 'mcp.oauth.complete', 'mcp.oauth.cancel',
 ] as const
 
@@ -278,7 +289,7 @@ export class TermAgentClient {
   private json<T>(pathname: string, method: 'POST' | 'PATCH', body: unknown): Promise<T> {
     return this.request<T>(pathname, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   }
-  private remove<T>(pathname: string): Promise<T> { return this.request<T>(pathname, { method: 'DELETE' }) }
+  private remove<T>(pathname: string): Promise<T> { return this.request<T>(pathname, { method: 'DELETE', headers: { 'content-type': 'application/json' } }) }
 
   pair(code: string, deviceName = 'TermAgent Web'): Promise<{ token: string; device: Record<string, unknown>; scope: 'workspace' }> {
     return this.json(apiPath.pair(), 'POST', { code, deviceName })
@@ -388,6 +399,15 @@ export class TermAgentClient {
   listModels(): Promise<{ active: { provider: string; model: string }; profiles: ModelProfile[]; routing: Record<string, unknown>; smartRouting: Record<string, unknown> }> { return this.request(apiPath.models()) }
   listAgents(): Promise<{ builtin: string[]; custom: AgentSummary[] }> { return this.request(apiPath.agents()) }
   listSkills(): Promise<{ skills: SkillSummary[] }> { return this.request(apiPath.skills()) }
+  discoverSkills(query = '', refresh = false): Promise<{ skills: Array<{ id: string; skillId: string; name: string; source: string; installs: number; description?: string; url?: string }>; source: string; fetchedAt: number; cached: boolean; error?: string }> {
+    return this.request(apiPath.skillsDiscover(query, refresh))
+  }
+  installSkill(input: { source: string; skillId: string; name?: string; scope?: 'project' | 'user' }): Promise<{ installed: Record<string, unknown>; skills: SkillSummary[] }> {
+    return this.json(apiPath.skillsInstall(), 'POST', input)
+  }
+  listPlugins(): Promise<{ packages: Array<Record<string, unknown>>; errors: Array<{ path: string; error: string }>; installed: Record<string, unknown>; marketplaces: Record<string, unknown> }> {
+    return this.request(apiPath.plugins())
+  }
 
   async *streamEvents(id: string, after = 0, options: EventStreamOptions = {}): AsyncGenerator<SseFrame> {
     let cursor = clampCursor(after)
@@ -631,6 +651,110 @@ export class TermAgentClient {
   createCheckpoint(id: string, label = 'client') { return this.json(apiPath.checkpoints(id), 'POST', { label }) }
   restoreCheckpoint(id: string, checkpointId: string) { return this.json(apiPath.checkpointRestore(id, checkpointId), 'POST', {}) }
   branchCheckpoint(id: string, checkpointId: string, restoreWorkspace = false) { return this.json(apiPath.checkpointBranch(id, checkpointId), 'POST', { restoreWorkspace }) }
+
+  listKnowledge(options: { kind?: KnowledgeKind; includeStale?: boolean; includeInvalidated?: boolean } = {}): Promise<KnowledgeListResponse> {
+    return this.request(apiPath.knowledge(options))
+  }
+  searchKnowledge(query: string, options: { kind?: KnowledgeKind; tag?: string; includeStale?: boolean; includeInvalidated?: boolean; checkDrift?: boolean; limit?: number } = {}): Promise<KnowledgeListResponse> {
+    return this.request(apiPath.knowledge({ ...options, query }))
+  }
+  getKnowledge(id: string): Promise<KnowledgeRecordResponse> {
+    return this.request(apiPath.knowledgeRecord(id))
+  }
+  saveKnowledge(input: SaveKnowledgeInput): Promise<KnowledgeRecordResponse> {
+    return this.json(apiPath.knowledge(), 'POST', input)
+  }
+  invalidateKnowledge(id: string, options: { reason: string; supersededBy?: string }): Promise<KnowledgeRecordResponse> {
+    return this.json(apiPath.knowledgeInvalidate(id), 'POST', options)
+  }
+  verifyKnowledge(id: string, options: { refreshFileRefs?: boolean } = {}): Promise<KnowledgeRecordResponse> {
+    return this.json(apiPath.knowledgeVerify(id), 'POST', options)
+  }
+  checkKnowledgeInvalidations(): Promise<KnowledgeInvalidationReport> {
+    return this.json(apiPath.knowledgeCheck(), 'POST', {})
+  }
+  derivedRepoFacts(): Promise<KnowledgeDerivedResponse> {
+    return this.request(apiPath.knowledgeDerived())
+  }
+  exportKnowledge(includeInvalidated = false): Promise<KnowledgeExportBundle> {
+    return this.request(apiPath.knowledgeExport(includeInvalidated))
+  }
+  importKnowledge(bundle: unknown, options: Pick<KnowledgeImportOptions, 'mode' | 'dryRun'> = {}): Promise<KnowledgeImportResult> {
+    return this.json(apiPath.knowledgeImport(), 'POST', { bundle, ...options })
+  }
+  listKnowledgeBackups(): Promise<KnowledgeBackupsResponse> {
+    return this.request(apiPath.knowledgeBackups())
+  }
+  rollbackKnowledgeImport(backupId: string): Promise<KnowledgeRollbackResponse> {
+    return this.json(apiPath.knowledgeRollback(backupId), 'POST', {})
+  }
+
+  operationalHealth(): Promise<{ health: import('../runtime/health.js').DaemonHealthSnapshot; watchdog: Record<string, unknown> }> {
+    return this.request(apiPath.operationalHealth())
+  }
+  recoverOperationalState(): Promise<import('../runtime/health.js').OperationalRecoveryResult> {
+    return this.json(apiPath.operationalRecover(), 'POST', {})
+  }
+  listNotifications(filter: { status?: string; category?: string; projectId?: string; sessionId?: string } = {}): Promise<{ records: import('../notifications/types.js').NotificationOutboxRecord[] }> {
+    return this.request(apiPath.notifications(filter))
+  }
+  enqueueNotification(intent: Partial<import('../notifications/types.js').NotificationIntent> & { title: string; summary: string }): Promise<{ record: import('../notifications/types.js').NotificationOutboxRecord; action: string }> {
+    return this.json(apiPath.notifications(), 'POST', intent)
+  }
+  getNotificationPreferences(): Promise<{ preferences: import('../notifications/types.js').NotificationPreferences }> {
+    return this.request(apiPath.notificationPreferences())
+  }
+  updateNotificationPreferences(patch: Partial<import('../notifications/types.js').NotificationPreferences>): Promise<{ preferences: import('../notifications/types.js').NotificationPreferences }> {
+    return this.json(apiPath.notificationPreferences(), 'PATCH', patch)
+  }
+  notificationAudit(limit = 100): Promise<{ entries: import('../notifications/types.js').NotificationAuditRecord[] }> {
+    return this.request(apiPath.notificationAudit(limit))
+  }
+  recoverOutboxClaims(): Promise<{ recoveredPending: number; markedUnknown: number }> {
+    return this.json(apiPath.notificationRecover(), 'POST', {})
+  }
+  telegramStatus(): Promise<import('../notifications/telegram.js').TelegramCompanionStatus> {
+    return this.request(apiPath.telegramStatus())
+  }
+  telegramCreatePairing(): Promise<{ code: string; expiresAt: number; ttlMs: number }> {
+    return this.json(apiPath.telegramPair(), 'POST', {})
+  }
+  telegramRevoke(): Promise<{ revoked: boolean; status: import('../notifications/telegram.js').TelegramCompanionStatus }> {
+    return this.json(apiPath.telegramRevoke(), 'POST', {})
+  }
+  telegramDispatchPending(maxBatch = 10): Promise<import('../notifications/outbox.js').DispatchBatchSummary> {
+    return this.json(apiPath.telegramDispatch(), 'POST', { maxBatch })
+  }
+  telegramPoll(maxUpdates = 20): Promise<{ processed: number; paired?: boolean; results?: unknown[] }> {
+    return this.json(apiPath.telegramPoll(), 'POST', { maxUpdates })
+  }
+  listSchedules(includeRemoved = false): Promise<{ schedules: import('../automation/types.js').ScheduleRecord[] }> {
+    return this.request(apiPath.schedules(includeRemoved))
+  }
+  createSchedule(input: Record<string, unknown>): Promise<{ schedule: import('../automation/types.js').ScheduleRecord }> {
+    return this.json(apiPath.schedules(), 'POST', input)
+  }
+  editSchedule(id: string, patch: Record<string, unknown>): Promise<{ schedule: import('../automation/types.js').ScheduleRecord }> {
+    return this.json(apiPath.schedule(id), 'PATCH', patch)
+  }
+  pauseSchedule(id: string): Promise<{ schedule: import('../automation/types.js').ScheduleRecord }> {
+    return this.json(apiPath.scheduleAction(id, 'pause'), 'POST', {})
+  }
+  resumeSchedule(id: string): Promise<{ schedule: import('../automation/types.js').ScheduleRecord }> {
+    return this.json(apiPath.scheduleAction(id, 'resume'), 'POST', {})
+  }
+  removeSchedule(id: string): Promise<{ schedule: import('../automation/types.js').ScheduleRecord }> {
+    return this.remove(apiPath.schedule(id))
+  }
+  triggerSchedule(id: string): Promise<{ entry: import('../automation/types.js').ExecutionLedgerEntry }> {
+    return this.json(apiPath.scheduleAction(id, 'trigger'), 'POST', {})
+  }
+  admitDueSchedules(): Promise<{ admitted: import('../automation/types.js').ExecutionLedgerEntry[] }> {
+    return this.json(apiPath.schedulesAdmit(), 'POST', {})
+  }
+  listAutomationLedger(limit = 100): Promise<{ entries: import('../automation/types.js').ExecutionLedgerEntry[] }> {
+    return this.request(apiPath.schedulesLedger(limit))
+  }
 }
 
 export type { SessionMeta, SessionHistory, SessionSnapshot, SessionStatus, RuntimeStatus, ServerInfo, ChatMessage, ApiEvent, ReconnectRequest, CommandReceipt, QueuedPrompt }

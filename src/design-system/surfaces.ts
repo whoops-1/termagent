@@ -8,12 +8,8 @@ function toneColor(tone: SurfaceTone, theme: Theme) {
   if (tone === 'success') return theme.success
   if (tone === 'warning') return theme.warning
   if (tone === 'error') return theme.error
-  if (tone === 'info') return theme.info
-  return theme.borderActive
-}
-
-function line(width: number, fill = ' ', left = '│', right = '│') {
-  return `${left}${fill.repeat(Math.max(0, width - 2))}${right}`
+  if (tone === 'info') return theme.primary
+  return theme.primary
 }
 
 export function renderDialogFrame(options: {
@@ -30,35 +26,57 @@ export function renderDialogFrame(options: {
   preserveAnsi?: boolean
 }) {
   const { width, height, title, subtitle, theme, capability } = options
-  const frame = centeredFrame(width, options.maxWidth ?? 76, 28, options.maxWidth ?? 76)
+  const frame = centeredFrame(width, options.maxWidth ?? 78, 28, options.maxWidth ?? 78)
   const modalWidth = frame.frameWidth
   const left = frame.left
   const right = frame.right
   const innerWidth = contentWidth(modalWidth, { borderLeft: 1, borderRight: 1, paddingLeft: 1, paddingRight: 1 })
-  const borderColor = toneColor(options.tone ?? 'normal', theme)
-  const prefix = ' '.repeat(left)
-  const suffix = ' '.repeat(right)
+  const accentColor = toneColor(options.tone ?? 'normal', theme)
+  const prefix = paint(' '.repeat(left), { bg: theme.background, capability })
+  const suffix = paint(' '.repeat(right), { bg: theme.background, capability })
+  const borderL = paint('│', { fg: theme.border, bg: theme.panel, capability })
+  const borderR = paint('│', { fg: theme.border, bg: theme.panel, capability })
+  const padL = paint(' ', { bg: theme.panel, capability })
+  const padR = paint(' ', { bg: theme.panel, capability })
   const preserveAnsi = options.preserveAnsi ?? true
+
+  const panelBgOpen = capability === 'plain' ? '' : paint('', { bg: theme.panel, capability }).replace(/\x1b\[0m$/, '')
   const inner = (text: string, fg?: string, attrs?: Parameters<typeof paint>[1]['attrs']) => {
-    const value = padRight(clip(text, innerWidth), innerWidth)
+    const clipped = clip(text, innerWidth)
+    const padLen = Math.max(0, innerWidth - widthOf(clipped))
     const rendered = preserveAnsi && !fg && !attrs
-      ? value
-      : paint(value, { fg: fg ?? theme.text, attrs, capability })
-    return `${prefix}│${rendered}│${suffix}`
+      ? `${panelBgOpen}${clipped.replace(/\x1b\[0m/g, `\x1b[0m${panelBgOpen}`)}${paint(' '.repeat(padLen), { bg: theme.panel, capability })}`
+      : paint(`${clipped}${' '.repeat(padLen)}`, { fg: fg ?? theme.text, bg: theme.panel, attrs, capability })
+    return `${prefix}${borderL}${padL}${rendered}${padR}${borderR}${suffix}`
   }
-  const top = `${prefix}╭${paint(` ${clip(title, Math.max(1, modalWidth - 6))} `, { fg: borderColor, attrs: { bold: true }, capability })}${'─'.repeat(Math.max(0, modalWidth - widthOf(` ${clip(title, Math.max(1, modalWidth - 6))} `) - 2))}╮${suffix}`
-  const bottom = `${prefix}╰${'─'.repeat(Math.max(0, modalWidth - 2))}╯${suffix}`
 
-  const rows: string[] = [top]
-  if (subtitle) rows.push(inner(subtitle, theme.muted, { dim: true }))
-  if (subtitle) rows.push(inner(''))
+  const topRule = `${prefix}${paint(`╭${'─'.repeat(Math.max(0, modalWidth - 2))}╮`, { fg: theme.border, bg: theme.panel, capability })}${suffix}`
+  const divider = `${prefix}${paint(`├${'─'.repeat(Math.max(0, modalWidth - 2))}┤`, { fg: theme.border, bg: theme.panel, capability })}${suffix}`
+  const bottomRule = `${prefix}${paint(`╰${'─'.repeat(Math.max(0, modalWidth - 2))}╯`, { fg: theme.border, bg: theme.panel, capability })}${suffix}`
 
-  const available = Math.max(1, height - rows.length - 2 - (options.footer ? 1 : 0))
+  const escHint = 'esc'
+  const hasDiamond = title.startsWith('◆ ')
+  const leadGlyph = hasDiamond ? '◆' : '■'
+  const cleanTitle = hasDiamond ? title.slice(2) : title
+  const titleBudget = Math.max(4, innerWidth - escHint.length - 4)
+  const titleText = clip(cleanTitle, titleBudget)
+  const titleGap = Math.max(1, innerWidth - widthOf(titleText) - 2 - escHint.length)
+  const titleRow = `${prefix}${borderL}${padL}${paint(leadGlyph, { fg: accentColor, bg: theme.panel, capability })}${paint(' ', { bg: theme.panel, capability })}${paint(titleText, { fg: theme.text, bg: theme.panel, attrs: { bold: true }, capability })}${paint(' '.repeat(titleGap), { bg: theme.panel, capability })}${paint(escHint, { fg: theme.subtle, bg: theme.panel, capability })}${padR}${borderR}${suffix}`
+
+  const rows: string[] = [topRule, titleRow]
+  if (subtitle) rows.push(inner(subtitle, theme.muted))
+  rows.push(divider)
+
+  const footerRows = options.footer ? 2 : 0
+  const available = Math.max(1, height - rows.length - 1 - footerRows)
   const content = options.content.slice(0, available)
   for (const item of content) rows.push(inner(item))
-  while (rows.length < height - 1 - (options.footer ? 1 : 0)) rows.push(inner(''))
-  if (options.footer) rows.push(inner(options.footer, theme.muted, { dim: true }))
-  rows.push(bottom)
+  while (rows.length < height - 1 - footerRows) rows.push(inner(''))
+  if (options.footer) {
+    rows.push(divider)
+    rows.push(inner(options.footer, theme.subtle))
+  }
+  rows.push(bottomRule)
 
   return rows.slice(0, height).map(row => padRight(row, width))
 }
@@ -82,30 +100,31 @@ export function renderDockFrame(options: DockFrameOptions) {
   const right = frame.right
   const innerWidth = contentWidth(frameWidth, { borderLeft: 1, borderRight: 1, paddingLeft: 1, paddingRight: 1 })
   const color = toneColor(options.tone ?? 'normal', options.theme)
+  const { theme, capability } = options
   const prefix = ' '.repeat(left)
   const suffix = ' '.repeat(right)
+  const rail = paint('┃', { fg: color, bg: theme.panel, capability })
+  const trailBorder = paint(' ', { bg: theme.panel, capability })
 
-  const borderLine = (leftChar: string, rightChar: string) =>
-    `${prefix}${leftChar}${'─'.repeat(Math.max(0, frameWidth - 2))}${rightChar}${suffix}`
-
-  const bodyLine = (value: string, fg = options.theme.text, attrs?: Parameters<typeof paint>[1]['attrs']) => {
-    const clipped = clip(value, innerWidth)
-    const pad = ' '.repeat(Math.max(0, innerWidth - widthOf(clipped)))
-    return `${prefix}│ ${paint(clipped, { fg, attrs, capability: options.capability })}${pad} │${suffix}`
+  const surfaceLine = (rendered: string, rawLen: number) => {
+    const pad = paint(' '.repeat(Math.max(0, innerWidth - rawLen)), { bg: theme.panel, capability })
+    return `${prefix}${rail}${paint(' ', { bg: theme.panel, capability })}${rendered}${pad}${trailBorder}${suffix}`
   }
 
   const rows: string[] = []
-  const title = clip(` ${options.title} `, Math.max(1, frameWidth - 6))
-  const titleWidth = widthOf(title)
-  const lineWidth = Math.max(0, frameWidth - titleWidth - 4)
-  rows.push(`${prefix}╭─${paint(title, { fg: color, attrs: { bold: true }, capability: options.capability })}${'─'.repeat(lineWidth)}─╮${suffix}`)
+  const titleText = clip(options.title, Math.max(4, innerWidth - 2))
+  rows.push(surfaceLine(
+    `${paint('■', { fg: color, bg: theme.panel, capability })} ${paint(titleText, { fg: theme.text, bg: theme.panel, attrs: { bold: true }, capability })}`,
+    widthOf(titleText) + 2,
+  ))
   for (const value of options.content) {
     const clipped = clip(value, innerWidth)
-    const pad = ' '.repeat(Math.max(0, innerWidth - widthOf(clipped)))
-    rows.push(`${prefix}│ ${clipped}${pad} │${suffix}`)
+    rows.push(surfaceLine(clipped, widthOf(clipped)))
   }
-  if (options.footer) rows.push(bodyLine(options.footer, options.theme.muted, { dim: true }))
-  rows.push(borderLine('╰', '╯'))
+  if (options.footer) {
+    const clipped = clip(options.footer, innerWidth)
+    rows.push(surfaceLine(paint(clipped, { fg: theme.subtle, bg: theme.panel, capability }), widthOf(clipped)))
+  }
   return rows.map((row) => padRight(row, width))
 }
 
