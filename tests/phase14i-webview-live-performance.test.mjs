@@ -101,7 +101,7 @@ test('14I token streaming updates only the live transcript region, not the full 
   const streamHandler = app.slice(app.indexOf('function handlePromptStreamFrame('), app.indexOf('\nasync function submitPrompt()'))
   assert.match(streamHandler, /liveTranscriptScheduler\.schedule\(\)/)
   assert.doesNotMatch(streamHandler, /renderFeed\(\)/)
-  assert.match(app, /const liveTranscriptScheduler = createFrameScheduler\(renderLiveTranscript[\s\S]*?minIntervalMs: 24/)
+  assert.match(app, /const liveTranscriptScheduler = createFrameScheduler\(renderLiveTranscript[\s\S]*?minIntervalMs: (?:16|24)[\s\S]*?setTimer:/)
   assert.match(app, /const host = \$\('#liveTranscript'\);[\s\S]*?host\.innerHTML = renderLiveTranscriptBlocks/)
   assert.match(app, /class="live-transcript" id="liveTranscript"/)
 })

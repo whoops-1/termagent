@@ -142,33 +142,46 @@ function analysisArtifactKey(ext:string,contentHash:string):string {
 function validAnalysis(value:unknown):value is FileAnalysis {
   if(!value||typeof value!=='object')return false
   const item=value as FileAnalysis
-  const languages=new Set(['typescript','javascript','python','go','rust','java','c','cpp','csharp','kotlin','php','ruby','swift','unknown'])
-  const symbolKinds=new Set(['function','class','interface','type','enum','variable','method','module'])
-  const referenceKinds=new Set(['import','call','usage'])
-  if(typeof item.path!=='string'||!languages.has(item.language)||!Array.isArray(item.symbols)||!Array.isArray(item.references)||!Array.isArray(item.imports))return false
+  if(typeof item.path!=='string'||!VALID_LANGUAGES.has(item.language)||!Array.isArray(item.symbols)||!Array.isArray(item.references)||!Array.isArray(item.imports))return false
   if(item.symbols.length>1000||item.references.length>4000||item.imports.length>400)return false
-  if(!item.symbols.every(symbol=>symbol&&typeof symbol.name==='string'&&symbol.name.length<=512&&symbolKinds.has(symbol.kind)&&Number.isSafeInteger(symbol.line)&&symbol.line>0&&typeof symbol.signature==='string'&&symbol.signature.length<=240))return false
-  if(!item.references.every(reference=>reference&&typeof reference.name==='string'&&reference.name.length<=512&&Number.isSafeInteger(reference.line)&&reference.line>0&&referenceKinds.has(reference.kind)))return false
+  if(!item.symbols.every(symbol=>symbol&&typeof symbol.name==='string'&&symbol.name.length<=512&&VALID_SYMBOL_KINDS.has(symbol.kind)&&Number.isSafeInteger(symbol.line)&&symbol.line>0&&typeof symbol.signature==='string'&&symbol.signature.length<=240))return false
+  if(!item.references.every(reference=>reference&&typeof reference.name==='string'&&reference.name.length<=512&&Number.isSafeInteger(reference.line)&&reference.line>0&&VALID_REFERENCE_KINDS.has(reference.kind)))return false
   return item.imports.every(imp=>imp&&typeof imp.name==='string'&&imp.name.length<=512&&typeof imp.source==='string'&&imp.source.length<=4096&&(imp.imported===undefined||typeof imp.imported==='string'&&imp.imported.length<=512))
+}
+
+const VALID_LANGUAGES = new Set(['typescript','javascript','python','go','rust','java','c','cpp','csharp','kotlin','php','ruby','swift','unknown'])
+const VALID_SYMBOL_KINDS = new Set(['function','class','interface','type','enum','variable','method','module'])
+const VALID_REFERENCE_KINDS = new Set(['import','call','usage'])
+const VALID_FILE_KINDS = new Set(['source','config','doc','test','other'])
+
+function sameSymbols(a: SymbolInfo[], b: SymbolInfo[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!
+    const y = b[i]!
+    if (x.name !== y.name || x.kind !== y.kind || x.line !== y.line || x.signature !== y.signature) return false
+  }
+  return true
 }
 
 function validCachedEntry(value:unknown):value is CachedEntry {
   if(!value||typeof value!=='object')return false
   const file=value as CachedEntry
-  const kinds=new Set(['source','config','doc','test','other'])
-  return typeof file.path==='string'&&file.path.length>0&&!path.isAbsolute(file.path)&&!file.path.split(/[\\/]+/).includes('..')&&Number.isFinite(file.size)&&file.size>=0&&Number.isFinite(file.mtime)&&Number.isFinite(file.ctime)&&typeof file.ext==='string'&&kinds.has(file.kind)&&Number.isFinite(file.structural)&&Array.isArray(file.symbols)&&validAnalysis(file.analysis)&&file.analysis.path===file.path&&JSON.stringify(file.symbols)===JSON.stringify(file.analysis.symbols)&&(file.contentHash===undefined||/^[a-f0-9]{64}$/.test(file.contentHash))
+  return typeof file.path==='string'&&file.path.length>0&&!path.isAbsolute(file.path)&&!file.path.split(/[\\/]+/).includes('..')&&Number.isFinite(file.size)&&file.size>=0&&Number.isFinite(file.mtime)&&Number.isFinite(file.ctime)&&typeof file.ext==='string'&&VALID_FILE_KINDS.has(file.kind)&&Number.isFinite(file.structural)&&Array.isArray(file.symbols)&&validAnalysis(file.analysis)&&file.analysis.path===file.path&&sameSymbols(file.symbols,file.analysis.symbols)&&(file.contentHash===undefined||/^[a-f0-9]{64}$/.test(file.contentHash))
 }
 
 function pruneAnalysisArtifacts(artifacts:Record<string,AnalysisArtifact>):Record<string,AnalysisArtifact>{
   const entries=Object.entries(artifacts).filter(([,item])=>item&&validAnalysis(item.analysis)&&Number.isFinite(item.lastUsedAt))
     .sort((a,b)=>b[1].lastUsedAt-a[1].lastUsedAt)
   const kept:Record<string,AnalysisArtifact>={}
+  let keptCount=0
   let usedBytes=0
   for(const [key,item] of entries){
-    if(Object.keys(kept).length>=MAX_ANALYSIS_ARTIFACTS)break
+    if(keptCount>=MAX_ANALYSIS_ARTIFACTS)break
     const bytes=Buffer.byteLength(JSON.stringify(item),'utf8')
     if(usedBytes+bytes>MAX_ANALYSIS_ARTIFACT_BYTES)continue
-    kept[key]=item;usedBytes+=bytes
+    kept[key]=item;keptCount++;usedBytes+=bytes
   }
   return kept
 }
@@ -433,41 +446,47 @@ export async function buildRepositoryMap(root:string):Promise<RepositoryMap> {
   const files:CachedEntry[]=[]
   let hit=0,miss=0,contentHashHit=0
 
-  for(const rel of paths){
-    const full=path.join(cwd,rel)
-    try{
-      const st=await fs.stat(full);if(!st.isFile())continue
-      const ext=path.extname(rel).toLowerCase();const kind=kindOf(rel,ext);const prev=oldFiles.get(rel)
-      const canAnalyze=TEXT_EXTENSIONS.has(ext)&&st.size<=MAX_ANALYZABLE_FILE_BYTES
-      if(prev&&validCachedEntry(prev)&&prev.size===st.size&&Math.abs(prev.mtime-st.mtimeMs)<0.01&&Math.abs((prev.ctime??-1)-st.ctimeMs)<0.01&&prev.ext===ext&&prev.kind===kind&&(!canAnalyze||typeof prev.contentHash==='string')){
-        files.push({...prev,symbols:prev.analysis.symbols});hit++;continue
-      }
+  const slots: Array<CachedEntry | undefined> = new Array(paths.length)
+  const STAT_CONCURRENCY = 16
+  for (let base = 0; base < paths.length; base += STAT_CONCURRENCY) {
+    const end = Math.min(paths.length, base + STAT_CONCURRENCY)
+    await Promise.all(paths.slice(base, end).map(async (rel, offset) => {
+      const full = path.join(cwd, rel)
+      try {
+        const st = await fs.stat(full); if (!st.isFile()) return
+        const ext = path.extname(rel).toLowerCase(); const kind = kindOf(rel, ext); const prev = oldFiles.get(rel)
+        const canAnalyze = TEXT_EXTENSIONS.has(ext) && st.size <= MAX_ANALYZABLE_FILE_BYTES
+        if (prev && validCachedEntry(prev) && prev.size === st.size && Math.abs(prev.mtime - st.mtimeMs) < 0.01 && Math.abs((prev.ctime ?? -1) - st.ctimeMs) < 0.01 && prev.ext === ext && prev.kind === kind && (!canAnalyze || typeof prev.contentHash === 'string')) {
+          slots[base + offset] = { ...prev, symbols: prev.analysis.symbols }; hit++; return
+        }
 
-      let analysis:FileAnalysis={path:rel,language:'unknown',symbols:[],references:[],imports:[]}
-      let contentHash:string|undefined
-      if(canAnalyze){
-        const data=await fs.readFile(full)
-        contentHash=sha256(data)
-        const artifactKey=analysisArtifactKey(ext,contentHash)
-        const artifact=artifacts[artifactKey]
-        if(artifact&&validAnalysis(artifact.analysis)){
-          analysis={...artifact.analysis,path:rel}
-          artifact.lastUsedAt=Date.now()
-          hit++;contentHashHit++
-        }else{
-          analysis=analyzeSource(rel,data.toString('utf8'))
-          artifacts[artifactKey]={analysis:{...analysis,path:''},lastUsedAt:Date.now()}
+        let analysis: FileAnalysis = { path: rel, language: 'unknown', symbols: [], references: [], imports: [] }
+        let contentHash: string | undefined
+        if (canAnalyze) {
+          const data = await fs.readFile(full)
+          contentHash = sha256(data)
+          const artifactKey = analysisArtifactKey(ext, contentHash)
+          const artifact = artifacts[artifactKey]
+          if (artifact && validAnalysis(artifact.analysis)) {
+            analysis = { ...artifact.analysis, path: rel }
+            artifact.lastUsedAt = Date.now()
+            hit++; contentHashHit++
+          } else {
+            analysis = analyzeSource(rel, data.toString('utf8'))
+            artifacts[artifactKey] = { analysis: { ...analysis, path: '' }, lastUsedAt: Date.now() }
+            miss++
+          }
+        } else {
           miss++
+          if (TEXT_EXTENSIONS.has(ext) && st.size > MAX_ANALYZABLE_FILE_BYTES && prev && prev.size === st.size && prev.ext === ext && prev.analysis) {
+            analysis = prev.analysis
+          }
         }
-      }else{
-        miss++
-        if(TEXT_EXTENSIONS.has(ext)&&st.size>MAX_ANALYZABLE_FILE_BYTES&&prev&&prev.size===st.size&&prev.ext===ext&&prev.analysis){
-          analysis=prev.analysis
-        }
-      }
-      files.push({path:rel,size:st.size,mtime:st.mtimeMs,ctime:st.ctimeMs,ext,kind,structural:0,symbols:analysis.symbols,analysis,...(contentHash?{contentHash}:{})})
-    }catch{}
+        slots[base + offset] = { path: rel, size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs, ext, kind, structural: 0, symbols: analysis.symbols, analysis, ...(contentHash ? { contentHash } : {}) }
+      } catch {}
+    }))
   }
+  for (const entry of slots) if (entry) files.push(entry)
 
   const goModulePath=await readGoModulePath(cwd)
   const graph=buildGraphIncrementally(files,oldPayload?.graph,oldFiles,goModulePath)
@@ -478,9 +497,12 @@ export async function buildRepositoryMap(root:string):Promise<RepositoryMap> {
   const topLang=Object.entries(languages).sort((a,b)=>b[1]-a[1]).slice(0,8).map(([k,v])=>`${k}:${v}`).join(', ')
   const symbolCount=files.reduce((n,f)=>n+f.symbols.length,0)
   const summary=`${files.length} searchable files; ${symbolCount} symbols; ${graph.edges.length} reference edges; ${topLang||'no recognized source files'}; ${status.length} git changes`
-  const prunedArtifacts=pruneAnalysisArtifacts(artifacts)
-  const payload:CachePayload={version:CACHE_VERSION,root:cwd,files,artifacts:prunedArtifacts,graph:graph.snapshot,savedAt:Date.now()}
-  await writeCache(cacheFile,payload).catch(()=>{})
+  const cacheUnchanged=Boolean(oldPayload)&&miss===0&&contentHashHit===0&&oldPayload!.files.length===files.length&&graph.status==='reused'
+  if(!cacheUnchanged){
+    const prunedArtifacts=pruneAnalysisArtifacts(artifacts)
+    const payload:CachePayload={version:CACHE_VERSION,root:cwd,files,artifacts:prunedArtifacts,graph:graph.snapshot,savedAt:Date.now()}
+    await writeCache(cacheFile,payload).catch(()=>{})
+  }
   return {
     root:cwd,
     generatedAt:Date.now(),

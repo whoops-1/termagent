@@ -104,8 +104,7 @@ export async function doctor(cwd = process.cwd()): Promise<DoctorReport> {
     const resolvedProvider = resolveProviderConfig(cfg)
     check(checks, { group: 'configuration', label: 'Config', status: 'ok', value: path.join(project, '.termagent', 'config.json'), detail: `provider=${cfg.provider}, model=${resolvedProvider.model || cfg.model || '(unset)'}` })
     const descriptor = getProviderDescriptor(resolvedProvider.descriptorId || resolvedProvider.provider)
-    const rawAdapterId = resolvedProvider.adapterId || descriptor?.adapterId || resolvedProvider.provider || 'openai-compatible'
-    const adapterId = rawAdapterId === 'openai' ? 'openai-compatible' : rawAdapterId
+    const adapterId = resolvedProvider.adapterId || descriptor?.adapterId || resolvedProvider.provider || 'openai-compatible'
     const adapter = getProviderAdapter(adapterId)
     const limits = resolveContextLimits({ providerConfig: resolvedProvider as any, configuredContextWindow: cfg.maxContextTokens })
     const credSource = describeCredentialSource(resolvedProvider as any)

@@ -121,6 +121,28 @@ async function prepare(lockPath: string, owner: ProcessLockOwner): Promise<strin
   return pending
 }
 
+async function pruneRecoveredLocks(lockPath: string, keep = 16): Promise<void> {
+  try {
+    const dir = path.dirname(lockPath)
+    const base = path.basename(lockPath)
+    const prefix = `${base}.recovered`
+    const names = (await fs.readdir(dir)).filter((n: string) => n.startsWith(prefix))
+    if (names.length <= keep) return
+    const items: Array<{ full: string; mtimeMs: number }> = []
+    for (const name of names) {
+      const full = path.join(dir, name)
+      try {
+        const st = await fs.lstat(full)
+        items.push({ full, mtimeMs: st.mtimeMs })
+      } catch {}
+    }
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const item of items.slice(keep)) {
+      await fs.rm(item.full, { recursive: true, force: true }).catch(() => {})
+    }
+  } catch {}
+}
+
 async function reclaim(lockPath: string, current: ReadOwner, invalidGraceMs: number): Promise<boolean> {
   if (!current.exists) return true
   if (current.owner) {
@@ -134,6 +156,7 @@ async function reclaim(lockPath: string, current: ReadOwner, invalidGraceMs: num
     }
     const moved = await readOwner(recovered)
     if (!moved.owner || !sameOwner(moved.owner, current.owner)) throw Object.assign(new Error('Process lock ownership changed during stale-owner recovery'), { code: 'ECOMPROMISED' })
+    await pruneRecoveredLocks(lockPath)
     return true
   }
   const age = Date.now() - (current.stat?.mtimeMs ?? Date.now())
@@ -147,6 +170,7 @@ async function reclaim(lockPath: string, current: ReadOwner, invalidGraceMs: num
   }
   const moved = await fs.lstat(recovered)
   if (moved.dev !== current.stat.dev || moved.ino !== current.stat.ino) throw Object.assign(new Error('Process lock changed during invalid-owner recovery'), { code: 'ECOMPROMISED' })
+  await pruneRecoveredLocks(lockPath)
   return true
 }
 

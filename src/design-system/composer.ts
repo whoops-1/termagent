@@ -62,7 +62,8 @@ function railColorFor(state: ComposerState, mode: string | undefined, theme: The
   return theme.primary
 }
 
-function cursorText(value: string, column: number) {
+function cursorText(value: string, column: number, capability: ColorCapability) {
+  if (capability === 'plain') return value
   const chars = Array.from(value)
   let used = 0
   for (let i = 0; i < chars.length; i++) {
@@ -204,9 +205,10 @@ export function renderComposer(options: {
       content = paint(clip(placeholder, innerBudget), { fg: theme.subtle, bg: theme.panel, capability })
     } else if (isEmpty && index === 0 && isCursorRow) {
       const placeholder = density === 'small' ? ' Ask…' : ' Ask TermAgent anything…  (/ commands · \\↵ newline)'
-      content = `${paint('\x1b[7m \x1b[27m', { fg: theme.text, bg: theme.panel, capability })}${paint(clip(placeholder, Math.max(0, innerBudget - 1)), { fg: theme.subtle, bg: theme.panel, capability })}`
+      const glyph = capability === 'plain' ? ' ' : paint('\x1b[7m \x1b[27m', { fg: theme.text, bg: theme.panel, capability })
+      content = `${glyph}${paint(clip(placeholder, Math.max(0, innerBudget - 1)), { fg: theme.subtle, bg: theme.panel, capability })}`
     } else {
-      const rendered = isCursorRow ? cursorText(item.text, visualCursorCol) : item.text
+      const rendered = isCursorRow ? cursorText(item.text, visualCursorCol, capability) : item.text
       content = paint(rendered, { fg: theme.text, bg: theme.panel, capability })
     }
 

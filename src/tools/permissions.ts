@@ -36,13 +36,13 @@ export type PermissionRequester = (request: PermissionRequest) => Promise<Permis
 
 function globMatches(pattern: string, value: string) {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
-  try { return new RegExp(`^${escaped}$`, 'i').test(value) } catch { return false }
+  try { return new RegExp(`^${escaped}$`, 'is').test(value) } catch { return false }
 }
 
 export function defaultPermissionAction(name:string,risk:ToolDefinition['risk']):PermissionAction {
   const lower=name.toLowerCase()
   if(lower==='skill'||lower==='use_skill'||lower==='search_skills') return 'skill'
-  if(lower==='web_search'||lower==='web_fetch') return 'network'
+  if(lower==='web_search'||lower==='web_fetch'||lower==='web_research') return 'network'
   if(lower==='task'||lower.startsWith('task_')||lower.includes('agent')||lower.startsWith('parallel_')||lower==='background') return 'task'
   if(risk==='shell') return 'shell'
   if(risk==='write') return 'edit'
@@ -99,6 +99,15 @@ export function permissionRequests(tool:ToolDefinition,args:any,ctx:ToolContext)
 function permissionRequestId(sessionId:string,toolCallId:string|undefined,tool:ToolDefinition,args:any,action:PermissionAction,resources:string[]):string {
   const seed=canonicalJson({sessionId,toolCallId:toolCallId||crypto.randomUUID(),tool:tool.name,args,action,resources:[...resources].sort()})
   return `perm_${crypto.createHash('sha256').update(seed).digest('hex').slice(0,24)}`
+}
+
+function networkOriginScope(toolName:string,resource:string):string|undefined {
+  if(!resource||resource.includes('*')||resource.includes('?'))return undefined
+  try{
+    const parsed=new URL(resource)
+    if((parsed.protocol!=='http:'&&parsed.protocol!=='https:')||parsed.username||parsed.password)return undefined
+    return `${toolName}|network|origin:${parsed.origin}|*|*`
+  }catch{return undefined}
 }
 
 export class PermissionGate {
@@ -187,7 +196,8 @@ export class PermissionGate {
         if(!forcedAsk && (tool.risk==='read'||action==='read'||this.mode==='auto'))continue
         if(!forcedAsk && this.mode==='deny')throw new Error(`Permission denied for ${tool.name}`)
         const approvedKey=`${tool.name}|${action}|${resource}|${rule?.tool||'*'}|${rule?.pattern||'*'}`
-        if(this.approved.has(approvedKey)||this.approved.has(`${tool.name}|${action}|*|*|*`))continue
+        const originKey=action==='network'?networkOriginScope(tool.name,resource):undefined
+        if(this.approved.has(approvedKey)||(originKey&&this.approved.has(originKey)))continue
         pending.push(resource)
         pendingKeys.set(resource,approvedKey)
       }
@@ -229,8 +239,14 @@ export class PermissionGate {
       if(signal?.aborted)throw new Error(`Permission cancelled for ${tool.name}`)
       if(choice!=='once'&&choice!=='always')throw new Error(`Permission denied for ${tool.name}`)
       if(choice==='always'){
-        for(const resource of pending){ const key=pendingKeys.get(resource); if(key)this.approved.add(key) }
-        this.approved.add(`${tool.name}|${action}|*|*|*`)
+        for(const resource of pending){
+          const key=pendingKeys.get(resource)
+          if(key)this.approved.add(key)
+          if(action==='network'){
+            const originKey=networkOriginScope(tool.name,resource)
+            if(originKey)this.approved.add(originKey)
+          }
+        }
       }
     }
   }

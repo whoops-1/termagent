@@ -157,19 +157,35 @@ function requireScope(auth: ServerAuthContext, scope: string): boolean {
   return hasScope(auth, scope)
 }
 
-async function serveWebAsset(pathname: string, res: ServerResponse): Promise<boolean> {
+type CachedWebAsset = { body: Uint8Array; etag: string; mtimeMs: number; size: number }
+const WEB_ASSET_CACHE = new Map<string, CachedWebAsset>()
+
+async function serveWebAsset(pathname: string, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const asset = WEB_ASSETS.get(pathname)
   if (!asset) return false
   try {
-    const body = await readFile(asset.file)
-    res.statusCode = 200
-    res.setHeader('Content-Type', asset.type)
-    res.setHeader('Content-Length', body.byteLength)
-    res.setHeader('Cache-Control', pathname === '/' || pathname === '/index.html' ? 'no-cache' : 'no-cache')
+    const info = await stat(asset.file)
+    let cached = WEB_ASSET_CACHE.get(asset.file)
+    if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+      const body = await readFile(asset.file)
+      const etag = `"${crypto.createHash('sha1').update(body).digest('hex').slice(0, 16)}"`
+      cached = { body, etag, mtimeMs: info.mtimeMs, size: info.size }
+      WEB_ASSET_CACHE.set(asset.file, cached)
+    }
+    res.setHeader('ETag', cached.etag)
+    res.setHeader('Cache-Control', 'no-cache')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'")
-    res.end(body)
+    if (req.headers['if-none-match'] === cached.etag) {
+      res.statusCode = 304
+      res.end()
+      return true
+    }
+    res.statusCode = 200
+    res.setHeader('Content-Type', asset.type)
+    res.setHeader('Content-Length', cached.body.byteLength)
+    res.end(cached.body)
     return true
   } catch {
     json(res, 500, { error: 'Web View asset is missing from this installation' })
@@ -456,8 +472,12 @@ async function streamSessionEvents(runtime: Runtime, api: ReturnType<typeof crea
       if (closed) break
       const durableDirty = subscription?.consumeDurableDirty() ?? true
       const now = Date.now()
-      if (durableDirty || buffered.events.length === 0 || now - lastReplayAt >= SSE_DURABLE_POLL_MS) {
+      if (durableDirty) {
         await replay()
+        lastReplayAt = Date.now()
+      } else if (buffered.events.length === 0 || now - lastReplayAt >= SSE_DURABLE_POLL_MS) {
+        const observedSequence = await api.currentSequence(id)
+        if (observedSequence !== cursor) await replay()
         lastReplayAt = Date.now()
       }
     }
@@ -535,7 +555,7 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
 
       const parts = url.pathname.split('/').filter(Boolean)
       // Static assets are intentionally public but Host validation above prevents DNS-rebinding access.
-      if (method === 'GET' && WEB_ASSETS.has(url.pathname)) return await serveWebAsset(url.pathname, res)
+      if (method === 'GET' && WEB_ASSETS.has(url.pathname)) return await serveWebAsset(url.pathname, req, res)
 
       // Pairing is the sole unauthenticated API command. Codes are short-lived, single-use,
       // rate-limited, and exchanged for a scoped opaque device token.

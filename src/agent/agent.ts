@@ -765,7 +765,7 @@ export class Agent {
         workflow?.assertProgressAllowed()
         await persistWorkflow()
         const phase=workflow?.state.phase
-        const forcedFinal=hasLimit && round===maxSteps-1
+        const forcedFinal=hasLimit && round>=maxSteps-1
         const completeOrBlocked=phase==='complete'||phase==='blocked'
         const finalStep=forcedFinal||completeOrBlocked||Boolean(loopStopReason)||Boolean(completionRequested)
         const finalNotice=loopStopReason

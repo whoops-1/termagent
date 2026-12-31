@@ -27,4 +27,4 @@
 ┃ ❯ Ask TermAgent anything…  (/ commands · \↵ or ctrl+j newline)                                    
 ┃ Build  mock provider                                                        ! Permission required 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- • esc interrupt                                                 ↑↓ select   ↵ confirm   esc cancel 
+ • esc interrupt                                                              ↑↓ select   ↵ confirm 

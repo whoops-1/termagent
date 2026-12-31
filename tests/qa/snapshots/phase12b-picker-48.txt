@@ -1,6 +1,6 @@
 ╭─ Commands ───────────────────────────────╮
-│ Type to search                            
-│ ────────────────────────────────────────  
+│ Type to search                           │
+│ ──────────────────────────────────────── │
 │     /model                               │
 │     Show the current model               │
 │     /provider                            │
@@ -10,5 +10,5 @@
 │     /agents                              │
 │     List available agents                │
 │   ↑ more  2-5 of 13  ↓ more              │
-│ ↑↓ select · Enter run · Esc close         
+│ ↑↓ select · Enter run · Esc close        │
 ╰──────────────────────────────────────────╯

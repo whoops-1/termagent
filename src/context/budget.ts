@@ -67,6 +67,70 @@ export function estimateTokens(value: unknown): number {
   return estimateTextTokens(text)
 }
 
+function tokenWeightBucket(cp: number): 0 | 1 | 2 | 3 {
+  if (cp <= 0x7f) return 0
+  if (
+    (cp >= 0x0900 && cp <= 0x097f) ||
+    (cp >= 0x0980 && cp <= 0x0dff) ||
+    (cp >= 0x0600 && cp <= 0x06ff) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0x3040 && cp <= 0x30ff)
+  ) return 2
+  if (cp >= 0x1f000 && cp <= 0x1faff) return 3
+  return 1
+}
+
+function scoreBuckets(ascii: number, latin: number, dense: number, emoji: number): number {
+  return Math.ceil(ascii / 4 + latin / 3 + dense / 1.8 + emoji / 1.3)
+}
+
+function fitPrefixLength(text: string, maxTokens: number): number {
+  let ascii = 0
+  let latin = 0
+  let dense = 0
+  let emoji = 0
+  let offset = 0
+  while (offset < text.length) {
+    const cp = text.codePointAt(offset) || 0
+    const step = cp > 0xffff ? 2 : 1
+    const bucket = tokenWeightBucket(cp)
+    if (bucket === 0) ascii++
+    else if (bucket === 1) latin++
+    else if (bucket === 2) dense++
+    else emoji++
+    if (scoreBuckets(ascii, latin, dense, emoji) > maxTokens) break
+    offset += step
+  }
+  return offset
+}
+
+function fitSuffixStart(text: string, maxTokens: number): number {
+  let ascii = 0
+  let latin = 0
+  let dense = 0
+  let emoji = 0
+  let offset = text.length
+  while (offset > 0) {
+    let start = offset - 1
+    // Keep UTF-16 surrogate pairs intact when scanning backwards.
+    const low = text.charCodeAt(start)
+    if (low >= 0xdc00 && low <= 0xdfff && start > 0) {
+      const high = text.charCodeAt(start - 1)
+      if (high >= 0xd800 && high <= 0xdbff) start--
+    }
+    const cp = text.codePointAt(start) || 0
+    const bucket = tokenWeightBucket(cp)
+    if (bucket === 0) ascii++
+    else if (bucket === 1) latin++
+    else if (bucket === 2) dense++
+    else emoji++
+    if (scoreBuckets(ascii, latin, dense, emoji) > maxTokens) break
+    offset = start
+  }
+  return offset
+}
+
 export function truncateToTokenBudget(text: string, maxTokens: number): string {
   if (!text || maxTokens <= 0) return ''
   if (estimateTokens(text) <= maxTokens) return text
@@ -78,25 +142,13 @@ export function truncateToTokenBudget(text: string, maxTokens: number): string {
   // exceed the context limit by a handful of tokens, especially when the
   // remaining budget was tiny. Reserve the marker before finding the prefix.
   if (markerTokens >= maxTokens) {
-    let lo = 0
-    let hi = text.length
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2)
-      if (estimateTokens(text.slice(0, mid)) <= maxTokens) lo = mid
-      else hi = mid - 1
-    }
-    return text.slice(0, Math.max(1, lo)).trimEnd()
+    const end = fitPrefixLength(text, maxTokens)
+    return text.slice(0, Math.max(1, end)).trimEnd()
   }
 
   const bodyBudget = maxTokens - markerTokens
-  let lo = 0
-  let hi = text.length
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2)
-    if (estimateTokens(text.slice(0, mid)) <= bodyBudget) lo = mid
-    else hi = mid - 1
-  }
-  const cut = text.slice(0, Math.max(1, lo)).trimEnd()
+  const end = fitPrefixLength(text, bodyBudget)
+  const cut = text.slice(0, Math.max(1, end)).trimEnd()
   return `${cut}${marker}`
 }
 export function truncateAroundTokenBudget(text: string, maxTokens: number): string {
@@ -111,30 +163,8 @@ export function truncateAroundTokenBudget(text: string, maxTokens: number): stri
   const headBudget = Math.max(1, Math.floor(bodyBudget * 0.68))
   const tailBudget = Math.max(1, bodyBudget - headBudget)
 
-  const fitPrefix = (value: string, budget: number): string => {
-    let lo = 0
-    let hi = value.length
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2)
-      if (estimateTokens(value.slice(0, mid)) <= budget) lo = mid
-      else hi = mid - 1
-    }
-    return value.slice(0, lo).trimEnd()
-  }
-
-  const fitSuffix = (value: string, budget: number): string => {
-    let lo = 0
-    let hi = value.length
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2)
-      if (estimateTokens(value.slice(value.length - mid)) <= budget) lo = mid
-      else hi = mid - 1
-    }
-    return value.slice(Math.max(0, value.length - lo)).trimStart()
-  }
-
-  const head = fitPrefix(text, headBudget)
-  const tail = fitSuffix(text, tailBudget)
+  const head = text.slice(0, fitPrefixLength(text, headBudget)).trimEnd()
+  const tail = text.slice(fitSuffixStart(text, tailBudget)).trimStart()
   return `${head}${marker}${tail}`
 }
 

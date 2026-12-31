@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { VERSION } from '../version.js'
 import type { MCPServer, MCPServerOAuthConfiguration } from '../config/config.js'
 import type { ProviderCredentialAccount, ProviderCredentialService } from '../providers/credentials.js'
 import {
@@ -136,7 +137,7 @@ async function fetchChallenge(serverUrl: string, fetcher: typeof fetch, parentSi
     const response = await fetcher(serverUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'termagent', version: '1.19.0' } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'termagent', version: VERSION } } }),
       signal,
       redirect: 'error',
     })

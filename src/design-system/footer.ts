@@ -34,7 +34,7 @@ export function renderFooter(options: {
     : options.context === 'picker'
       ? [['↑↓', 'select'], ['↵', 'choose'], ['esc', 'close']]
       : options.context === 'modal' || options.context === 'dock'
-        ? [['↑↓', 'select'], ['↵', 'confirm'], ['esc', 'cancel']]
+        ? (options.turnActive ? [['↑↓', 'select'], ['↵', 'confirm']] : [['↑↓', 'select'], ['↵', 'confirm'], ['esc', 'cancel']])
         : options.context === 'activity'
           ? (wide ? [['tab', 'mode'], ['ctrl+e', 'thought'], ['ctrl+o', 'details']] : [['ctrl+e', 'thought'], ['ctrl+o', 'details']])
           : wide
@@ -52,13 +52,24 @@ export function renderFooter(options: {
     const vim = options.vim ? paint('  vim', { fg: theme.secondary, capability }) : ''
     left = ` ${dot} ${keyPair('esc', 'interrupt', theme, capability)}${vim}`
   } else {
-    const leftBudget = Math.max(8, width - rightW - 4)
+    const leftBudget = Math.max(6, width - rightW - 4)
     const vimRaw = options.vim ? ' · vim' : ''
-    const pathText = compactCwd(options.cwd, Math.max(6, leftBudget - vimRaw.length))
+    const pathText = compactCwd(options.cwd, Math.max(4, leftBudget - vimRaw.length))
     const vimPainted = options.vim ? paint(' · vim', { fg: theme.secondary, capability }) : ''
     left = ` ${paint(pathText, { fg: theme.subtle, capability })}${vimPainted}`
   }
 
-  const gap = Math.max(1, width - widthOf(left) - rightW - 1)
-  return [padRight(`${left}${' '.repeat(gap)}${right} `, width)]
+  let activePairs = pairs
+  let renderedRight = activePairs.map(([k, l]) => keyPair(k, l, theme, capability)).join('   ')
+  while (activePairs.length > 1 && widthOf(left) + widthOf(renderedRight) + 2 > width) {
+    activePairs = activePairs.slice(1)
+    renderedRight = activePairs.map(([k, l]) => keyPair(k, l, theme, capability)).join('   ')
+  }
+  const finalRight = widthOf(renderedRight) <= width - 2 ? renderedRight : clip(renderedRight, Math.max(0, width - 2))
+  const finalRightW = widthOf(finalRight)
+  if (widthOf(left) + finalRightW + 2 > width) {
+    left = clip(left, Math.max(0, width - finalRightW - 2))
+  }
+  const gap = Math.max(1, width - widthOf(left) - finalRightW - 1)
+  return [padRight(`${left}${' '.repeat(gap)}${finalRight} `, width)]
 }

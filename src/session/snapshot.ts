@@ -47,7 +47,7 @@ async function ignoredPaths(repo:string,cwd:string,index:string,files:string[]) 
   })
 }
 
-async function walkTree(root: string, dir = root, files: string[] = [], dirs: string[] = [], excludePaths: ReadonlySet<string> = new Set()) {
+async function walkTree(root: string, dir = root, files: string[] = [], dirs: string[] = [], excludePaths: ReadonlySet<string> = new Set(), excludeList: readonly string[] = [...excludePaths]) {
   let entries: any[]
   try { entries = await fs.readdir(dir, { withFileTypes: true }) } catch (error) {
     if ((error as { code?: string }).code === 'ENOENT') return { files, dirs }
@@ -58,10 +58,15 @@ async function walkTree(root: string, dir = root, files: string[] = [], dirs: st
     if (ent.isDirectory() && IGNORED_DIRS.has(ent.name)) continue
     const full = path.join(dir, ent.name)
     const relative = path.relative(root, full).split(path.sep).join('/')
-    if ([...excludePaths].some(excluded => relative === excluded || relative.startsWith(`${excluded}.`) || relative.startsWith(`${excluded}/`))) continue
+    let excluded = false
+    for (let i = 0; i < excludeList.length; i++) {
+      const ex = excludeList[i]!
+      if (relative === ex || relative.startsWith(`${ex}.`) || relative.startsWith(`${ex}/`)) { excluded = true; break }
+    }
+    if (excluded) continue
     if (ent.isDirectory()) {
       dirs.push(relative)
-      await walkTree(root, full, files, dirs, excludePaths)
+      await walkTree(root, full, files, dirs, excludePaths, excludeList)
     } else if (ent.isFile() || ent.isSymbolicLink()) {
       files.push(relative)
     }
@@ -70,11 +75,11 @@ async function walkTree(root: string, dir = root, files: string[] = [], dirs: st
 }
 
 async function walkFiles(root: string, excludePaths: ReadonlySet<string> = new Set()) {
-  return (await walkTree(root, root, [], [], excludePaths)).files
+  return (await walkTree(root, root, [], [], excludePaths, [...excludePaths])).files
 }
 
 async function walkDirs(root: string, excludePaths: ReadonlySet<string> = new Set()) {
-  return (await walkTree(root, root, [], [], excludePaths)).dirs
+  return (await walkTree(root, root, [], [], excludePaths, [...excludePaths])).dirs
 }
 
 function snapshotParentsFirst(target:Set<string>, parent:string) {
@@ -169,6 +174,13 @@ export class SnapshotStore {
           this.initialized = true
           return
         } catch {}
+        try {
+          const lockStat = await fs.stat(lock)
+          if (Date.now() - lockStat.mtimeMs > 30_000) {
+            await fs.rm(lock, { recursive: true, force: true }).catch(() => {})
+            continue
+          }
+        } catch {}
         await new Promise(resolve => setTimeout(resolve, 20))
       }
     }
@@ -217,6 +229,35 @@ export class SnapshotStore {
     }
   }
 
+  private async filterBySizeCap(files: string[]): Promise<string[]> {
+    const rawCap = Number(process.env.TERMAGENT_SNAPSHOT_MAX_FILE_BYTES)
+    const maxBytes = Number.isFinite(rawCap) && rawCap >= 0 ? Math.floor(rawCap) : 2 * 1024 * 1024
+    if (maxBytes === 0) return files
+    const kept: string[] = []
+    for (const file of files) {
+      try {
+        const info = await fs.lstat(path.join(this.options.root, file))
+        if (info.isSymbolicLink() || info.size <= maxBytes) kept.push(file)
+      } catch {
+        // Keep unreadable paths out instead of aborting the whole snapshot.
+      }
+    }
+    return kept
+  }
+
+  private async writeTreeRef(index: string, label: string, persist: boolean): Promise<string> {
+    const tree = await runGit(this.repo, this.options.root, index, ['write-tree'])
+    if (!SNAPSHOT_ID.test(tree)) throw new Error(`Invalid snapshot id returned by git: ${tree}`)
+    if (persist) {
+      // Keep the snapshot tree reachable so an ordinary Git GC can never
+      // silently invalidate a turn boundary.
+      await runGit(this.repo, this.options.root, index, ['update-ref', this.snapshotRef(tree), tree])
+      const metadata = { id: tree, label, ts: Date.now(), root: this.options.root }
+      await fs.writeFile(path.join(this.root, `${tree}.json`), JSON.stringify(metadata) + '\n', 'utf8')
+    }
+    return tree
+  }
+
   async create(label = 'turn', protectFromSnapshot?: string, persist = true) {
     return await this.withLock(async () => {
       await this.initUnlocked()
@@ -231,23 +272,61 @@ export class SnapshotStore {
         // keeps snapshot cleanup safe for unusual filenames.
         const files = await walkFiles(this.options.root, this.excludedPaths)
         const ignored = await ignoredPaths(this.repo, this.options.root, index, files)
-        const allow = files.filter(file => !ignored.has(file))
+        const allow = await this.filterBySizeCap(files.filter(file => !ignored.has(file)))
         if (allow.length) {
           await runGit(this.repo, this.options.root, index, [
             'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', '--',
           ], encodeTopLevelLiteralPaths(allow))
         }
         if (protectFromSnapshot) await this.protectPaths(index, protectFromSnapshot)
-        const tree = await runGit(this.repo, this.options.root, index, ['write-tree'])
-        if (!SNAPSHOT_ID.test(tree)) throw new Error(`Invalid snapshot id returned by git: ${tree}`)
-        if (persist) {
-          // Keep the snapshot tree reachable so an ordinary Git GC can never
-          // silently invalidate a turn boundary.
-          await runGit(this.repo, this.options.root, index, ['update-ref', this.snapshotRef(tree), tree])
-          const metadata = { id: tree, label, ts: Date.now(), root: this.options.root }
-          await fs.writeFile(path.join(this.root, `${tree}.json`), JSON.stringify(metadata) + '\n', 'utf8')
+        return await this.writeTreeRef(index, label, persist)
+      } finally {
+        await fs.rm(index, { force: true })
+      }
+    })
+  }
+
+  /**
+   * Capture after-turn and after-turn-protected snapshots in a single tree walk.
+   * When protectPaths() stages nothing new, both share the exact same tree ID.
+   */
+  async createTurnEndPair(protectFromSnapshot: string): Promise<{ afterSnapshot: string; afterProtectedSnapshot: string }> {
+    return await this.withLock(async () => {
+      await this.initUnlocked()
+      const index = this.tempIndex()
+      try {
+        await runGit(this.repo, this.options.root, index, ['read-tree', '--empty'])
+        const files = await walkFiles(this.options.root, this.excludedPaths)
+        const ignored = await ignoredPaths(this.repo, this.options.root, index, files)
+        const allow = await this.filterBySizeCap(files.filter(file => !ignored.has(file)))
+        if (allow.length) {
+          await runGit(this.repo, this.options.root, index, [
+            'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul', '--',
+          ], encodeTopLevelLiteralPaths(allow))
         }
-        return tree
+        const afterSnapshot = await this.writeTreeRef(index, 'after-turn', true)
+        const beforePaths = await this.treePaths(protectFromSnapshot)
+        let protectedAdded = false
+        if (beforePaths.length) {
+          const stagedOutput = await runGit(this.repo, this.options.root, index, ['ls-files', '-z'])
+          const staged = new Set(stagedOutput ? stagedOutput.split('\0').filter(Boolean) : [])
+          const missing: string[] = []
+          for (const file of beforePaths) {
+            if (staged.has(file)) continue
+            try {
+              const info = await fs.lstat(path.join(this.options.root, file))
+              if (info.isFile() || info.isSymbolicLink()) missing.push(file)
+            } catch {}
+          }
+          if (missing.length) {
+            await runGit(this.repo, this.options.root, index, ['add', '-f', '--', ...missing.map(x => `:(top,literal)${x}`)])
+            protectedAdded = true
+          }
+        }
+        const afterProtectedSnapshot = protectedAdded
+          ? await this.writeTreeRef(index, 'after-turn-protected', true)
+          : afterSnapshot
+        return { afterSnapshot, afterProtectedSnapshot }
       } finally {
         await fs.rm(index, { force: true })
       }

@@ -17,4 +17,4 @@
 ┃ ❯ Ask TermAgent…                      
 ┃ Build  mock            ? Needs answer 
 ────────────────────────────────────────
- • esc interrupt ↑↓ select   ↵ confirm  
+ • esc interrupt  ↑↓ select   ↵ confirm 

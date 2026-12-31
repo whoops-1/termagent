@@ -44,15 +44,22 @@ export async function loadPluginHooks(root:string, manifest:any, pluginId:string
   return out
 }
 
-async function executeOne(spec:PluginHookSpec,ctx:HookContext,gate:PermissionGate,onStatus?: (status:string)=>void):Promise<void>{
-  const command=spec.command.replaceAll('$ARGUMENTS',JSON.stringify(ctx))
+async function executeOne(spec:PluginHookSpec,ctx:HookContext,gate:PermissionGate,onStatus?: (status:string)=>void,onAuthorized?:()=>void):Promise<void>{
+  const serializedCtx=JSON.stringify(ctx)
+  // Never interpolate untrusted context directly into shell syntax.
+  // Hooks referencing $ARGUMENTS receive the exact JSON payload via env var (and stdin).
+  const command=spec.command.includes('$ARGUMENTS')
+    ? spec.command.replaceAll('$ARGUMENTS','"$TERMAGENT_HOOK_ARGUMENTS"')
+    : spec.command
   const tool:ToolDefinition={name:`plugin_hook_${spec.pluginName}_${ctx.event}`,risk:'shell',description:`Plugin hook ${spec.pluginName}:${ctx.event}`,schema:{type:'object'},execute:async()=>({output:''})}
   await gate.check(tool,{event:ctx.event,command},new AbortController().signal)
+  onAuthorized?.()
   if(spec.statusMessage) onStatus?.(spec.statusMessage)
   await new Promise<void>((resolve,reject)=>{
-    const child=spawn('sh',['-c',command],{cwd:spec.pluginRoot,env:sanitizeDaemonChildEnv(process.env,{CLAUDE_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ID:spec.pluginId,TERMAGENT_HOOK_EVENT:ctx.event}),stdio:['pipe','pipe','pipe']})
-    let err=''; child.stderr.on('data',(b:any)=>{err+=b.toString().slice(0,8000)})
-    child.stdin.end(JSON.stringify(ctx)+'\n')
+    const child=spawn('sh',['-c',command],{cwd:spec.pluginRoot,env:sanitizeDaemonChildEnv(process.env,{CLAUDE_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ROOT:spec.pluginRoot,TERMAGENT_PLUGIN_ID:spec.pluginId,TERMAGENT_HOOK_EVENT:ctx.event,TERMAGENT_HOOK_ARGUMENTS:serializedCtx}),stdio:['pipe','pipe','pipe']})
+    let err=''; const MAX_ERR=8000
+    child.stderr.on('data',(b:any)=>{if(err.length>=MAX_ERR)return;const chunk=b.toString();err+=chunk.slice(0,MAX_ERR-err.length)})
+    child.stdin.end(serializedCtx+'\n')
     const timer=setTimeout(()=>{child.kill('SIGTERM');reject(new Error(`plugin hook timed out after ${spec.timeout}s`))},Math.round((spec.timeout||30)*1000))
     child.on('error',(e: Error)=>{clearTimeout(timer);reject(e)})
     child.on('close',(code: number|null)=>{clearTimeout(timer); if(code===0)resolve(); else reject(new Error(`plugin hook exited with ${code}${err?`: ${err.trim()}`:''}`))})
@@ -69,9 +76,9 @@ export class PluginHookManager {
       if(!matches(spec,ctx)) continue
       const key=`${spec.pluginId}:${ctx.event}:${index}`
       if(spec.once && this.onceUsed.has(key)) continue
-      if(spec.once)this.onceUsed.add(key)
-      if(spec.async){void executeOne(spec,ctx,this.gate,this.onStatus).catch(e=>this.onStatus?.(`plugin hook error: ${e instanceof Error?e.message:String(e)}`));continue}
-      await executeOne(spec,ctx,this.gate,this.onStatus)
+      const markOnce=spec.once ? ()=>{this.onceUsed.add(key)} : undefined
+      if(spec.async){void executeOne(spec,ctx,this.gate,this.onStatus,markOnce).catch(e=>this.onStatus?.(`plugin hook error: ${e instanceof Error?e.message:String(e)}`));continue}
+      await executeOne(spec,ctx,this.gate,this.onStatus,markOnce)
     }
   }
 }

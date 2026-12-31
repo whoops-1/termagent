@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { promises as fs, realpathSync } from 'node:fs'
+import path from 'node:path'
 
 export type LineEnding = 'LF' | 'CRLF'
 
@@ -17,6 +18,11 @@ export type TextEncodingInfo = {
 
 const locks = new Map<string, Promise<void>>()
 
+function canonicalLockKey(filePath: string): string {
+  const resolved = path.resolve(filePath)
+  try { return realpathSync(resolved) } catch { return resolved }
+}
+
 /**
  * TermAgent adaptation of TermAgent's FileMutation keyed-mutex + conditional
  * write pattern. The lock is intentionally process-local: it serializes
@@ -24,17 +30,18 @@ const locks = new Map<string, Promise<void>>()
  * external editors or processes on every filesystem supported by Node.
  */
 export async function withFileMutationLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
-  const previous = locks.get(filePath) ?? Promise.resolve()
+  const key = canonicalLockKey(filePath)
+  const previous = locks.get(key) ?? Promise.resolve()
   let release!: () => void
   const current = new Promise<void>(resolve => { release = resolve })
   const queued = previous.then(() => current)
-  locks.set(filePath, queued)
+  locks.set(key, queued)
   await previous
   try {
     return await fn()
   } finally {
     release()
-    if (locks.get(filePath) === queued) locks.delete(filePath)
+    if (locks.get(key) === queued) locks.delete(key)
   }
 }
 

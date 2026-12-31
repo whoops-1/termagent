@@ -140,7 +140,32 @@ export function createAwsCliCredentialsResolver(
 ): (signal?: AbortSignal) => Promise<AwsBedrockCredentials> {
   if (configuration.strategy !== 'aws-cli') throw new Error('Unsupported AWS cloud-identity configuration.')
   const timeoutMs = options.timeoutMs ?? AWS_CLI_TIMEOUT_MS
-  return (signal?: AbortSignal) => readAwsCliCredentials(timeoutMs, signal, options.profile)
+  const SAFETY_MARGIN_MS = 60_000
+  const DEFAULT_TTL_MS = 5 * 60_000
+  let cached: { creds: AwsBedrockCredentials; expiresAtMs: number } | undefined
+  let inflight: Promise<AwsBedrockCredentials> | undefined
+  return async (signal?: AbortSignal) => {
+    if (signal?.aborted) throw abortError(signal)
+    if (cached && Date.now() < cached.expiresAtMs - SAFETY_MARGIN_MS) return cached.creds
+    if (!inflight) {
+      inflight = readAwsCliCredentials(timeoutMs, undefined, options.profile)
+        .then(creds => {
+          const expiresAtMs = Date.now() + DEFAULT_TTL_MS
+          cached = { creds, expiresAtMs }
+          return creds
+        })
+        .finally(() => { inflight = undefined })
+    }
+    if (!signal) return await inflight
+    return await new Promise<AwsBedrockCredentials>((resolve, reject) => {
+      const onAbort = () => reject(abortError(signal))
+      signal.addEventListener('abort', onAbort, { once: true })
+      inflight!.then(
+        creds => { signal.removeEventListener('abort', onAbort); resolve(creds) },
+        err => { signal.removeEventListener('abort', onAbort); reject(err) },
+      )
+    })
+  }
 }
 
 /** List local AWS CLI profile names without resolving credentials or executing profile helpers. */

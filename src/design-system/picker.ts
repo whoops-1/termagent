@@ -134,10 +134,11 @@ export function renderPicker(options: PickerRenderOptions) {
 
   if (!items.length) {
     const empty = paint('No results found', { fg: theme.muted, capability })
+    const inner = Math.max(0, width - 4)
     return options.title
       ? [
-          paint(`╭─ ${clip(options.title, Math.max(8, width - 8))} ${'─'.repeat(Math.max(0, width - widthOf(options.title) - 5))}╮`, { fg: theme.border, capability }),
-          padRight(`${paint('│', { fg: theme.border, capability })} ${empty}`, width - 1),
+          paint(`╭─ ${clip(options.title, Math.max(8, width - 8))} ${'─'.repeat(Math.max(0, width - widthOf(clip(options.title, Math.max(8, width - 8))) - 5))}╮`, { fg: theme.border, capability }),
+          `${paint('│', { fg: theme.border, capability })} ${padRight(clip(empty, inner), inner)} ${paint('│', { fg: theme.border, capability })}`,
           padRight(paint(`╰${'─'.repeat(Math.max(0, width - 2))}╯`, { fg: theme.border, capability }), width),
         ]
       : [padRight(empty, width)]
@@ -152,9 +153,10 @@ export function renderPicker(options: PickerRenderOptions) {
     const titlePart = `─ ${clip(title, Math.max(8, width - 8))} `
     out.push(padRight(`╭${titlePart}${'─'.repeat(Math.max(0, width - widthOf(titlePart) - 2))}╮`, width))
     if (options.query !== undefined) {
+      const inner = Math.max(1, listContentWidth - 2)
       const query = options.query ? `Search: ${options.query}` : 'Type to search'
-      out.push(padRight(`│ ${paint(clip(query, listContentWidth - 3), { fg: theme.muted, capability })}`, width))
-      out.push(padRight(`│ ${paint('─'.repeat(Math.max(1, listContentWidth - 2)), { fg: theme.border, capability })}`, width))
+      out.push(`│ ${padRight(paint(clip(query, inner), { fg: theme.muted, capability }), inner)} │`)
+      out.push(`│ ${paint('─'.repeat(inner), { fg: theme.border, capability })} │`)
     }
   }
 
@@ -244,7 +246,8 @@ export function renderPicker(options: PickerRenderOptions) {
   }
 
   if (frame && options.footer) {
-    out.push(padRight(`│ ${paint(clip(options.footer, listContentWidth - 2), { fg: theme.muted, capability, attrs: { dim: true } })}`, width))
+    const inner = Math.max(1, listContentWidth - 2)
+    out.push(`│ ${padRight(paint(clip(options.footer, inner), { fg: theme.muted, capability, attrs: { dim: true } }), inner)} │`)
   }
   if (frame) out.push(padRight(`╰${'─'.repeat(Math.max(0, width - 2))}╯`, width))
   return out

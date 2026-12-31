@@ -155,18 +155,24 @@ export function renderExplorationHUD(options: {
     return [padRight(paint(raw, { fg: theme.muted, bg: theme.panel, capability }), width)]
   }
 
-  const inner = Math.max(18, width - 6)
+  const inner = Math.max(18, width - 4)
+  const pipe = paint('│', { fg: theme.border, capability })
+  const boxRow = (content: string) => {
+    const body = clip(content, inner)
+    return `${pipe} ${padRight(body, inner)} ${pipe}`
+  }
+  const titleText = ` ${title} `
   const rows: string[] = []
-  rows.push(padRight(`${paint('┌', { fg: theme.border, capability })}${paint(` ${title} `, { fg: theme.primary, capability, attrs: { bold: true } })}${paint('─'.repeat(Math.max(0, width - widthOf(title) - 9)), { fg: theme.border, capability })}${paint('┐', { fg: theme.border, capability })}`, width))
-  rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${paint(clip(model.subject, inner), { fg: theme.text, capability, attrs: { bold: true } })}`, width))
-  if (model.percent !== undefined) rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${bar(model.percent, Math.max(10, inner - 8), theme, capability)} ${paint(`${model.percent}%`, { fg: theme.text, capability, attrs: { bold: true } })}`, width))
-  if (model.coveredLabel) rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${paint('✓', { fg: theme.success, capability })} ${clip(model.coveredLabel, inner - 3)}`, width))
-  if (model.remainingLabel) rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${paint('•', { fg: theme.warning, capability })} ${clip(model.remainingLabel, inner - 3)}`, width))
-  if (model.discoveryLabel) rows.push(padRight(`${paint('│', { fg: theme.border, capability })}`, width))
-  if (model.discoveryLabel) rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${paint('Last discovery', { fg: theme.muted, capability, attrs: { bold: true } })}`, width))
-  if (model.discoveryLabel) rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${clip(model.discoveryLabel, inner)}`, width))
-  if (model.verificationLabel) rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${paint('✓', { fg: theme.success, capability })} ${clip(model.verificationLabel, inner - 3)}`, width))
-  rows.push(padRight(`${paint('│', { fg: theme.border, capability })} ${paint(`${model.counts.files} files · ${model.counts.ranges} ranges · ${model.counts.searches} discoveries · ${model.counts.symbols} symbols`, { fg: theme.muted, capability })}`, width))
-  rows.push(padRight(`${paint('└', { fg: theme.border, capability })}${paint('─'.repeat(Math.max(0, width - 2)), { fg: theme.border, capability })}${paint('┘', { fg: theme.border, capability })}`, width))
+  rows.push(`${paint('┌', { fg: theme.border, capability })}${paint(titleText, { fg: theme.primary, capability, attrs: { bold: true } })}${paint('─'.repeat(Math.max(0, width - widthOf(titleText) - 2)), { fg: theme.border, capability })}${paint('┐', { fg: theme.border, capability })}`)
+  rows.push(boxRow(paint(clip(model.subject, inner), { fg: theme.text, capability, attrs: { bold: true } })))
+  if (model.percent !== undefined) rows.push(boxRow(`${bar(model.percent, Math.max(10, inner - 8), theme, capability)} ${paint(`${model.percent}%`, { fg: theme.text, capability, attrs: { bold: true } })}`))
+  if (model.coveredLabel) rows.push(boxRow(`${paint('✓', { fg: theme.success, capability })} ${clip(model.coveredLabel, Math.max(4, inner - 2))}`))
+  if (model.remainingLabel) rows.push(boxRow(`${paint('•', { fg: theme.warning, capability })} ${clip(model.remainingLabel, Math.max(4, inner - 2))}`))
+  if (model.discoveryLabel) rows.push(boxRow(''))
+  if (model.discoveryLabel) rows.push(boxRow(paint('Last discovery', { fg: theme.muted, capability, attrs: { bold: true } })))
+  if (model.discoveryLabel) rows.push(boxRow(clip(model.discoveryLabel, inner)))
+  if (model.verificationLabel) rows.push(boxRow(`${paint('✓', { fg: theme.success, capability })} ${clip(model.verificationLabel, Math.max(4, inner - 2))}`))
+  rows.push(boxRow(paint(`${model.counts.files} files · ${model.counts.ranges} ranges · ${model.counts.searches} discoveries · ${model.counts.symbols} symbols`, { fg: theme.muted, capability })))
+  rows.push(`${paint('└', { fg: theme.border, capability })}${paint('─'.repeat(Math.max(0, width - 2)), { fg: theme.border, capability })}${paint('┘', { fg: theme.border, capability })}`)
   return rows
 }

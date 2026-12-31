@@ -18,8 +18,8 @@ function firstSubcommand(args:string[]){
   for(let i=0;i<args.length;i++){
     const value=args[i]!
     if(value==='--') return {subcommand:'',index:i}
-    if(value==='-C'||value==='--git-dir'||value==='--work-tree'||value==='--namespace'||value==='--exec-path') { i++; continue }
-    if(value==='-c'||value.startsWith('--git-dir=')||value.startsWith('--work-tree=')||value.startsWith('--namespace=')||value.startsWith('--exec-path=')) continue
+    if(value==='-C'||value==='-c'||value==='--git-dir'||value==='--work-tree'||value==='--namespace'||value==='--exec-path') { i++; continue }
+    if(value.startsWith('--git-dir=')||value.startsWith('--work-tree=')||value.startsWith('--namespace=')||value.startsWith('--exec-path=')) continue
     if(value.startsWith('-')) continue
     return {subcommand:value.toLowerCase(),index:i}
   }
@@ -29,17 +29,20 @@ function firstSubcommand(args:string[]){
 export function analyzeGitArgs(input:unknown):GitAnalysis {
   const args=Array.isArray(input)?input.map(String):[]
   const {subcommand,index}=firstSubcommand(args)
+  const prefix=args.slice(0,index)
+  const hasInlineConfig=prefix.some(x=>x==='-c'||x.startsWith('--config-env='))
   const rest=args.slice(index+1)
   const forced=/^(push|fetch)$/.test(subcommand) && rest.some(x=>x==='-f'||x==='--force'||x==='--force-with-lease'||x.startsWith('--force-with-lease='))
   const destructive=
     subcommand==='reset' ||
     subcommand==='clean' ||
-    (subcommand==='push' && forced) ||
+    (subcommand==='push' && (forced || rest.some(x=>x==='--delete'||x==='-d'))) ||
     (subcommand==='branch' && rest.some(x=>x==='-D'||x==='--delete-force')) ||
+    (subcommand==='stash' && rest.some(x=>x==='drop'||x==='clear')) ||
     (subcommand==='checkout' && rest.includes('--')) ||
     (subcommand==='restore' && (rest.includes('--source') || rest.includes('--staged') || rest.includes('--worktree') || rest.includes('.'))) ||
-    (subcommand==='rebase' && rest.includes('--onto'))
-  const sensitive=SENSITIVE_COMMANDS.has(subcommand) || (subcommand==='remote' && rest.some(x=>x==='-v'))
+    subcommand==='rebase'
+  const sensitive=hasInlineConfig || SENSITIVE_COMMANDS.has(subcommand) || (subcommand==='remote' && rest.some(x=>x==='-v'))
   const risk:GitRisk=destructive?'destructive':sensitive?'sensitive':MUTATING_COMMANDS.has(subcommand)?'mutation':READ_COMMANDS.has(subcommand)||!subcommand?'read-only':'mutation'
   const separator=rest.indexOf('--')
   const affectedPaths=separator>=0 ? rest.slice(separator+1).filter(x=>!x.startsWith('-')) : []

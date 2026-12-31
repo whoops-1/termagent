@@ -372,6 +372,8 @@ export class TerminalUI {
   private promptFocused = false
   private renderQueued = false
   private renderTimer: ReturnType<typeof setTimeout> | undefined
+  private startupTimer: ReturnType<typeof setTimeout> | undefined
+  private lastRenderAt = 0
   private reasoningRenderTimer: ReturnType<typeof setTimeout> | undefined
   private lastReasoningRenderAt = 0
   private previousFrame: string[] = []
@@ -453,7 +455,7 @@ export class TerminalUI {
     this.completionFlashUntil = 0
     this.ensureMotionTimer()
     this.render()
-    setTimeout(() => this.scheduleRender(), 950)
+    this.startupTimer = setTimeout(() => { this.startupTimer = undefined; this.scheduleRender() }, 950)
   }
 
   leave(sessionId?: string) {
@@ -465,12 +467,31 @@ export class TerminalUI {
     this.closeInspector(false)
     this.endAgentTurn()
     this.output.off?.('resize', this.onResize)
+    if (this.startupTimer) clearTimeout(this.startupTimer)
     if (this.renderTimer) clearTimeout(this.renderTimer)
+    if (this.reasoningRenderTimer) clearTimeout(this.reasoningRenderTimer)
+    if (this.turnEscapeTimer) clearTimeout(this.turnEscapeTimer)
+    if (this.questionEscapeTimer) clearTimeout(this.questionEscapeTimer)
+    if (this.permissionEscapeTimer) clearTimeout(this.permissionEscapeTimer)
+    if (this.providerManagerEscapeTimer) clearTimeout(this.providerManagerEscapeTimer)
+    if (this.pluginManagerEscapeTimer) clearTimeout(this.pluginManagerEscapeTimer)
+    if (this.modelPickerEscapeTimer) clearTimeout(this.modelPickerEscapeTimer)
+    if (this.inspectorEscapeTimer) clearTimeout(this.inspectorEscapeTimer)
     if (this.activityTimer) clearInterval(this.activityTimer)
     if (this.motionTimer) clearInterval(this.motionTimer)
+    this.startupTimer = undefined
+    this.renderTimer = undefined
+    this.reasoningRenderTimer = undefined
+    this.turnEscapeTimer = undefined
+    this.questionEscapeTimer = undefined
+    this.permissionEscapeTimer = undefined
+    this.providerManagerEscapeTimer = undefined
+    this.pluginManagerEscapeTimer = undefined
+    this.modelPickerEscapeTimer = undefined
+    this.inspectorEscapeTimer = undefined
     this.activityTimer = undefined
     this.motionTimer = undefined
-    this.output.write(`${CSI}0 q${CSI}?25h${CSI}?7l${CSI}?1000l${CSI}?1006l${CSI}?1049l`)
+    this.output.write(`${CSI}0 q${CSI}?25h${CSI}?7h${CSI}?1000l${CSI}?1006l${CSI}?1049l`)
     this.active = false
     this.previousFrame = []
     if (sessionId) {
@@ -2433,7 +2454,7 @@ export class TerminalUI {
     while (rows.length < height) rows.push('')
     const fittedRows = rows.map((row) => padRow(clip(row || '', width), width))
 
-    let out = ''
+    let out = `${CSI}?2026h`
     if (sizeChanged) {
       out += `${CSI}?25l${CSI}?7l${CSI}H${CSI}2J`
       this.previousFrame = []
@@ -2441,13 +2462,19 @@ export class TerminalUI {
       out += `${CSI}?25l${CSI}?7l`
     }
 
+    let wroteRows = false
     for (let i = 0; i < fittedRows.length; i++) {
       const next = fittedRows[i]!
       if (!sizeChanged && this.previousFrame[i] === next) continue
       out += `${CSI}${i + 1};1H${CSI}2K${next}${RESET}`
+      wroteRows = true
     }
 
-    this.output.write(out)
+    if (sizeChanged || wroteRows) {
+      out += `${CSI}?2026l`
+      this.output.write(out)
+    }
+    this.lastRenderAt = Date.now()
     this.previousFrame = fittedRows
   }
 
@@ -2543,8 +2570,8 @@ export class TerminalUI {
 
   private renderInspectorScreen(width: number, height: number) {
     const inspector = this.inspector!
-    const dialogMaxWidth = Math.min(96, Math.max(44, width - 2))
-    const dialogInnerWidth = Math.max(24, dialogMaxWidth - 4)
+    const dialogMaxWidth = Math.max(24, Math.min(96, width))
+    const dialogInnerWidth = Math.max(20, dialogMaxWidth - 4)
     const contentHeight = Math.max(4, height - 7)
     const content: string[] = inspector.kind === 'reasoning'
       ? this.reasoningInspectorLines(dialogInnerWidth, contentHeight, inspector)
@@ -2570,8 +2597,8 @@ export class TerminalUI {
 
   private renderPluginManagerScreen(width: number, height: number) {
     const manager = this.pluginManager!
-    const dialogMaxWidth = Math.min(96, Math.max(44, width - 2))
-    const innerWidth = Math.max(36, dialogMaxWidth - 4)
+    const dialogMaxWidth = Math.max(24, Math.min(96, width))
+    const innerWidth = Math.max(20, dialogMaxWidth - 4)
     const innerHeight = Math.max(8, height - 7)
     const content = manager.renderDialogContent(innerWidth, innerHeight)
     return renderDialogFrame({
@@ -3036,7 +3063,9 @@ export class TerminalUI {
   private scheduleRender() {
     if (!this.active || this.renderQueued) return
     this.renderQueued = true
-    this.renderTimer = setTimeout(() => this.render(), 0)
+    const elapsed = Date.now() - this.lastRenderAt
+    const delay = this.turnActive && elapsed < 16 ? 16 - elapsed : 0
+    this.renderTimer = setTimeout(() => this.render(), delay)
   }
 
   private onResize = () => {
@@ -3332,10 +3361,20 @@ export class TerminalUI {
       const label = `[${option[0]}] ${option[1]}`
       return i === selected ? `${GREEN}›${RESET} ${BOLD}${label}${RESET}` : `  ${label}`
     })
+    const optionBudget = Math.max(18, width - 8)
     const optionLine = compact
       ? optionCells.join('  ')
       : optionCells.map((item, i) => i === selected ? `${paintOptionBackground(item, this.theme, this.colorCapability)}` : item).join('   ')
-    content.push(clip(optionLine, Math.max(18, width - 8)))
+    if (widthOf(optionLine) <= optionBudget) {
+      content.push(optionLine)
+    } else {
+      for (let i = 0; i < optionCells.length; i++) {
+        const cell = i === selected && !compact
+          ? paintOptionBackground(optionCells[i]!, this.theme, this.colorCapability)
+          : optionCells[i]!
+        content.push(clip(cell, optionBudget))
+      }
+    }
     return renderDockFrame({
       width,
       title: `Permission required · ${tool}`,

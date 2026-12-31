@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import type { SessionStore, SessionEvent } from './store.js'
 
 export type PromptQueueStatus = 'queued' | 'executing' | 'completed' | 'cancelled' | 'failed'
+export type PromptDeliveryMode = 'queue' | 'steer'
 
 export type QueuedPrompt = {
   id: string
@@ -11,6 +12,7 @@ export type QueuedPrompt = {
   updatedAt: number
   position: number
   status: PromptQueueStatus
+  mode?: PromptDeliveryMode
   sourceClient: string
   metadata?: Record<string, unknown>
   error?: string
@@ -31,6 +33,12 @@ function normalizeContent(value: unknown) {
   return typeof value === 'string' ? value.trimEnd() : ''
 }
 
+function normalizeMode(value: unknown): PromptDeliveryMode | undefined {
+  if (value === 'steer') return 'steer'
+  if (value === 'queue') return 'queue'
+  return undefined
+}
+
 function normalizeItem(event: SessionEvent, previous?: QueuedPrompt): QueuedPrompt | undefined {
   const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
   const id = typeof data.id === 'string' ? data.id : ''
@@ -38,6 +46,7 @@ function normalizeItem(event: SessionEvent, previous?: QueuedPrompt): QueuedProm
   const status = typeof data.status === 'string' && ['queued', 'executing', 'completed', 'cancelled', 'failed'].includes(data.status)
     ? data.status as PromptQueueStatus
     : previous?.status ?? 'queued'
+  const mode = normalizeMode(data.mode) ?? previous?.mode
   const content = normalizeContent(data.content ?? previous?.content)
   if (!content && !previous) return undefined
   return {
@@ -48,6 +57,7 @@ function normalizeItem(event: SessionEvent, previous?: QueuedPrompt): QueuedProm
     updatedAt: Number(data.updatedAt ?? event.ts),
     position: Number.isSafeInteger(Number(data.position)) ? Math.max(0, Number(data.position)) : previous?.position ?? 0,
     status,
+    ...(mode ? { mode } : {}),
     sourceClient: typeof data.sourceClient === 'string' ? data.sourceClient : previous?.sourceClient ?? 'terminal',
     ...(data.metadata && typeof data.metadata === 'object' && !Array.isArray(data.metadata)
       ? { metadata: structuredClone(data.metadata) as Record<string, unknown> }
@@ -94,9 +104,10 @@ export class SessionPromptQueue {
     })
   }
 
-  async enqueue(sessionId: string, content: string, options: { sourceClient?: string; metadata?: Record<string, unknown> } = {}) {
+  async enqueue(sessionId: string, content: string, options: { sourceClient?: string; metadata?: Record<string, unknown>; mode?: PromptDeliveryMode } = {}) {
     const normalized = normalizeContent(content)
     if (!normalized) throw new Error('Queued prompt cannot be empty')
+    const mode = normalizeMode(options.mode)
     return await this.store.withSessionMutation(sessionId, async () => {
       const items = await this.current(sessionId)
       const now = Date.now()
@@ -109,6 +120,7 @@ export class SessionPromptQueue {
         updatedAt: now,
         position: nextPosition,
         status: 'queued',
+        ...(mode ? { mode } : {}),
         sourceClient: options.sourceClient ?? 'terminal',
         ...(options.metadata ? { metadata: structuredClone(options.metadata) } : {}),
       }
@@ -189,13 +201,37 @@ export class SessionPromptQueue {
     })
   }
 
-  async claimNext(sessionId: string) {
+  async claimNext(sessionId: string, options: { includeSteer?: boolean } = {}) {
+    const includeSteer = options.includeSteer ?? true
     return await this.store.withSessionMutation(sessionId, async () => {
-      const item = (await this.current(sessionId)).find(value => value.status === 'queued')
+      const item = (await this.current(sessionId)).find(value =>
+        value.status === 'queued' && (includeSteer || (value.mode ?? 'queue') !== 'steer'))
       if (!item) return undefined
       const next = { ...item, status: 'executing' as const, startedAt: Date.now() }
       await this.append(sessionId, 'started', next)
       return next
+    })
+  }
+
+  /**
+   * Atomically claim and complete queued mid-turn steering prompts so they can
+   * be injected at a safe round boundary without starting a separate turn.
+   */
+  async consumePendingSteer(sessionId: string): Promise<QueuedPrompt[]> {
+    return await this.store.withSessionMutation(sessionId, async () => {
+      const pending = (await this.current(sessionId)).filter(value =>
+        value.status === 'queued' && value.mode === 'steer')
+      if (!pending.length) return []
+      const now = Date.now()
+      const consumed: QueuedPrompt[] = []
+      for (const item of pending) {
+        const started = { ...item, status: 'executing' as const, startedAt: now }
+        await this.append(sessionId, 'started', started)
+        const done = { ...started, status: 'completed' as const, completedAt: now }
+        await this.append(sessionId, 'completed', done)
+        consumed.push(done)
+      }
+      return consumed
     })
   }
 

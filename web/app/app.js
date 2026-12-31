@@ -1113,7 +1113,7 @@ function renderLiveTranscript() {
 const liveTranscriptScheduler = createFrameScheduler(renderLiveTranscript,
   callback => requestAnimationFrame(callback),
   handle => cancelAnimationFrame(handle),
-  { minIntervalMs: 16, now: () => performance.now() });
+  { minIntervalMs: 16, now: () => performance.now(), setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: id => clearTimeout(id) });
 
 const inspectorScheduler = createFrameScheduler(() => {
   renderActivity();
@@ -1121,7 +1121,7 @@ const inspectorScheduler = createFrameScheduler(() => {
 },
   callback => requestAnimationFrame(callback),
   handle => cancelAnimationFrame(handle),
-  { minIntervalMs: 80, now: () => performance.now() });
+  { minIntervalMs: 80, now: () => performance.now(), setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: id => clearTimeout(id) });
 
 
 function renderMessageAttachments(message) {

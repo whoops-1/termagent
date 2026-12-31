@@ -1,6 +1,6 @@
 declare const process: any
 declare const Buffer: any
-declare module 'node:fs' { export const promises: any; export const createReadStream: any; export const readFileSync: any; export const closeSync: any }
+declare module 'node:fs' { export const promises: any; export const createReadStream: any; export const readFileSync: any; export const realpathSync: any; export const closeSync: any }
 declare module 'node:fs/promises' { export const readFile: any; export const stat: any; export const lstat: any }
 declare module 'node:path' { const path: any; export default path; export = path }
 declare module 'node:crypto' { const crypto: any; export default crypto }

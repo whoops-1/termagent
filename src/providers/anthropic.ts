@@ -50,6 +50,7 @@ export class AnthropicProvider implements ProviderAdapter {
       ;(body as Record<string, unknown>).anthropic_version = 'vertex-2023-10-16'
       url = `${root}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}${googleVertexAnthropicModelPath('count-tokens', 'rawPredict')}`
       headers = { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01', 'x-goog-user-project': project }
+      applySafeCustomHeaders(headers, this.cfg.headers)
     }
 
     let response: Response
@@ -131,7 +132,7 @@ export class AnthropicProvider implements ProviderAdapter {
         const index=Number.isInteger(e.index)?e.index:0
         if(e.delta?.type==='text_delta'&&e.delta.text)yield {type:'text',delta:e.delta.text}
         if(e.delta?.type==='thinking_delta'&&e.delta.thinking)yield {type:'reasoning',delta:e.delta.thinking,blockIndex:index,...(reasoningSignatures.has(index)?{signature:reasoningSignatures.get(index)}:{})}
-        if(e.delta?.type==='signature_delta'&&typeof e.delta.signature==='string'&&e.delta.signature){reasoningSignatures.set(index,e.delta.signature);yield {type:'reasoning',delta:'',blockIndex:index,signature:e.delta.signature}}
+        if(e.delta?.type==='signature_delta'&&typeof e.delta.signature==='string'&&e.delta.signature){const nextSig=(reasoningSignatures.get(index)||'')+e.delta.signature;reasoningSignatures.set(index,nextSig);yield {type:'reasoning',delta:'',blockIndex:index,signature:nextSig}}
         if(e.delta?.type==='input_json_delta'&&calls.has(index)){calls.get(index)!.args+=e.delta.partial_json||''}
       }
       else if(e.type==='message_delta'){
@@ -150,9 +151,9 @@ export class AnthropicProvider implements ProviderAdapter {
 }
 
 export function buildAnthropicRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
-  const systemMessage = messages.find(message => message.role === 'system')
-  if (systemMessage?.images?.length || systemMessage?.documents?.length) throw new Error('Anthropic Messages system prompts support text only; move attachments to a user message.')
-  const system = systemMessage?.content || ''
+  const systemMessages = messages.filter(message => message.role === 'system')
+  if (systemMessages.some(message => message.images?.length || message.documents?.length)) throw new Error('Anthropic Messages system prompts support text only; move attachments to a user message.')
+  const system = systemMessages.map(message => message.content || '').filter(Boolean).join('\n\n')
   const lowerImage = (image: NonNullable<ChatMessage['images']>[number]) => ({
     type: 'image',
     source: { type: 'base64', media_type: image.mediaType, data: image.data },

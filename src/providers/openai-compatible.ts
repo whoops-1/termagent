@@ -116,7 +116,7 @@ export class OpenAICompatibleProvider implements ProviderAdapter {
     // OpenAI-compatible gateways may send a final usage-only chunk after the
     // choice finish_reason. The [DONE] frame, not finish_reason, terminates the
     // HTTP stream and commits the normalized terminal event.
-    if (!signal.aborted) throw new Error(`OpenAI-compatible stream ended before [DONE] (finish reason: ${finishReason})`)
+    if (!signal.aborted) throw new ProviderStreamError('openai-compatible', 'incomplete_stream', `OpenAI-compatible stream ended before [DONE] (finish reason: ${finishReason})`)
   }
 }
 
@@ -203,7 +203,13 @@ export function buildOpenAICompatibleRequest(
 function lowerOpenAICompatibleMessages(messages: ChatMessage[]): Array<Record<string, unknown>> {
   return messages.map(message => {
     const hasMedia = Boolean(message.images?.length || message.documents?.length)
-    if (!hasMedia) return { ...message }
+    if (!hasMedia) {
+      const wire: Record<string, unknown> = { role: message.role, content: message.content ?? '' }
+      if (message.tool_calls?.length) wire.tool_calls = message.tool_calls
+      if (message.tool_call_id) wire.tool_call_id = message.tool_call_id
+      if ((message as { name?: string }).name) wire.name = (message as { name?: string }).name
+      return wire
+    }
     if (message.role !== 'user') {
       throw new Error(`OpenAI Chat Completions cannot lower attachments on ${message.role} messages. Attach media to a user message instead.`)
     }

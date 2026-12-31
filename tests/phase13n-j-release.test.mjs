@@ -8,6 +8,8 @@ import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
 const root = path.resolve('.')
+const pkgVersion = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')).version
+const pkgVersionRe = pkgVersion.replace(/\./g, '\\.')
 
 function temp(prefix) { return mkdtemp(path.join(os.tmpdir(), prefix)) }
 
@@ -40,11 +42,11 @@ test('release builder creates target bundle and checksum manifest', async () => 
   const out = await temp('termagent-release-')
   try {
     await runRelease(['android-armv7', 'linux-x64'], { TERMAGENT_RELEASE_DIR: out })
-    const archive = path.join(out, 'termagent-1.18.0-android-armv7.tar.gz')
+    const archive = path.join(out, `termagent-${pkgVersion}-android-armv7.tar.gz`)
     assert.ok((await stat(archive)).size > 0)
     const sums = await readFile(path.join(out, 'SHA256SUMS'), 'utf8')
-    assert.match(sums, /termagent-1\.18\.0-android-armv7\.tar\.gz/)
-    assert.match(sums, /termagent-1\.18\.0-linux-x64\.tar\.gz/)
+    assert.match(sums, new RegExp(`termagent-${pkgVersionRe}-android-armv7\\.tar\\.gz`))
+    assert.match(sums, new RegExp(`termagent-${pkgVersionRe}-linux-x64\\.tar\\.gz`))
     const manifest = JSON.parse(await readFile(path.join(out, 'release-manifest.json'), 'utf8'))
     assert.deepEqual(Object.keys(manifest.targets), ['android-armv7', 'linux-x64'])
     assert.equal(manifest.artifacts.length, 2)
@@ -59,7 +61,7 @@ test('release bundle contains no node_modules and has the production entrypoint'
   const extract = await temp('termagent-release-extract-')
   try {
     await runRelease(['android-armv7'], { TERMAGENT_RELEASE_DIR: out })
-    const archive = path.join(out, 'termagent-1.18.0-android-armv7.tar.gz')
+    const archive = path.join(out, `termagent-${pkgVersion}-android-armv7.tar.gz`)
     await exec('tar', ['-xzf', archive, '-C', extract])
     assert.ok((await stat(path.join(extract, 'dist/index.js'))).size > 0)
     assert.ok((await stat(path.join(extract, 'TARGET-INFO.json'))).size > 0)
@@ -79,8 +81,8 @@ test('release archives are byte-stable across repeated builds', async () => {
   try {
     await runRelease(['linux-x64'], { TERMAGENT_RELEASE_DIR: first })
     await runRelease(['linux-x64'], { TERMAGENT_RELEASE_DIR: second })
-    const a = await readFile(path.join(first, 'termagent-1.18.0-linux-x64.tar.gz'))
-    const b = await readFile(path.join(second, 'termagent-1.18.0-linux-x64.tar.gz'))
+    const a = await readFile(path.join(first, `termagent-${pkgVersion}-linux-x64.tar.gz`))
+    const b = await readFile(path.join(second, `termagent-${pkgVersion}-linux-x64.tar.gz`))
     assert.deepEqual(a, b)
   } finally {
     await rm(first, { recursive: true, force: true })
@@ -96,14 +98,14 @@ test('installer selects the Android ARMv7 bundle when the target is forced', asy
       cwd: root,
       env: {
         ...process.env,
-        TERMAGENT_VERSION: '1.18.0',
+        TERMAGENT_VERSION: pkgVersion,
         TERMAGENT_RELEASE_BASE_URL: `file://${release}/`,
         TERMAGENT_TARGET: 'android-armv7',
         PREFIX: prefix,
       },
       maxBuffer: 1024 * 1024,
     })
-    assert.match(result.stdout, /1\.18\.0/)
+    assert.match(result.stdout, new RegExp(pkgVersionRe))
     const installed = await readFile(path.join(prefix, 'lib', 'termagent', 'TARGET-INFO.json'), 'utf8')
     assert.match(installed, /"id": "android-armv7"/)
   } finally {
@@ -121,7 +123,7 @@ test('installer accepts a local verified prebuilt bundle', async () => {
       cwd: root,
       env: {
         ...process.env,
-        TERMAGENT_VERSION: '1.18.0',
+        TERMAGENT_VERSION: pkgVersion,
         TERMAGENT_RELEASE_BASE_URL: `file://${release}/`,
         TERMAGENT_TARGET: 'linux-x64',
         PREFIX: prefix,

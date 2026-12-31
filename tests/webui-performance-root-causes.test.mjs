@@ -55,7 +55,8 @@ test('SessionEventBus: live token deltas wake subscriber without marking durable
 test('HTTP SSE streamSessionEvents gates replay() on durableDirty or poll interval', () => {
   const httpSrc = readFileSync(resolve(root, 'src/server/http.ts'), 'utf8')
   assert.match(httpSrc, /const durableDirty = subscription\?\.consumeDurableDirty\(\) \?\? true/)
-  assert.match(httpSrc, /if \(durableDirty \|\| buffered\.events\.length === 0 \|\| now - lastReplayAt >= SSE_DURABLE_POLL_MS\)/)
+  assert.match(httpSrc, /if \(durableDirty\) \{[\s\S]*?await replay\(\)/)
+  assert.match(httpSrc, /else if \(buffered\.events\.length === 0 \|\| now - lastReplayAt >= SSE_DURABLE_POLL_MS\) \{[\s\S]*?observedSequence !== cursor[\s\S]*?await replay\(\)/)
 })
 
 test('Web UI app.js avoids mid-stream HTTP/git-diff storms and full DOM nukes', () => {

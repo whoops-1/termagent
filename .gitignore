@@ -3,4 +3,4 @@ dist/
 .termagent/
 .env
 *.log
-release/
+/release/

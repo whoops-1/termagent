@@ -106,7 +106,8 @@ function inlineSegments(input: string, theme: Theme): Segment[] {
   }
 
   // Scan left-to-right so formatting does not cascade through already parsed text.
-  const re = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*]+\*|_[^_]+_|\[[^\]]+\]\([^\)]+\))/g
+  // Require non-word boundaries around single underscores so snake_case stays literal.
+  const re = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*]+\*|(?<![A-Za-z0-9_])_[^_\s](?:[^_]*[^_\s])?_(?![A-Za-z0-9_])|\[[^\]]+\]\([^)]+\))/g
   for (const match of input.matchAll(re)) {
     const start = match.index ?? 0
     if (start > cursor) push(input.slice(cursor, start))
@@ -397,15 +398,21 @@ function tableCards(table: TableModel, options: MarkdownOptions) {
       const rawLabel = table.header[column]!.source || `Column ${column + 1}`
       const maxLabelWidth = Math.max(6, Math.min(18, Math.floor(inner * 0.4)))
       const labelLines = splitPlainByWidth(rawLabel, maxLabelWidth)
-      const labelWidth = Math.min(maxLabelWidth, widthOf(labelLines[0] ?? rawLabel))
+      const labelWidth = Math.min(maxLabelWidth, Math.max(...labelLines.map(line => widthOf(line)), 1))
       const valueWidth = Math.max(6, inner - labelWidth - 2)
       const valueLines = wrapTableCell(row[column]!, valueWidth, options.capability)
-      const labelPrefix = paint(`${labelLines[0] ?? rawLabel}:`, { fg: options.theme.markdownHeading, capability: options.capability, attrs: { bold: true } })
-      for (let lineIndex = 0; lineIndex < Math.max(1, valueLines.length); lineIndex++) {
-        const prefix = lineIndex === 0 ? `${labelPrefix} ` : ' '.repeat(labelWidth + 2)
+      const totalRows = Math.max(1, valueLines.length, labelLines.length)
+      for (let lineIndex = 0; lineIndex < totalRows; lineIndex++) {
+        const rawLabelLine = labelLines[lineIndex]
+        let prefix = ' '.repeat(labelWidth + 2)
+        if (rawLabelLine !== undefined) {
+          const isLastLabel = lineIndex === labelLines.length - 1
+          const text = isLastLabel ? `${rawLabelLine}:` : rawLabelLine
+          const labelPad = ' '.repeat(Math.max(0, labelWidth + 1 - widthOf(text)))
+          prefix = `${paint(text, { fg: options.theme.markdownHeading, capability: options.capability, attrs: { bold: true } })}${labelPad} `
+        }
         const val = valueLines[lineIndex] ?? ''
-        const linePlainW = (lineIndex === 0 ? labelWidth + 2 : labelWidth + 2) + widthOf(val)
-        const padLen = Math.max(0, inner - linePlainW)
+        const padLen = Math.max(0, inner - (labelWidth + 2) - widthOf(val))
         out.push(`${borderPipe} ${prefix}${val}${' '.repeat(padLen)} ${borderPipe}`)
       }
     }
@@ -500,9 +507,11 @@ export function renderMarkdown(text: string, options: MarkdownOptions): string[]
     const ordered = line.match(orderedRe)
     if (ordered) {
       const indent = ordered[1] ?? ''
-      const prefixWidth = widthOf(indent) + widthOf(`${ordered[2]}. `)
+      const marker = `${ordered[2]}.`
+      const prefixWidth = widthOf(indent) + widthOf(`${marker} `)
+      const contPad = ' '.repeat(Math.max(1, widthOf(marker)))
       const rows = renderPlainParagraph(ordered[3]!, { ...options, width: Math.max(8, options.width - prefixWidth) })
-      rows.forEach((value, index) => out.push(`${indent}${paint(index === 0 ? `${ordered[2]}.` : ' ', { fg: options.theme.markdownHeading, capability: options.capability })} ${value}`))
+      rows.forEach((value, index) => out.push(`${indent}${paint(index === 0 ? marker : contPad, { fg: options.theme.markdownHeading, capability: options.capability })} ${value}`))
       i++
       continue
     }

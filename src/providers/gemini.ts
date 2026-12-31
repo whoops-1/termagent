@@ -66,6 +66,7 @@ export class GeminiProvider implements ProviderAdapter {
       const token = await this.cfg.resolveAuthToken!(signal)
       url = `${root}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}${googleVertexGeminiModelPath(this.cfg.model, 'countTokens')}`
       headers = { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-goog-user-project': project }
+      applySafeCustomHeaders(headers, this.cfg.headers)
     }
     let response: Response
     try {
@@ -154,8 +155,10 @@ export class GeminiProvider implements ProviderAdapter {
 
 export function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[], tools: ReturnType<ToolRegistry['schemas']>): Record<string, any> {
   const isVertex = cfg.descriptorId === 'google-vertex-gemini'
-  const systemMessage = messages.find(item => item.role === 'system')
-  if (systemMessage?.images?.length || systemMessage?.documents?.length) throw new Error('Gemini system instructions support text only; move attachments to a user message.')
+  const systemMessages = messages.filter(item => item.role === 'system')
+  if (systemMessages.some(item => item.images?.length || item.documents?.length)) throw new Error('Gemini system instructions support text only; move attachments to a user message.')
+  const systemContent = systemMessages.map(item => item.content || '').filter(Boolean).join('\n\n')
+  const systemMessage = systemContent ? { role: 'system' as const, content: systemContent } : undefined
   const contents: any[] = []
   const legacyToolMedia = /gemini-2[.-]5(?:[.-]|$)/i.test(cfg.model)
   let pendingToolMedia: any[] | undefined
@@ -250,7 +253,7 @@ export function buildGeminiRequest(cfg: ProviderConfig, messages: ChatMessage[],
   }
 
   const body: Record<string, any> = { contents, generationConfig }
-  const system = messages.find(message => message.role === 'system')?.content
+  const system = systemMessage?.content
   if (system) body.systemInstruction = { parts: [{ text: system }] }
   if (cfg.cache?.cachedContent) {
     body.cachedContent = validateGeminiCachedContent(cfg.cache.cachedContent)

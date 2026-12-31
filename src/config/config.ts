@@ -124,14 +124,58 @@ async function migrateLegacyProviderKeys(filePath:string|undefined,file:Partial<
 }
 
 export async function loadConfig(cwd:string):Promise<Config>{
- const defaults=environmentDefaults(); const globalConfig=path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || cwd }),'config.json'); const candidates=[path.join(cwd,'.termagent','config.json'),globalConfig];let file:Partial<Config>={};let sourcePath:string|undefined
- for(const p of candidates)if(await exists(p)){try{file=JSON.parse(await fs.readFile(p,'utf8'));sourcePath=p}catch(e){throw new Error(`Invalid config: ${p}: ${(e as Error).message}`)}break}
- await migrateLegacyProviderKeys(sourcePath,file)
- const merged={...defaults,...file}; merged.trustedProviderPlugins=normalizeTrustedProviderPlugins(file.trustedProviderPlugins); if(file.ui) merged.ui={...defaults.ui,...file.ui}; if(file.postEditVerification) merged.postEditVerification={...defaults.postEditVerification,...file.postEditVerification}; if(file.providers){merged.providers={...defaults.providers,...file.providers}; for(const profile of Object.values(merged.providers)){if(profile.credentialRef&&!profile.apiKey){if(profile.authMethod==='oauth'||profile.authMethod==='device-code'){const descriptor=getProviderDescriptor(profile.descriptorId||profile.provider);const tokenConfig=profile.authMethod==='device-code'?descriptor?.deviceCode:descriptor?.oauth;profile.apiKey=tokenConfig?await resolveProviderOAuthAccessToken(profile.credentialRef,tokenConfig):undefined}else{profile.apiKey=await getProviderCredentialSecret(profile.credentialRef)}}}} if(file.routing) merged.routing={...defaults.routing,...file.routing}; if(file.mcp) merged.mcp={...defaults.mcp,...file.mcp}; return merged
+ const defaults=environmentDefaults()
+ const globalConfig=path.join(resolveRuntimeStateRoot({ homeDir: process.env.HOME || cwd }),'config.json')
+ const projectConfig=path.join(cwd,'.termagent','config.json')
+ let globalFile:Partial<Config>={}
+ let projectFile:Partial<Config>={}
+ let hasProject=false
+ let sourcePath:string|undefined
+ if(await exists(globalConfig)){
+  try{globalFile=JSON.parse(await fs.readFile(globalConfig,'utf8'));sourcePath=globalConfig}catch(e){throw new Error(`Invalid config: ${globalConfig}: ${(e as Error).message}`)}
+ }
+ if(projectConfig!==globalConfig && await exists(projectConfig)){
+  try{projectFile=JSON.parse(await fs.readFile(projectConfig,'utf8'));hasProject=true;sourcePath=projectConfig}catch(e){throw new Error(`Invalid config: ${projectConfig}: ${(e as Error).message}`)}
+ }
+ const file:Partial<Config>={...globalFile,...projectFile}
+ if(globalFile.providers||projectFile.providers) file.providers={...(globalFile.providers||{}),...(projectFile.providers||{})}
+ if(globalFile.ui||projectFile.ui) file.ui={...(globalFile.ui||{}),...(projectFile.ui||{})}
+ if(globalFile.routing||projectFile.routing) file.routing={...(globalFile.routing||{}),...(projectFile.routing||{})}
+ if(globalFile.mcp||projectFile.mcp) file.mcp={...(globalFile.mcp||{}),...(projectFile.mcp||{})}
+ if(globalFile.postEditVerification||projectFile.postEditVerification){const pev={...defaults.postEditVerification,...(globalFile.postEditVerification||{}),...(projectFile.postEditVerification||{})};file.postEditVerification={...pev,enabled:Boolean(pev.enabled)}}
+ await migrateLegacyProviderKeys(sourcePath,hasProject?projectFile:globalFile)
+ if(hasProject && projectFile.providers) file.providers={...(globalFile.providers||{}),...projectFile.providers}
+ const merged={...defaults,...file}
+ merged.trustedProviderPlugins=normalizeTrustedProviderPlugins([...(globalFile.trustedProviderPlugins||[]),...(projectFile.trustedProviderPlugins||[])])
+ if(file.ui) merged.ui={...defaults.ui,...file.ui}
+ if(file.postEditVerification) merged.postEditVerification={...defaults.postEditVerification,...file.postEditVerification}
+ if(file.providers){
+  merged.providers={...defaults.providers,...file.providers}
+  for(const [name,profile] of Object.entries(merged.providers)){
+   if(profile.credentialRef&&!profile.apiKey){
+    if(profile.authMethod==='oauth'||profile.authMethod==='device-code'){
+     // Avoid eager network OAuth refreshes for inactive profiles during startup,
+     // while still hydrating locally stored non-expired access tokens.
+     if(name!==merged.provider){
+      profile.apiKey=await getProviderCredentialSecret(profile.credentialRef)
+     }else{
+      const descriptor=getProviderDescriptor(profile.descriptorId||profile.provider)
+      const tokenConfig=profile.authMethod==='device-code'?descriptor?.deviceCode:descriptor?.oauth
+      profile.apiKey=tokenConfig?await resolveProviderOAuthAccessToken(profile.credentialRef,tokenConfig):undefined
+     }
+    }else{
+     profile.apiKey=await getProviderCredentialSecret(profile.credentialRef)
+    }
+   }
+  }
+ }
+ if(file.routing) merged.routing={...defaults.routing,...file.routing}
+ if(file.mcp) merged.mcp={...defaults.mcp,...file.mcp}
+ return merged
 }
 export function resolveProviderConfig(cfg:Config,name?:string):ProviderProfile{
  const key=name||cfg.provider; const profile=cfg.providers?.[key]
- if(profile){const apiKey=profile.apiKey||process.env[profile.apiKeyEnv||''];if(profile.credentialRef&&!apiKey)throw new Error(`Provider profile \"${key}\" references an unavailable credential. Reconnect or select another account.`);return {...profile,apiKey,apiKeyEnv:profile.apiKeyEnv}}
+ if(profile){const apiKey=profile.apiKey||process.env[profile.apiKeyEnv||''];if(profile.credentialRef&&!apiKey)throw new Error(`Provider profile "${key}" references an unavailable credential. Reconnect or select another account.`);return {...profile,apiKey,apiKeyEnv:profile.apiKeyEnv}}
  return {provider:cfg.provider,model:cfg.model,baseUrl:cfg.baseUrl,apiKey:process.env[cfg.apiKeyEnv],apiKeyEnv:cfg.apiKeyEnv,streamIdleTimeoutMs:cfg.streamIdleTimeoutMs,contextWindow:undefined}
 }
 
@@ -142,6 +186,9 @@ export async function saveUIPreferences(cwd:string, patch:UIPreferences):Promise
  const current=raw.ui&&typeof raw.ui==='object'&&!Array.isArray(raw.ui)?raw.ui as Record<string,unknown>:{ };
  raw.ui={...current,...patch};
  await fs.mkdir(path.dirname(filePath),{recursive:true,mode:0o700});
- await fs.writeFile(filePath,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600});
+ const tmp=`${filePath}.${process.pid}.${Date.now()}.tmp`
+ await fs.writeFile(tmp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600});
+ try{await fs.chmod(tmp,0o600)}catch{}
+ await fs.rename(tmp,filePath);
  try{await fs.chmod(filePath,0o600)}catch{}
 }

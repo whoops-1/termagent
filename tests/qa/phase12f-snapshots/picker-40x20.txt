@@ -5,16 +5,16 @@
 ┃                                       
                                         
 ╭─ Command palette ────────────────╮    
-│ Type to search                        
-│ ────────────────────────────────      
+│ Type to search                   │    
+│ ──────────────────────────────── │    
 │     /command-11                  │    
 │   › /command-12                  │    
 │     /command-13                  │    
 │   ↑ more  12-14 of 15  ↓ more    │    
-│ ↑↓ select · Enter run · Esc clo…      
+│ ↑↓ select · Enter run · Esc clo… │    
 ╰──────────────────────────────────╯    
 ────────────────────────────────────────
 ┃ ❯   Ask…                              
 ┃ Build  mock                           
 ────────────────────────────────────────
- …project ↑↓ select   ↵ choose   esc clo
+ …oject            ↵ choose   esc close 

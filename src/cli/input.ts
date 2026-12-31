@@ -109,6 +109,7 @@ export class PromptEditor {
   private completionRequest = 0
   private raw = false
   private pasteMode = false
+  private pasteBuffer = ''
   private escapeBuffer = ''
   private ctrlCArmed = false
   private preferredColumn = 0
@@ -187,6 +188,7 @@ export class PromptEditor {
     this.clearCompletion()
     this.escapeBuffer = ''
     this.pasteMode = false
+    this.pasteBuffer = ''
     this.renderedRows = 0
     // The UI bridge must observe the cleared draft synchronously. Otherwise
     // the submitted message can be painted before the composer receives the
@@ -568,6 +570,20 @@ export class PromptEditor {
     this.recordEdit()
     const all = chars(this.buffer)
     const insert = chars(text)
+    all.splice(this.cursor, 0, ...insert)
+    this.buffer = all.join('')
+    this.cursor += insert.length
+    this.preferredColumn = this.visualColumn()
+    void this.refreshCompletions()
+    this.paint()
+  }
+
+  private insertBatch(raw: string) {
+    const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    if (!normalized) return
+    this.recordEdit()
+    const all = chars(this.buffer)
+    const insert = chars(normalized)
     all.splice(this.cursor, 0, ...insert)
     this.buffer = all.join('')
     this.cursor += insert.length
@@ -1022,6 +1038,7 @@ export class PromptEditor {
         this.options.onReadStateChange?.(false)
         this.escapeBuffer = ''
         this.pasteMode = false
+        this.pasteBuffer = ''
         if (this.escapeTimer) clearTimeout(this.escapeTimer)
       }
       const finish = (result: PromptResult) => { cleanup(); resolve(result) }
@@ -1036,32 +1053,45 @@ export class PromptEditor {
         if (result) finish(result)
         return Boolean(result)
       }
+      const PASTE_END = '\x1b[201~'
       const onResize = () => this.paint()
-      const onData = async (chunk: string) => {
+      let dataQueue: Promise<void> = Promise.resolve()
+      const processChunk = async (chunk: string) => {
         if (this.options.isModalActive?.() && !this.options.isOverlayActive?.()) return
         for (const ch of chunk) {
           if (this.options.isModalActive?.() && !this.options.isOverlayActive?.()) return
           if (this.pasteMode) {
-            if (ch === '\x1b') {
-            this.escapeBuffer = ch
-            if (this.escapeTimer) clearTimeout(this.escapeTimer)
-            this.escapeTimer = setTimeout(async () => {
-              if (this.escapeBuffer !== '\x1b') return
-              this.escapeBuffer = ''
-              await this.handleSequence('\x1b')
-            }, 45)
-            continue
-          }
             if (this.escapeBuffer) {
-              this.escapeBuffer += ch
-              if (this.escapeBuffer === '\x1b[201~') {
+              const candidate = this.escapeBuffer + ch
+              if (candidate === PASTE_END) {
                 this.pasteMode = false
                 this.escapeBuffer = ''
-                this.paint()
+                if (this.escapeTimer) { clearTimeout(this.escapeTimer); this.escapeTimer = undefined }
+                const pasted = this.pasteBuffer
+                this.pasteBuffer = ''
+                this.insertBatch(pasted)
+                continue
+              }
+              if (PASTE_END.startsWith(candidate)) {
+                this.escapeBuffer = candidate
+                continue
+              }
+              // Embedded ESC that is not the bracketed-paste end terminator:
+              // preserve as literal text unless it starts a fresh \x1b[201~ marker.
+              if (ch === '\x1b') {
+                this.pasteBuffer += this.escapeBuffer
+                this.escapeBuffer = ch
+              } else {
+                this.pasteBuffer += candidate
+                this.escapeBuffer = ''
               }
               continue
             }
-            this.insert(ch)
+            if (ch === '\x1b') {
+              this.escapeBuffer = ch
+              continue
+            }
+            this.pasteBuffer += ch
             continue
           }
           if (this.escapeBuffer) {
@@ -1071,11 +1101,11 @@ export class PromptEditor {
               const firstHandled = await handleReadSequence('\x1b')
               if (firstHandled) return
               this.escapeBuffer = '\x1b'
-              this.escapeTimer = setTimeout(async () => {
+              this.escapeTimer = setTimeout(() => {
                 if (this.escapeBuffer !== '\x1b') return
                 this.escapeBuffer = ''
                 this.escapeTimer = undefined
-                await handleReadSequence('\x1b')
+                dataQueue = dataQueue.then(() => handleReadSequence('\x1b').then(() => {})).catch(() => {})
               }, 70)
               continue
             }
@@ -1094,6 +1124,7 @@ export class PromptEditor {
             }
             if (this.escapeBuffer === '\x1b[200~') {
               this.pasteMode = true
+              this.pasteBuffer = ''
               this.escapeBuffer = ''
               continue
             }
@@ -1117,17 +1148,20 @@ export class PromptEditor {
           if (ch === '\x1b') {
             this.escapeBuffer = ch
             if (this.escapeTimer) clearTimeout(this.escapeTimer)
-            this.escapeTimer = setTimeout(async () => {
+            this.escapeTimer = setTimeout(() => {
               if (this.escapeBuffer !== '\x1b') return
               this.escapeBuffer = ''
               this.escapeTimer = undefined
-              await handleReadSequence('\x1b')
+              dataQueue = dataQueue.then(() => handleReadSequence('\x1b').then(() => {})).catch(() => {})
             }, 70)
             continue
           }
           const result = await this.handleSequence(ch)
           if (result) { finish(result); return }
         }
+      }
+      const onData = (chunk: string) => {
+        dataQueue = dataQueue.then(() => processChunk(chunk)).catch(() => {})
       }
       process.stdout.on('resize', onResize)
       process.stdin.on('data', onData)

@@ -1,6 +1,6 @@
 ╭─ Commands ───────────────────────────────────────╮
-│ Type to search                                    
-│ ────────────────────────────────────────────────  
+│ Type to search                                   │
+│ ──────────────────────────────────────────────── │
 │     /help                   Show available co…   │
 │     /model                  Show the current …   │
 │     /provider               Switch provider p…   │
@@ -10,5 +10,5 @@
 │     /plan                   Switch to read-on…   │
 │     /build                  Switch to develop…   │
 │           1-8 of 13  ↓ more                      │
-│ ↑↓ select · Enter run · Esc close                 
+│ ↑↓ select · Enter run · Esc close                │
 ╰──────────────────────────────────────────────────╯

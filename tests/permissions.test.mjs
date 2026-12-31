@@ -12,9 +12,12 @@ test('permission requester resolves once, always, and deny decisions', async () 
 
   await assert.doesNotReject(() => gate.check(tool, { command: 'printf once' }))
   await assert.doesNotReject(() => gate.check(tool, { command: 'printf always' }))
-  // Once is consumed, but Always allow is remembered by tool name.
-  await assert.doesNotReject(() => gate.check(tool, { command: 'printf remembered' }))
+  // Always allow is scoped to the exact resource so approving one command
+  // does not silently authorize arbitrary other shell commands.
+  await assert.doesNotReject(() => gate.check(tool, { command: 'printf always' }))
   assert.equal(calls, 2)
+  await assert.rejects(() => gate.check(tool, { command: 'printf other' }), /Permission denied for bash/)
+  assert.equal(calls, 3)
 
   const denyGate = new PermissionGate('ask')
   denyGate.setRequester(async () => 'deny')

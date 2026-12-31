@@ -5,47 +5,75 @@
  */
 export function createFrameScheduler(render, requestFrame, cancelFrame, options = {}) {
   let pending = null;
+  let delayHandle = null;
   let disposed = false;
   let lastRenderAt = Number.NEGATIVE_INFINITY;
   const minIntervalMs = Math.max(0, Number(options.minIntervalMs) || 0);
-  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const hasCustomClock = typeof options.now === 'function';
+  const now = hasCustomClock ? options.now : Date.now;
+  const scheduleDelay = typeof options.setTimer === 'function'
+    ? options.setTimer
+    : (!hasCustomClock && typeof setTimeout === 'function' ? setTimeout : null);
+  const cancelDelay = typeof options.clearTimer === 'function'
+    ? options.clearTimer
+    : (!hasCustomClock && typeof clearTimeout === 'function' ? clearTimeout : null);
+
+  const clearPending = () => {
+    if (delayHandle !== null && cancelDelay) cancelDelay(delayHandle);
+    delayHandle = null;
+    if (pending !== null) cancelFrame(pending);
+    pending = null;
+  };
 
   return {
     schedule() {
-      if (disposed || pending !== null) return;
-      const tick = () => {
+      if (disposed || pending !== null || delayHandle !== null) return;
+      const runFrame = () => {
         pending = requestFrame(() => {
           pending = null;
           if (disposed) return;
           const current = now();
-          if (current - lastRenderAt < minIntervalMs) {
-            tick();
+          const remaining = minIntervalMs - (current - lastRenderAt);
+          if (remaining > 0) {
+            if (scheduleDelay) {
+              delayHandle = scheduleDelay(() => {
+                delayHandle = null;
+                if (!disposed) runFrame();
+              }, Math.max(1, remaining));
+              return;
+            }
+            runFrame();
             return;
           }
           lastRenderAt = current;
           render();
         });
       };
-      tick();
+      const initialRemaining = minIntervalMs - (now() - lastRenderAt);
+      if (initialRemaining > 0 && scheduleDelay) {
+        delayHandle = scheduleDelay(() => {
+          delayHandle = null;
+          if (!disposed) runFrame();
+        }, Math.max(1, initialRemaining));
+        return;
+      }
+      runFrame();
     },
     flush() {
       if (disposed) return;
-      if (pending !== null) cancelFrame(pending);
-      pending = null;
+      clearPending();
       lastRenderAt = now();
       render();
     },
     cancel() {
-      if (pending !== null) cancelFrame(pending);
-      pending = null;
+      clearPending();
     },
     dispose() {
-      if (pending !== null) cancelFrame(pending);
-      pending = null;
+      clearPending();
       disposed = true;
     },
     get pending() {
-      return pending !== null;
+      return pending !== null || delayHandle !== null;
     },
   };
 }

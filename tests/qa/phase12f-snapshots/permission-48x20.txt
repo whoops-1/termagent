@@ -4,17 +4,17 @@
                                                 
                                                 
                                                 
-                                                
-                                                
   ~ Thinking…                                   
                                                 
  ┃ ■ Permission required · bash                 
  ┃ Run shell command?                           
  ┃ $ echo phase12f permission                   
- ┃ › [1] Allow once    [2] Always allow         
+ ┃ › [1] Allow once                             
+ ┃   [2] Always allow                           
+ ┃   [3] Reject                                 
  ┃ ↑↓ select · Enter confirm · 1/2/3 quick s…   
 ────────────────────────────────────────────────
 ┃ ❯ Ask TermAgent…                              
 ┃ Build  mock             ! Permission required 
 ────────────────────────────────────────────────
- • esc interrupt ↑↓ select   ↵ confirm   esc can
+ • esc interrupt          ↑↓ select   ↵ confirm 

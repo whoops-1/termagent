@@ -315,12 +315,19 @@ export class SessionStore {
       await handle.read(last,0,1,info.size-1)
       const terminated=last[0]===10
       let endExclusive=terminated?info.size-1:info.size
-      // Ignore trailing empty JSONL records, as the historical parser did.
+      // Ignore trailing empty JSONL records using chunked backward reads.
+      const nlBuf=Buffer.allocUnsafe(Math.min(4096,endExclusive))
       while(endExclusive>0){
-        const byte=Buffer.allocUnsafe(1)
-        await handle.read(byte,0,1,endExclusive-1)
-        if(byte[0]!==10)break
-        endExclusive--
+        const length=Math.min(nlBuf.length,endExclusive)
+        const start=endExclusive-length
+        const {bytesRead}=await handle.read(nlBuf,0,length,start)
+        if(bytesRead<=0)break
+        let nonNewline=-1
+        for(let i=bytesRead-1;i>=0;i--){
+          if(nlBuf[i]!==10){nonNewline=i;break}
+        }
+        if(nonNewline>=0){endExclusive=start+nonNewline+1;break}
+        endExclusive=start
       }
       if(endExclusive===0)return undefined
       let cursor=endExclusive,lineStart=0
@@ -406,12 +413,15 @@ export class SessionStore {
   async durableEvents(id:string,after=0,limit=100):Promise<{events:DurableEventEnvelope[];hasMore:boolean;currentSequence:import('../protocol/types.js').DurableSequence}>{
     if(after<0||!Number.isSafeInteger(after))throw new Error('Invalid durable event cursor')
     const size=Math.max(1,Math.min(100,Math.floor(limit)))
-    const loaded=await this.load(id)
+    const current=await this.currentSequence(id)
+    if(after===current)return {events:[],hasMore:false,currentSequence:current}
+    const rawEvents=await this.readEventsRaw(id)
     const mapped:DurableEventEnvelope[]=[]
-    for(let i=0;i<loaded.events.length;i++){
-      const event=loaded.events[i]!
-      const sequence = Number.isSafeInteger(event.sequence) && Number(event.sequence) > 0 ? Number(event.sequence) : i + 1
+    for(let i=0;i<rawEvents.length;i++){
+      const raw=rawEvents[i]!
+      const sequence=Number.isSafeInteger(raw.sequence)&&Number(raw.sequence)>0?Number(raw.sequence):i+1
       if(sequence<=after)continue
+      const event=enrichStoredEvent(id,raw,sequence) as SessionEvent
       mapped.push(toDurableEventEnvelope(id,event,sequence))
     }
     let previous=after
@@ -420,7 +430,7 @@ export class SessionStore {
       previous=event.sequence
     }
     const page=mapped.slice(0,size)
-    return {events:page,hasMore:mapped.length>size,currentSequence:await this.currentSequence(id)}
+    return {events:page,hasMore:mapped.length>size,currentSequence:current}
   }
 
   async getCommandReceipt(id:string,key:string):Promise<{key:string;fingerprint:string;receipt:CommandReceipt}|undefined>{
@@ -588,6 +598,34 @@ export class SessionStore {
     return {sessionsChecked:sessions.length,taskSessionsPreserved,permissionsCancelled,questionsCancelled,turnsInterrupted}
   }
 
+  private async readFirstLine(filePath:string,maxBytes=1024*1024):Promise<string>{
+    const handle=await fs.open(filePath,'r')
+    try{
+      const chunkSize=8192
+      const chunk=Buffer.allocUnsafe(chunkSize)
+      const parts:Uint8Array[]=[]
+      let total=0
+      let position=0
+      while(total<maxBytes){
+        const toRead=Math.min(chunkSize,maxBytes-total)
+        const {bytesRead}=await handle.read(chunk,0,toRead,position)
+        if(bytesRead<=0)break
+        const view=chunk.subarray(0,bytesRead)
+        const nl=view.indexOf(10)
+        if(nl>=0){
+          parts.push(view.subarray(0,nl))
+          return Buffer.concat(parts).toString('utf8')
+        }
+        parts.push(Buffer.from(view))
+        total+=bytesRead
+        position+=bytesRead
+      }
+      return Buffer.concat(parts).toString('utf8')
+    }finally{
+      await handle.close()
+    }
+  }
+
   async listForWorkspace(cwd:string){
     await ensureDir(this.root)
     const workspace=path.resolve(cwd)
@@ -595,7 +633,7 @@ export class SessionStore {
     const output:any[]=[]
     for(const file of files){
       try{
-        const first=(await fs.readFile(path.join(this.root,file),'utf8')).split('\n',1)[0]
+        const first=await this.readFirstLine(path.join(this.root,file))
         const meta=JSON.parse(first).data
         if(meta&&typeof meta.id==='string'&&typeof meta.cwd==='string'&&path.resolve(meta.cwd)===workspace)output.push(meta)
       }catch{}
@@ -776,11 +814,13 @@ export class SessionStore {
         await this.assertCwd(id,cwd)
         const state=this.historyState(loaded.events)
         const branching=state.redo.length>0
+        let refreshed=loaded
+        let refreshedState=state
         if(branching){
           await this.appendUnlocked(id,{type:'branch',ts:Date.now(),data:{reason:'new-turn'}})
+          refreshed=await this.load(id)
+          refreshedState=this.historyState(refreshed.events)
         }
-        const refreshed=await this.load(id)
-        const refreshedState=this.historyState(refreshed.events)
         const snapshots=this.snapshotStore(cwd,id)
         await snapshots.cleanupIfDue(this.liveSnapshotIds(refreshedState,refreshed.events),branching)
         const snapshot=await snapshots.create('before-turn')
@@ -801,8 +841,7 @@ export class SessionStore {
       return await this.withSessionLock(id,async()=>{
         await this.assertCwd(id,cwd)
         const snapshots=this.snapshotStore(cwd,id)
-        const afterSnapshot=await snapshots.create('after-turn')
-        const afterProtectedSnapshot=await snapshots.create('after-turn-protected',turn.beforeSnapshot)
+        const {afterSnapshot,afterProtectedSnapshot}=await snapshots.createTurnEndPair(turn.beforeSnapshot)
         const committed:TurnRecord={...turn,afterSnapshot,afterProtectedSnapshot,afterMessageCount:messages.length,committed:Date.now(),status:'committed'}
         await this.appendUnlocked(id,{type:'turn',ts:committed.committed!,data:committed})
         return committed
@@ -947,11 +986,14 @@ export class SessionStore {
     const rawEvents=await this.readEventsRaw(id)
     const events=rawEvents.map((event,index)=>enrichStoredEvent(id,event,Number.isSafeInteger(event.sequence)&&Number(event.sequence)>0?Number(event.sequence):index+1) as SessionEvent)
     const meta=events.find((e:SessionEvent)=>e.type==='meta')?.data as SessionMeta|undefined
-    const messageEvents=events.filter((e:SessionEvent)=>e.type==='message')
-    const raw:Array<{message:ChatMessage;turnId?:string}>=messageEvents.map((e:SessionEvent)=>e.data?.message ? {message:e.data.message as ChatMessage,turnId:e.data.turnId as string|undefined} : {message:e.data as ChatMessage})
+    const indexedMessages:Array<{event:SessionEvent;index:number}>=[]
+    for(let i=0;i<events.length;i++){
+      const e=events[i]!
+      if(e.type==='message') indexedMessages.push({event:e,index:i})
+    }
     const state=this.historyState(events)
     const ordered=state.active.map(id=>state.turns.get(id)).filter(Boolean) as TurnRecord[]
-    const rawWithSequence=messageEvents.map((e:SessionEvent)=>({sequence:Number.isSafeInteger(e.sequence)&&Number(e.sequence)>0?Number(e.sequence):events.indexOf(e)+1,raw:e.data?.message ? {message:e.data.message as ChatMessage,turnId:e.data.turnId as string|undefined} : {message:e.data as ChatMessage}}))
+    const rawWithSequence=indexedMessages.map(({event:e,index})=>({sequence:Number.isSafeInteger(e.sequence)&&Number(e.sequence)>0?Number(e.sequence):index+1,raw:e.data?.message ? {message:e.data.message as ChatMessage,turnId:e.data.turnId as string|undefined} : {message:e.data as ChatMessage}}))
     const base=rawWithSequence.filter(x=>x.sequence>state.resetSequence&&!x.raw.turnId).map(x=>x.raw.message)
     const byTurn=new Map<string,ChatMessage[]>()
     for(const x of rawWithSequence) if(x.sequence>state.resetSequence&&x.raw.turnId){const list=byTurn.get(x.raw.turnId)||[];list.push(x.raw.message);byTurn.set(x.raw.turnId,list)}
@@ -986,5 +1028,5 @@ export class SessionStore {
     for(const m of messages.slice(0,point)) await this.appendMessage(child.id,m)
     return child
   }
-  async list(){await ensureDir(this.root);const files=(await fs.readdir(this.root)).filter((x:string)=>x.endsWith('.jsonl')).sort().reverse();const out:any[]=[];for(const f of files.slice(0,50)){try{const first=JSON.parse((await fs.readFile(path.join(this.root,f),'utf8')).split('\n')[0]);out.push(first.data)}catch{}}return out}
+  async list(){await ensureDir(this.root);const files=(await fs.readdir(this.root)).filter((x:string)=>x.endsWith('.jsonl')).sort().reverse();const out:any[]=[];for(const f of files.slice(0,50)){try{const first=await this.readFirstLine(path.join(this.root,f));out.push(JSON.parse(first).data)}catch{}}return out}
 }
