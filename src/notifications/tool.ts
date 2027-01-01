@@ -34,6 +34,8 @@ export interface NotifyOwnerPolicy {
 export interface NotifyOwnerToolDeps {
   readonly outbox: NotificationOutbox
   readonly policy: NotifyOwnerPolicy
+  /** Optional immediate dispatch hook so paired owners receive notifications promptly. */
+  readonly onEnqueued?: (recordId: string, signal?: AbortSignal) => Promise<void>
 }
 
 const NOTIFY_OWNER_SCHEMA = {
@@ -71,7 +73,7 @@ const NOTIFY_OWNER_SCHEMA = {
 export function createNotifyOwnerTool(deps: NotifyOwnerToolDeps): ToolDefinition {
   return {
     name: 'notify_owner',
-    description: 'Send a concise status or milestone notification to the paired TermAgent owner. No recipient argument is accepted; delivery targets only the paired owner under runtime notification policy.',
+    description: 'Send a concise status, milestone, blocker, or requested update to the paired TermAgent owner on Telegram. Use when the user asks to be notified or when an important long-running task finishes or needs attention. Do not mirror ordinary replies or include secrets. No recipient argument is accepted.',
     schema: NOTIFY_OWNER_SCHEMA,
     inputSchema: NOTIFY_OWNER_SCHEMA,
     risk: 'write',
@@ -80,6 +82,10 @@ export function createNotifyOwnerTool(deps: NotifyOwnerToolDeps): ToolDefinition
     parallelSafe: true,
     kind: 'local',
     provenance: { kind: 'builtin', source: 'notifications' },
+    permission: {
+      action: 'network',
+      resources: () => ['telegram:owner'],
+    },
     async preflight(args: Record<string, unknown>) {
       if (!args || typeof args !== 'object' || Array.isArray(args)) {
         throw new Error('notify_owner requires an object with title and summary')
@@ -109,8 +115,8 @@ export function createNotifyOwnerTool(deps: NotifyOwnerToolDeps): ToolDefinition
       if (!paired) {
         return {
           title: 'notify_owner blocked',
-          output: 'Notification not queued: no owner channel is currently paired.',
-          metadata: { queued: false, reason: 'owner_not_paired' },
+          output: 'Notification not queued: no owner channel is currently paired. Tell the user to run /telegram in the TUI or open Telegram in the Web View to pair their bot.',
+          metadata: { queued: false, delivered: false, reason: 'owner_not_paired' },
         }
       }
 
@@ -119,7 +125,7 @@ export function createNotifyOwnerTool(deps: NotifyOwnerToolDeps): ToolDefinition
         return {
           title: 'notify_owner blocked',
           output: 'Notification not queued: model-initiated owner notifications are disabled by policy.',
-          metadata: { queued: false, reason: 'policy_disabled' },
+          metadata: { queued: false, delivered: false, reason: 'policy_disabled' },
         }
       }
 
@@ -141,17 +147,34 @@ export function createNotifyOwnerTool(deps: NotifyOwnerToolDeps): ToolDefinition
         sourceEventType: 'tool.notify_owner',
       })
 
+      let latest = result.record
+      if (result.action !== 'suppressed' && deps.onEnqueued) {
+        await deps.onEnqueued(result.record.id, ctx.abort).catch(() => undefined)
+        latest = (await deps.outbox.get(result.record.id)) ?? result.record
+      }
+
+      const statusLine = result.action === 'suppressed'
+        ? `Owner notification suppressed by notification preferences (${latest.suppressionReason ?? 'policy'}).`
+        : latest.status === 'delivered'
+          ? `Owner notification delivered to paired Telegram chat (id: ${latest.id}${latest.externalId ? `, message: ${latest.externalId}` : ''}).`
+          : latest.status === 'failed'
+            ? `Owner notification failed to deliver (id: ${latest.id}, error: ${latest.lastError ?? 'unknown error'}).`
+            : latest.status === 'unknown'
+              ? `Owner notification delivery outcome is unknown (id: ${latest.id}, error: ${latest.lastError ?? 'ambiguous transport error'}).`
+              : `Owner notification ${result.action} (id: ${latest.id}, status: ${latest.status}${latest.lastError ? `, lastError: ${latest.lastError}` : ''}).`
+
       return {
-        title: `notify_owner (${result.action})`,
-        output: result.action === 'suppressed'
-          ? `Owner notification suppressed by notification preferences (${result.record.suppressionReason ?? 'policy'}).`
-          : `Owner notification ${result.action} (id: ${result.record.id}, status: ${result.record.status}).`,
+        title: `notify_owner (${latest.status === 'delivered' ? 'delivered' : result.action})`,
+        output: statusLine,
         metadata: {
           queued: result.action !== 'suppressed',
+          delivered: latest.status === 'delivered',
           action: result.action,
-          id: result.record.id,
-          status: result.record.status,
-          suppressionReason: result.record.suppressionReason,
+          id: latest.id,
+          status: latest.status,
+          externalId: latest.externalId,
+          suppressionReason: latest.suppressionReason,
+          lastError: latest.lastError,
         },
       }
     },

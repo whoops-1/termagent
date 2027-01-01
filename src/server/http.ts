@@ -279,12 +279,13 @@ function errorStatus(error: unknown) {
   if (/^Session not found$|^Task not found$|^Knowledge record not found:|Schedule not found:|^Knowledge backup not found:|^Unknown provider credential:|^Unknown provider profile:|^Provider OAuth attempt not found|^Provider device-code attempt not found|^Provider command authentication attempt not found|^Provider model discovery profile|^Device not found or expired/.test(message)) return 404
   if (/Pairing temporarily rate limited|Provider scope approval rate limited|^Too many provider command authentication attempts/.test(message)) return 429
   if (/Invalid or expired pairing code|Invalid provider scope approval code|Provider scope approval is missing or expired/.test(message)) return 401
-  if (/Device pairing limit reached/.test(message)) return 409
+  if (/Device pairing limit reached|Telegram getUpdates conflict \(409\)/.test(message)) return 409
   if (/^Provider model discovery request timed out$/.test(message)) return 504
+  if (/^Telegram (?:getMe|getUpdates|getWebhookInfo|deleteWebhook) (?:failed|error)/.test(message)) return 502
   if (/^Google Vertex request (?:timed out|could not reach the configured regional endpoint)|^Google Vertex response exceeded|^Provider model discovery (?:failed with HTTP \d{3}|could not reach the configured endpoint|endpoint returned a redirect, which is not allowed)|^Provider model catalog response|^Provider model discovery could not be completed/.test(message)) return 502
   if (/Request origin rejected|Insufficient device scope/.test(message)) return 403
   if (/Provider credential requires|Provider API key must|Credential label must|Credential expiry must|Credential account reference is invalid|Invalid credential audit actor|Provider credential store is malformed|Credential account belongs to a different provider identity|Credential account is expired or revoked|Provider name must|Model is required|Base URL is required|Base URL must|Base URL cannot|Model must be|Base URL must be 2,048|Authentication method .* is not supported|Authentication method .* is not implemented|API-key authentication requires|Environment authentication requires|Unknown provider descriptor|Unknown provider adapter|OAuth authentication requires|OAuth mode cannot include|Connect an OAuth account before changing|OAuth provider profile has no connected account|Device-code provider profile has no connected account|Command-auth provider profile has no connected account|Provider descriptor .* commandAuth|Command authentication requires|Command-auth mode cannot include|command-auth mode cannot include|Provider profile must be saved with command authentication|Provider profile references unknown descriptor|Command-auth provider profile has no connected account|Provider descriptor .* OAuth|Provider descriptor .* device-code|device-code authentication requires|device-code mode cannot include|Connect a device-code account|Provider descriptor .* requires an OAuth|Provider adapter .* does not support provider-native model discovery|Google Cloud project ID|Google Vertex location|Google Vertex requires a project ID|Google Vertex requires|Google Vertex .* must|Google Vertex .* invalid|Publisher model|Embedding text|outputDimensionality|taskType|sampleCount|seed must|autoTruncate|aspectRatio|personGeneration|safetySetting|addWatermark|enhancePrompt|endpointId|deployedModelId|Publisher model must belong|repeated pagination token|valid resource in the configured Vertex project|configured Vertex location|deployedModel.model|Endpoint displayName|trainingDatasetUri|validationDatasetUri|baseModel|operation must belong|IAM resource|permissions must|model ID is invalid|Image prompt|Deterministic seed|image format|image bytes|prediction count|Tuning job requires|Unknown generated|Provider model discovery requires|Provider model discovery base URL|redirect URL|authorization redirect|different sign-in|ambiguous authorization result|valid authorization code|no longer pending/.test(message)) return 400
-  if (/invalid-protocol|expected-sequence-mismatch|Knowledge |Invalid knowledge |Refusing to persist durable knowledge|Refusing to import non-durable knowledge|Repository-derived facts cannot be saved|Unsupported knowledge export format|Cannot re-verify invalidated knowledge|Cannot verify know_|appears to contain a secret|expected-revision-mismatch|Request body exceeds|Invalid JSON|JSON body|Invalid durable event cursor|Invalid cron|Invalid IANA timezone|Recurring interval must be|Schedule trigger produces|Restricted script-only automation|Recursive scheduling blocked|Webhook secret must be|Telegram polling ingress is disabled|Telegram bot token is not configured|Cursor .* ahead/.test(message)) return 400
+  if (/invalid-protocol|expected-sequence-mismatch|Knowledge |Invalid knowledge |Refusing to persist durable knowledge|Refusing to import non-durable knowledge|Repository-derived facts cannot be saved|Unsupported knowledge export format|Cannot re-verify invalidated knowledge|Cannot verify know_|appears to contain a secret|expected-revision-mismatch|Request body exceeds|Invalid JSON|JSON body|Invalid durable event cursor|Invalid cron|Invalid IANA timezone|Recurring interval must be|Schedule trigger produces|Restricted script-only automation|Recursive scheduling blocked|Webhook secret must be|Telegram polling ingress is disabled|Telegram bot token is not configured|Telegram bot token is required|Invalid Telegram bot token format|Telegram credential store is disabled|Cursor .* ahead/.test(message)) return 400
   return 500
 }
 
@@ -1132,7 +1133,12 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
       }
 
       if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'telegram') {
-        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+        const isTokenOrWebhookMutation = (parts[3] === 'token' && (method === 'POST' || method === 'DELETE'))
+          || (parts[3] === 'webhook' && parts[4] === 'clear' && method === 'POST')
+        if (isTokenOrWebhookMutation && !requireScope(auth, 'provider:manage')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method !== 'GET' && !isTokenOrWebhookMutation && !requireScope(auth, 'workspace:write')) {
           return json(res, 403, { error: 'Insufficient device scope' })
         }
         if (method === 'GET' && parts[3] === 'status' && parts.length === 4) {
@@ -1151,6 +1157,30 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
         }
         if (method === 'POST' && parts[3] === 'poll' && parts.length === 4) {
           return json(res, 200, await api.telegramPollUpdates())
+        }
+        if (method === 'POST' && parts[3] === 'token' && parts.length === 4) {
+          const body = await readBody(req)
+          const botToken = typeof body.botToken === 'string' ? body.botToken : ''
+          return json(res, 200, await api.telegramConfigureToken(botToken, {
+            verify: body.verify !== false,
+            clearWebhook: Boolean(body.clearWebhook),
+          }))
+        }
+        if (method === 'DELETE' && parts[3] === 'token' && parts.length === 4) {
+          return json(res, 200, await api.telegramClearToken())
+        }
+        if (method === 'POST' && parts[3] === 'verify' && parts.length === 4) {
+          return json(res, 200, await api.telegramVerify())
+        }
+        if (method === 'POST' && parts[3] === 'webhook' && parts[4] === 'clear' && parts.length === 5) {
+          return json(res, 200, await api.telegramClearWebhook())
+        }
+        if (method === 'POST' && parts[3] === 'test' && parts.length === 4) {
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          return json(res, 200, await api.telegramTest({
+            title: typeof body.title === 'string' ? body.title : undefined,
+            summary: typeof body.summary === 'string' ? body.summary : undefined,
+          }))
         }
       }
 

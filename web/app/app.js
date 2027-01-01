@@ -107,10 +107,18 @@ function stopCommandAuthPolling(cancel = true) {
   state.commandAuthAttemptId = '';
   if (cancel && attemptId && state.client) void state.client.cancelProviderCommandAuth(attemptId).catch(() => undefined);
 }
+let telegramPollTimer = null;
+function stopTelegramPolling() {
+  if (telegramPollTimer) {
+    clearTimeout(telegramPollTimer);
+    telegramPollTimer = null;
+  }
+}
 function openSheet(title, html, opts = {}) {
   stopSubagentPolling();
   stopDeviceCodePolling();
   stopCommandAuthPolling();
+  stopTelegramPolling();
   returnFocus = document.activeElement;
   state.sheetKind = opts.kind || '';
   $('#sheetTitle').textContent = title;
@@ -127,6 +135,7 @@ function closeSheet() {
   stopSubagentPolling();
   stopDeviceCodePolling();
   stopCommandAuthPolling();
+  stopTelegramPolling();
   state.sheetKind = '';
   if (!sheet.classList.contains('is-open')) return;
   sheet.classList.remove('is-open', 'is-centered');
@@ -2574,7 +2583,7 @@ async function refreshP2Counts() {
     if (tgRes.status === 'fulfilled') {
       const badge = $('#telegramBadge');
       const tg = tgRes.value || {};
-      if (badge) badge.textContent = tg.paired ? 'Paired' : (tg.tokenConfigured ?? tg.configured) ? 'Ready' : 'Off';
+      if (badge) badge.textContent = tg.paired ? 'Paired' : (tg.tokenConfigured ?? tg.configured) ? 'Setup' : 'Off';
     }
   } catch {}
 }
@@ -2743,45 +2752,181 @@ async function openExtensions({ tab = 'skills', query = '', refresh = false } = 
   }
 }
 
-async function openTelegram(pairingInfo = null) {
+let activeTelegramPairing = null;
+const TELEGRAM_PREF_CATEGORIES = [
+  ['owner.message', 'Agent messages (notify_owner)', true],
+  ['run.failed', 'Run failed', true],
+  ['run.completed', 'Run completed (opt-in)', false],
+  ['permission.required', 'Permission required', true],
+  ['task.completed', 'Background task completed', true],
+  ['task.failed', 'Background task failed', true],
+  ['schedule.report', 'Scheduled reports', true],
+  ['daemon.degraded', 'Daemon degraded', true],
+  ['daemon.recovered', 'Daemon recovered', true],
+];
+
+function startTelegramPairingPoll(expiresAt) {
+  stopTelegramPolling();
+  const tick = async () => {
+    if (state.sheetKind !== 'telegram' || !state.client) return;
+    if (expiresAt && Date.now() > expiresAt) {
+      activeTelegramPairing = null;
+      await openTelegram(null, { tone: 'warn', text: 'Pairing code expired. Create a fresh pairing code to try again.' });
+      return;
+    }
+    try {
+      const res = await state.client.telegramPoll();
+      if (state.sheetKind !== 'telegram') return;
+      if (res?.paired || res?.status?.paired) {
+        activeTelegramPairing = null;
+        const uname = res?.status?.owner?.username ? ` (@${res.status.owner.username})` : '';
+        toast(`Telegram paired${uname}!`);
+        await openTelegram(null, { tone: 'ok', text: `Paired${uname}. Your bot replied in Telegram — send a test message to verify notifications.` });
+        return;
+      }
+      telegramPollTimer = setTimeout(tick, 2500);
+    } catch {
+      if (state.sheetKind === 'telegram') telegramPollTimer = setTimeout(tick, 6000);
+    }
+  };
+  telegramPollTimer = setTimeout(tick, 2500);
+}
+
+async function openTelegram(pairingInfo = activeTelegramPairing, feedback = null) {
   setDrawer(false);
+  if (pairingInfo) activeTelegramPairing = pairingInfo;
   openSheet('Telegram companion', '<p class="sheet-note">Loading Telegram companion status…</p>', { kind: 'telegram' });
   try {
-    const status = await state.client.telegramStatus();
+    const [status, prefsRes, notifsRes] = await Promise.all([
+      state.client.telegramStatus(),
+      state.client.getNotificationPreferences().catch(() => null),
+      state.client.listNotifications({}).catch(() => ({ records: [] })),
+    ]);
     const isConfigured = Boolean(status?.tokenConfigured ?? status?.configured);
+    const isVerified = Boolean(status?.bot?.username || status?.bot?.id);
+    const isPaired = Boolean(status?.paired);
+    if (isPaired) activeTelegramPairing = null;
+    const currentPairing = !isPaired && activeTelegramPairing && Number(activeTelegramPairing.expiresAt || 0) > Date.now()
+      ? activeTelegramPairing
+      : null;
+
     const badge = $('#telegramBadge');
-    if (badge) badge.textContent = status?.paired ? 'Paired' : isConfigured ? 'Ready' : 'Off';
-    const tone = status?.paired ? 'ok' : isConfigured ? 'warn' : '';
-    const stateLabel = status?.paired ? 'Paired' : isConfigured ? 'Configured (unpaired)' : 'Not configured';
-    const pairingBox = pairingInfo?.code
+    if (badge) badge.textContent = isPaired ? 'Paired' : isConfigured ? 'Setup' : 'Off';
+    const tone = isPaired ? 'ok' : isConfigured ? 'warn' : '';
+    const stateLabel = isPaired ? 'Paired' : isConfigured ? 'Configured (unpaired)' : 'Not configured';
+    const recentRecords = (notifsRes?.records || []).slice(-5).reverse();
+    const hasDelivered = recentRecords.some((rec) => rec.status === 'delivered');
+    const activeStep = !isConfigured ? 1 : !isVerified ? 2 : !isPaired ? 3 : 4;
+    const stepClass = (n) => (n < activeStep || (n === 4 && isPaired && hasDelivered) ? 'is-done' : n === activeStep ? 'is-active' : '');
+    const botHandle = status?.bot?.username ? `@${esc(status.bot.username)}` : (status?.bot?.id ? `bot #${esc(status.bot.id)}` : '');
+
+    const feedbackHtml = feedback?.text
+      ? `<div class="tg-feedback" data-tone="${esc(feedback.tone || 'ok')}" role="status">${esc(feedback.text)}</div>`
+      : '';
+
+    const pairingDeepLink = currentPairing?.deepLink || (currentPairing?.code && status?.bot?.username
+      ? `https://t.me/${encodeURIComponent(status.bot.username)}?start=${encodeURIComponent(currentPairing.code)}`
+      : '');
+    const pairingBox = currentPairing?.code
       ? `<div class="p2-card" style="margin-top:8px">
-          <strong>One-time pairing code</strong>
-          <div class="p2-code-box">${esc(pairingInfo.code)}</div>
-          <small>Send <code>/pair ${esc(pairingInfo.code)}</code> to your bot before ${esc(new Date(Number(pairingInfo.expiresAt || Date.now())).toLocaleTimeString())}.</small>
+          <div class="p2-head-row"><strong>Step 3 · One-time pairing code</strong><span class="p2-status" data-tone="warn">Waiting…</span></div>
+          <div class="p2-code-box">/start ${esc(currentPairing.code)}</div>
+          <small>Expires at ${esc(new Date(Number(currentPairing.expiresAt || Date.now())).toLocaleTimeString())}. Auto-polling every 2.5s — your bot replies automatically when paired.</small>
+          <div class="p2-actions p2-actions-2" style="margin-top:8px">
+            ${pairingDeepLink ? `<a class="p2-btn is-primary tg-link-btn" href="${esc(pairingDeepLink)}" target="_blank" rel="noopener noreferrer">Open in Telegram</a>` : ''}
+            <button class="p2-btn" type="button" data-action="telegram-copy-pair" data-pair-cmd="/start ${esc(currentPairing.code)}">Copy command</button>
+          </div>
         </div>`
       : '';
+
+    const prefs = prefsRes?.preferences;
+    const prefsHtml = prefs
+      ? `<details class="p2-card" style="margin-top:8px">
+          <summary style="cursor:pointer;font-weight:600;font-size:13px">Notification preferences</summary>
+          <div style="margin-top:8px">
+            <label class="tg-check-row"><input id="tgPrefEnabled" type="checkbox" ${prefs.enabled ? 'checked' : ''} /><span>Notifications enabled</span></label>
+            <label class="sheet-label" for="tgPrefMinImportance" style="margin-top:6px">Minimum importance</label>
+            <select id="tgPrefMinImportance" class="sheet-input">
+              ${['low', 'normal', 'high', 'urgent'].map((lvl) => `<option value="${lvl}" ${prefs.minImportance === lvl ? 'selected' : ''}>${lvl}</option>`).join('')}
+            </select>
+            <div class="tg-prefs-grid">
+              ${TELEGRAM_PREF_CATEGORIES.map(([key, label, def]) => {
+                const val = prefs.categories?.[key];
+                const checked = val === undefined ? def : Boolean(val);
+                return `<label class="tg-check-row"><input type="checkbox" data-tg-cat="${esc(key)}" ${checked ? 'checked' : ''} /><span>${esc(label)}</span></label>`;
+              }).join('')}
+            </div>
+            <label class="tg-check-row"><input id="tgPrefQuietEnabled" type="checkbox" ${prefs.quietHours?.enabled ? 'checked' : ''} /><span>Quiet hours</span></label>
+            <div class="tg-quiet-row">
+              <div><small>Start hour (0–23)</small><input id="tgPrefQuietStart" class="sheet-input" type="number" min="0" max="23" value="${esc(prefs.quietHours?.startHour ?? 22)}" /></div>
+              <div><small>End hour (0–23)</small><input id="tgPrefQuietEnd" class="sheet-input" type="number" min="0" max="23" value="${esc(prefs.quietHours?.endHour ?? 7)}" /></div>
+            </div>
+            <div class="p2-actions" style="margin-top:8px">
+              <button class="p2-btn is-primary" type="button" data-action="telegram-prefs-save">Save preferences</button>
+            </div>
+          </div>
+        </details>`
+      : '';
+
+    const recentHtml = recentRecords.length
+      ? `<div class="p2-card" style="margin-top:8px">
+          <strong>Recent notifications</strong>
+          ${recentRecords.map((rec) => `<div class="tg-outbox-row"><span class="tg-outbox-title">${esc(rec.title || rec.category || 'Notification')}</span><span class="p2-status" data-tone="${p2StatusTone(rec.status)}">${esc(rec.status)}</span></div>`).join('')}
+        </div>`
+      : '';
+
     openSheet('Telegram companion', `
+      <div class="tg-stepper" aria-label="Setup steps">
+        <div class="tg-step ${stepClass(1)}">${isConfigured ? '✓' : '1'} Bot</div>
+        <div class="tg-step ${stepClass(2)}">${isVerified ? '✓' : '2'} Verify</div>
+        <div class="tg-step ${stepClass(3)}">${isPaired ? '✓' : '3'} Pair</div>
+        <div class="tg-step ${stepClass(4)}">${isPaired && hasDelivered ? '✓' : '4'} Test</div>
+      </div>
+      ${feedbackHtml}
       <div class="p2-grid-2">
         <div class="p2-stat"><small>Status</small><span class="p2-status" data-tone="${tone}">${esc(stateLabel)}</span></div>
-        <div class="p2-stat"><small>Ingress mode</small><strong>${esc(status?.ingressMode || 'polling')}</strong></div>
+        <div class="p2-stat"><small>Bot</small><strong class="tg-bot-handle" title="${botHandle}">${botHandle || (isConfigured ? 'Unverified' : 'Not set')}</strong></div>
       </div>
       <div class="p2-card">
-        <strong>Bot configuration</strong>
-        <small>Bot token: ${isConfigured ? 'configured' : 'missing (set TERMAGENT_TELEGRAM_BOT_TOKEN)'}</small>
-        ${status?.paired ? `<small>Owner paired${status?.owner?.username ? ` (@${esc(status.owner.username)})` : ''}${status?.owner?.chatIdMasked ? ` · chat ${esc(status.owner.chatIdMasked)}` : ''}</small>` : '<small>No owner chat paired yet</small>'}
-        ${status?.hasPendingChallenge ? '<small>Pending pairing challenge active</small>' : ''}
+        <strong>Step 1 · Connect your @BotFather bot</strong>
+        ${!isConfigured ? `<ol class="tg-steps-list">
+          <li>Open Telegram, message <code>@BotFather</code>, and send <code>/newbot</code>.</li>
+          <li>Pick a name and username ending in <code>bot</code>.</li>
+          <li>Paste the Bot API token below. It is verified live via <code>getMe</code> and stored only on the daemon host (<code>0600</code>).</li>
+        </ol>` : `<small>Token source: <code>${esc(status?.tokenSource || 'configured')}</code> · ingress: <code>${esc(status?.ingressMode || 'polling')}</code></small>`}
+        ${status?.webhookActive ? `<div class="tg-feedback" data-tone="warn" style="margin:6px 0">Active webhook detected (${esc(status.webhookUrl || 'configured')}). Clear it before polling updates.</div>` : ''}
+        ${status?.lastError ? `<div class="tg-feedback" data-tone="err" style="margin:6px 0">${esc(status.lastError)}</div>` : ''}
+        <label class="sheet-label" for="telegramTokenInput" style="margin-top:6px">${isConfigured ? 'Replace bot token (write-only)' : 'Bot API token (write-only)'}</label>
+        <input id="telegramTokenInput" class="sheet-input" type="password" placeholder="123456789:AAH..." autocomplete="off" spellcheck="false" />
+        <label class="tg-check-row" style="margin-top:4px"><input id="telegramClearWebhook" type="checkbox" checked /><span>Clear any conflicting webhook on save</span></label>
+        <div class="p2-actions p2-actions-2" style="margin-top:8px">
+          <button class="p2-btn is-primary" type="button" data-action="telegram-token-save">${isConfigured ? 'Update & verify' : 'Save & verify'}</button>
+          ${isConfigured ? '<button class="p2-btn" type="button" data-action="telegram-verify">Verify bot</button>' : '<button class="p2-btn" type="button" data-action="telegram">Refresh</button>'}
+        </div>
+        ${status?.webhookActive ? '<div class="p2-actions" style="margin-top:6px"><button class="p2-btn is-danger" type="button" data-action="telegram-webhook-clear">Clear active webhook</button></div>' : ''}
+        ${status?.tokenSource === 'store' ? '<div class="p2-actions" style="margin-top:6px"><button class="p2-btn is-danger" type="button" data-action="telegram-token-clear">Remove stored token</button></div>' : ''}
+      </div>
+      <div class="p2-card" style="margin-top:8px">
+        <strong>Step 3 & 4 · Pair & test delivery</strong>
+        ${isPaired ? `<small>Owner paired${status?.owner?.username ? ` (@${esc(status.owner.username)})` : ''}${status?.owner?.chatIdMasked ? ` · chat ${esc(status.owner.chatIdMasked)}` : ''}</small>` : '<small>No private owner chat paired yet.</small>'}
         ${Number(status?.lastUpdateId || 0) > 0 ? `<small>Last update ID: ${esc(status.lastUpdateId)}</small>` : ''}
+        <div class="p2-actions p2-actions-2" style="margin-top:8px">
+          <button class="p2-btn ${isConfigured && !isPaired ? 'is-primary' : ''}" type="button" data-action="telegram-pair" ${!isConfigured ? 'disabled' : ''}>${isPaired ? 'New pair code' : 'Pair chat'}</button>
+          <button class="p2-btn ${isPaired ? 'is-primary' : ''}" type="button" data-action="telegram-test" ${!isPaired ? 'disabled' : ''}>Send test</button>
+          <button class="p2-btn" type="button" data-action="telegram-poll" ${!isConfigured ? 'disabled' : ''}>Poll updates</button>
+          <button class="p2-btn" type="button" data-action="telegram-dispatch" ${!isPaired ? 'disabled' : ''}>Dispatch</button>
+        </div>
+        ${isPaired ? '<div class="p2-actions" style="margin-top:8px"><button class="p2-btn is-danger" type="button" data-action="telegram-revoke">Revoke paired owner</button></div>' : ''}
       </div>
       ${pairingBox}
-      <div class="p2-actions p2-actions-2" style="margin-top:10px">
-        <button class="p2-btn is-primary" type="button" data-action="telegram-pair">Create pairing code</button>
-        <button class="p2-btn" type="button" data-action="telegram-poll">Poll updates</button>
-        <button class="p2-btn" type="button" data-action="telegram-dispatch">Dispatch pending</button>
-        <button class="p2-btn" type="button" data-action="telegram">Refresh</button>
-      </div>
-      ${status?.paired ? '<div class="p2-actions" style="margin-top:8px"><button class="p2-btn is-danger" type="button" data-action="telegram-revoke">Revoke paired owner</button></div>' : ''}
-      <p class="sheet-note">Telegram bot credentials stay strictly on the daemon host and are never sent to the browser.</p>
+      ${prefsHtml}
+      ${recentHtml}
+      <p class="sheet-note">The agent uses <code>notify_owner</code> (no recipient argument) only for your paired private chat. Bot tokens stay strictly on the daemon host and are never returned to the browser, agent, or shell.</p>
     `, { kind: 'telegram' });
+
+    if (currentPairing && status?.ingressMode === 'polling') {
+      startTelegramPairingPoll(Number(currentPairing.expiresAt || 0));
+    }
   } catch (error) {
     openSheet('Telegram companion', `<div class="sheet-item"><strong>Could not load Telegram status</strong><p>${esc(error.message || 'Request failed')}</p></div>`, { kind: 'telegram' });
   }
@@ -3074,27 +3219,131 @@ document.addEventListener('click', async (event) => {
       }
     }
     else if (action === 'telegram') await openTelegram();
+    else if (action === 'telegram-token-save') {
+      const input = $('#telegramTokenInput');
+      const rawToken = input ? input.value.trim() : '';
+      const clearWebhook = Boolean($('#telegramClearWebhook')?.checked);
+      if (!rawToken) {
+        await openTelegram(activeTelegramPairing, { tone: 'warn', text: 'Paste your @BotFather token first.' });
+        return;
+      }
+      actionButton.disabled = true;
+      actionButton.textContent = 'Verifying…';
+      try {
+        const res = await state.client.telegramConfigureToken(rawToken, { verify: true, clearWebhook });
+        if (input) input.value = '';
+        const botName = res?.bot?.username ? `@${res.bot.username}` : (res?.bot?.firstName || 'bot');
+        const warn = res?.envOverrideWarning || res?.webhookWarning;
+        toast(`Connected ${botName}`);
+        await openTelegram(activeTelegramPairing, {
+          tone: warn ? 'warn' : 'ok',
+          text: warn ? `Connected ${botName}. Note: ${warn}` : `Connected ${botName}! Next: create a pairing code.`,
+        });
+      } catch (err) {
+        if (input) input.value = '';
+        await openTelegram(activeTelegramPairing, { tone: 'err', text: err?.message || 'Failed to verify bot token' });
+      }
+    }
+    else if (action === 'telegram-token-clear') {
+      if (!confirm('Remove the stored Telegram bot token from this daemon host?')) return;
+      const res = await state.client.telegramClearToken();
+      activeTelegramPairing = null;
+      await openTelegram(null, {
+        tone: res?.envTokenActive ? 'warn' : 'ok',
+        text: res?.envTokenActive ? 'Stored token removed, but TERMAGENT_TELEGRAM_BOT_TOKEN env var is still active.' : 'Stored Telegram bot token removed.',
+      });
+    }
+    else if (action === 'telegram-verify') {
+      try {
+        const res = await state.client.telegramVerify();
+        const botName = res?.bot?.username ? `@${res.bot.username}` : (res?.bot?.firstName || 'bot');
+        await openTelegram(activeTelegramPairing, {
+          tone: res?.webhookWarning ? 'warn' : 'ok',
+          text: res?.webhookWarning ? `Verified ${botName}. ${res.webhookWarning}` : `Verified ${botName} — ready for polling.`,
+        });
+      } catch (err) {
+        await openTelegram(activeTelegramPairing, { tone: 'err', text: err?.message || 'Verification failed' });
+      }
+    }
+    else if (action === 'telegram-webhook-clear') {
+      await state.client.telegramClearWebhook();
+      await openTelegram(activeTelegramPairing, { tone: 'ok', text: 'Webhook cleared. Polling mode is ready.' });
+    }
     else if (action === 'telegram-pair') {
       const challenge = await state.client.telegramCreatePairing();
       toast('Telegram pairing code created');
-      await openTelegram(challenge);
+      await openTelegram(challenge, { tone: 'ok', text: 'Open the link below or send /start in Telegram. Auto-polling is active.' });
+    }
+    else if (action === 'telegram-copy-pair') {
+      const cmd = actionButton.dataset.pairCmd || '';
+      if (cmd && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd).catch(() => undefined);
+        toast('Copied pairing command');
+      } else {
+        toast('Select the code box to copy');
+      }
+    }
+    else if (action === 'telegram-test') {
+      actionButton.disabled = true;
+      actionButton.textContent = 'Sending…';
+      try {
+        const res = await state.client.telegramTest();
+        const st = res?.record?.status || 'unknown';
+        await openTelegram(null, {
+          tone: st === 'delivered' ? 'ok' : st === 'pending' ? 'warn' : 'err',
+          text: st === 'delivered'
+            ? `Test message delivered (${res.record.externalId || 'sent'}). Check Telegram!`
+            : `Test message status: ${st}${res?.record?.lastError ? ` — ${res.record.lastError}` : ''}`,
+        });
+      } catch (err) {
+        await openTelegram(activeTelegramPairing, { tone: 'err', text: err?.message || 'Test send failed' });
+      }
     }
     else if (action === 'telegram-poll') {
       const res = await state.client.telegramPoll();
-      toast(`Polled Telegram (${res?.processed ?? (res?.updates?.length || 0)} update(s))`);
-      await openTelegram();
+      const count = res?.processed ?? (res?.updates?.length || 0);
+      toast(`Polled Telegram (${count} update(s))`);
+      await openTelegram(res?.paired ? null : activeTelegramPairing, {
+        tone: res?.paired ? 'ok' : 'warn',
+        text: res?.paired ? 'Paired! Your bot replied in Telegram.' : `Polled ${count} update(s).`,
+      });
     }
     else if (action === 'telegram-dispatch') {
       const res = await state.client.telegramDispatchPending();
       toast(`Dispatched ${res?.delivered ?? 0} notification(s)`);
       if (state.sheetKind === 'automations') await openAutomations({ tab: 'notifications' });
-      else await openTelegram();
+      else await openTelegram(activeTelegramPairing, {
+        tone: (res?.failed || 0) > 0 || (res?.unknown || 0) > 0 ? 'warn' : 'ok',
+        text: `Dispatched: delivered=${res?.delivered ?? 0}, retried=${res?.retried ?? 0}, failed=${res?.failed ?? 0}, unknown=${res?.unknown ?? 0}.`,
+      });
+    }
+    else if (action === 'telegram-prefs-save') {
+      const categories = {};
+      document.querySelectorAll('[data-tg-cat]').forEach((el) => {
+        categories[el.dataset.tgCat] = Boolean(el.checked);
+      });
+      const patch = {
+        enabled: Boolean($('#tgPrefEnabled')?.checked),
+        minImportance: $('#tgPrefMinImportance')?.value || 'normal',
+        categories,
+        quietHours: {
+          enabled: Boolean($('#tgPrefQuietEnabled')?.checked),
+          startHour: Math.max(0, Math.min(23, Number($('#tgPrefQuietStart')?.value ?? 22) || 0)),
+          endHour: Math.max(0, Math.min(23, Number($('#tgPrefQuietEnd')?.value ?? 7) || 0)),
+          timezoneOffsetMinutes: -new Date().getTimezoneOffset(),
+          allowUrgent: true,
+        },
+      };
+      await state.client.updateNotificationPreferences(patch);
+      toast('Notification preferences saved');
+      await openTelegram(activeTelegramPairing, { tone: 'ok', text: 'Notification preferences saved.' });
     }
     else if (action === 'telegram-revoke') {
       if (!confirm('Revoke the paired Telegram owner?')) return;
       await state.client.telegramRevoke();
+      activeTelegramPairing = null;
       toast('Telegram owner revoked');
-      await openTelegram();
+      await openTelegram(null, { tone: 'warn', text: 'Telegram owner pairing revoked.' });
     }
     else if (action === 'automations') await openAutomations({ tab: 'schedules' });
     else if (action === 'automations-tab') await openAutomations({ tab: actionButton.dataset.tab || 'schedules' });

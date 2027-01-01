@@ -1314,15 +1314,70 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
         }
         case 'telegram': {
           const parts = arg.split(/\s+/).filter(Boolean)
-          const sub = (parts[0] || 'status').toLowerCase()
-          if (sub === 'status') {
+          const sub = (parts[0] || '').toLowerCase()
+          const telegramCallbacks = {
+            refresh: async () => {
+              const [status, prefsRes, notifs] = await Promise.all([
+                client.telegramStatus(),
+                client.getNotificationPreferences().catch(() => undefined),
+                client.listNotifications({ status: 'pending' }).catch(() => ({ records: [] })),
+              ])
+              return { status, preferences: prefsRes?.preferences, pendingCount: notifs.records.length }
+            },
+            configureToken: (botToken: string, options?: { clearWebhook?: boolean }) => client.telegramConfigureToken(botToken, { verify: true, clearWebhook: options?.clearWebhook }),
+            clearToken: () => client.telegramClearToken(),
+            verify: () => client.telegramVerify(),
+            clearWebhook: () => client.telegramClearWebhook(),
+            createPairing: () => client.telegramCreatePairing(),
+            poll: () => client.telegramPoll(),
+            dispatch: () => client.telegramDispatchPending(),
+            sendTest: () => client.telegramTest(),
+            revoke: () => client.telegramRevoke(),
+            updatePreferences: (patch: Record<string, unknown>) => client.updateNotificationPreferences(patch),
+          }
+          if ((!sub || sub === 'setup' || sub === 'wizard' || sub === 'ui') && interactive && ui) {
+            await ui.openTelegramManager(telegramCallbacks, sub === 'setup' ? 'token' : 'overview')
+            return false
+          }
+          if (!sub || sub === 'status') {
             const st = await client.telegramStatus()
-            write(`Telegram companion: ingress=${st.ingressMode} · tokenConfigured=${st.tokenConfigured} · paired=${st.paired}${st.owner ? ` (${st.owner.chatIdMasked})` : ''} · lastUpdateId=${st.lastUpdateId}`)
+            const botPart = st.bot?.username ? ` · bot=@${st.bot.username}` : ''
+            const ownerPart = st.paired ? ` · paired=${st.owner?.username ? `@${st.owner.username} ` : ''}(${st.owner?.chatIdMasked || 'owner'})` : ' · paired=no'
+            const errPart = st.lastError ? ` · lastError=${st.lastError}` : ''
+            write(`Telegram companion: ingress=${st.ingressMode} · token=${st.tokenConfigured ? st.tokenSource : 'missing'}${botPart}${ownerPart} · lastUpdateId=${st.lastUpdateId}${errPart}`)
+            if (!st.tokenConfigured) write('Setup: run /telegram in interactive mode (or open Telegram in Web View) to paste your @BotFather token.')
             return false
           }
           if (sub === 'pair') {
             const ch = await client.telegramCreatePairing()
             write(`One-time Telegram pairing code (expires ${new Date(ch.expiresAt).toISOString()}): /start ${ch.code}`)
+            if (ch.deepLink) write(`Open in Telegram: ${ch.deepLink}`)
+            if (ch.pollingActive) write('Auto-polling is active; your bot will reply as soon as you send /start.')
+            return false
+          }
+          if (sub === 'verify') {
+            const res = await client.telegramVerify()
+            write(`Verified @${res.bot.username || res.bot.id}${res.webhookWarning ? ` · warning: ${res.webhookWarning}` : ' · polling ready'}`)
+            return false
+          }
+          if (sub === 'test') {
+            const custom = parts.slice(1).join(' ').trim()
+            const res = await client.telegramTest(custom ? { summary: custom } : {})
+            write(`Telegram test message: status=${res.record.status}${res.record.externalId ? ` (${res.record.externalId})` : ''}${res.record.lastError ? ` · ${res.record.lastError}` : ''}`)
+            return false
+          }
+          if (sub === 'token') {
+            if ((parts[1] || '').toLowerCase() === 'clear') {
+              const res = await client.telegramClearToken()
+              write(res.envTokenActive ? 'Stored token removed; TERMAGENT_TELEGRAM_BOT_TOKEN env var is still active.' : 'Stored Telegram bot token removed.')
+              return false
+            }
+            warn('Do not pass raw bot tokens in slash commands (they are saved in history). Run /telegram setup to enter your token safely with masked input.')
+            return false
+          }
+          if (sub === 'webhook' && (parts[1] || '').toLowerCase() === 'clear') {
+            await client.telegramClearWebhook()
+            write('Telegram webhook cleared. Polling mode is ready.')
             return false
           }
           if (sub === 'revoke') {
@@ -1337,10 +1392,11 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           }
           if (sub === 'poll') {
             const res = await client.telegramPoll()
-            write(`Telegram poll: processed=${res.processed}${res.paired ? ' · owner paired' : ''}`)
+            const count = res.processed ?? res.updates?.length ?? 0
+            write(`Telegram poll: processed=${count}${res.paired ? ' · owner paired' : ''}`)
             return false
           }
-          warn('Usage: /telegram [status|pair|poll|revoke|dispatch]')
+          warn('Usage: /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]')
           return false
         }
         case 'schedule': {
@@ -1582,7 +1638,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
     onEscape: () => ui?.interruptActiveTurn() ?? false,
     onOverlayKey: async key => { await ui?.handleInputOverlayKey(key) },
     isOverlayActive: () => Boolean(ui?.isInputOverlayActive()),
-    isModalActive: () => Boolean(ui?.isPermissionActive() || ui?.isQuestionActive() || ui?.isInspectorActive()),
+    isModalActive: () => Boolean(ui?.isProviderManagerActive() || ui?.isPluginManagerActive() || ui?.isTelegramManagerActive() || ui?.isPermissionActive() || ui?.isQuestionActive() || ui?.isInspectorActive()),
     onReadStateChange: active => ui?.setEditorReading(active),
   })
 

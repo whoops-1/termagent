@@ -1189,3 +1189,113 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline-offs
 .cf-callout .sheet-note {
   margin: 2px 0 0;
 }
+.tg-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.tg-step {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--r-s);
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-step.is-done {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 40%, var(--line));
+  background: var(--green-bg);
+}
+.tg-step.is-active {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+  background: var(--blue-bg);
+}
+.tg-steps-list {
+  margin: 6px 0 10px;
+  padding-left: 18px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  list-style: decimal;
+}
+.tg-feedback {
+  padding: 8px 10px;
+  border-radius: var(--r-m);
+  border: 1px solid var(--line-2);
+  font-size: 12.5px;
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+.tg-feedback[data-tone="ok"] { background: var(--green-bg); color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, var(--line)); }
+.tg-feedback[data-tone="warn"] { background: var(--amber-bg); color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, var(--line)); }
+.tg-feedback[data-tone="err"] { background: var(--red-bg); color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, var(--line)); }
+.tg-link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+.tg-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  padding: 4px 0;
+  cursor: pointer;
+}
+.tg-check-row input[type="checkbox"] {
+  accent-color: var(--blue);
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.tg-bot-handle {
+  font-size: 12.5px !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-prefs-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2px;
+  margin: 6px 0 8px;
+}
+.tg-quiet-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+.tg-outbox-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.tg-outbox-row:first-of-type { border-top: 0; }
+.tg-outbox-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+@media (max-width: 420px) {
+  .tg-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

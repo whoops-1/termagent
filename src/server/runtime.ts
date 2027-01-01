@@ -48,6 +48,14 @@ import type { ChatDocumentAttachment, ChatImageAttachment } from '../protocol/ap
 import type { LiveEventKind } from '../protocol/types.js'
 import type { QuestionPrompt, QuestionResponse } from '../tools/types.js'
 import type { DaemonOwnerPublicInfo } from './daemon-owner.js'
+import {
+  NotificationOutbox,
+  TelegramCompanion,
+  TelegramRuntimeService,
+  createNotifyOwnerTool,
+  intentFromRuntimeEvent,
+  type TelegramIngressMode,
+} from '../notifications/index.js'
 
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>
 
@@ -107,6 +115,30 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
     return resolved.resolution.decision
   })
   const registry=new ToolRegistry(gate)
+  const notificationOutbox=new NotificationOutbox()
+  const telegramIngressEnv=(process.env.TERMAGENT_TELEGRAM_INGRESS_MODE||'polling').trim().toLowerCase()
+  const telegramIngressMode:TelegramIngressMode=telegramIngressEnv==='webhook'||telegramIngressEnv==='none'?telegramIngressEnv:'polling'
+  const envTelegramToken=(process.env.TERMAGENT_TELEGRAM_BOT_TOKEN||process.env.TELEGRAM_BOT_TOKEN||'').trim()||undefined
+  const telegramCompanion=new TelegramCompanion({
+    botToken:envTelegramToken,
+    tokenSource:envTelegramToken?'env':undefined,
+    webhookSecret:process.env.TERMAGENT_TELEGRAM_WEBHOOK_SECRET||process.env.TELEGRAM_WEBHOOK_SECRET,
+    ingressMode:telegramIngressMode,
+  })
+  const telegramService=new TelegramRuntimeService({
+    outbox:notificationOutbox,
+    telegram:telegramCompanion,
+    projectId:path.basename(path.resolve(cwd)),
+  })
+  registry.add(createNotifyOwnerTool({
+    outbox:notificationOutbox,
+    policy:{
+      isOwnerPaired:()=>telegramCompanion.isOwnerPaired(),
+      projectId:path.basename(path.resolve(cwd)),
+    },
+    onEnqueued:async(_id,signal)=>{ await telegramService.flushNow(5,signal) },
+  }))
+  void telegramCompanion.getStatus().then(st=>{ if(st.tokenConfigured && st.hasPendingChallenge && !st.paired && st.ingressMode==='polling') telegramService.ensurePairingPoller() }).catch(()=>undefined)
   builtinTools({timeout:cfg.shellTimeoutMs,maxOutput:cfg.maxOutputBytes,toolOutputMaxLines:cfg.toolOutputMaxLines,toolOutputMaxBytes:cfg.toolOutputMaxBytes,toolOutputRetentionDays:cfg.toolOutputRetentionDays}).forEach(t=>registry.add(t)); registry.add(questionTool(store))
   // Provider descriptors must be registered before the second config hydration:
   // OAuth profiles resolve their credential through the descriptor's token endpoint.
@@ -154,7 +186,7 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
   let kickQueue:(sessionId:string)=>Promise<void> = async()=>{}
   let repositoryMap=await buildRepositoryMap(cwd)
   const runtime:any = {
-    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
+    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,notificationOutbox,telegramCompanion,telegramService,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
     async reloadProviderConfiguration(){
       // Build and validate the replacement completely before publishing it. Any
       // invalid routing target or unavailable credential leaves the live router
@@ -244,9 +276,25 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
         const retrieved=await retrieveContext(repositoryMap,prompt,{maxFiles:repoBudget.retrievalFiles,maxBytes:repoBudget.retrievalBytes,maxTokens:repoBudget.retrievalTokens,maxFileBytes:repoBudget.retrievalFileBytes,lspEvidence:lspRuntime.documents?.retrievalEvidence(),sessionEvidence:retrievalSessionEvidence})
         if(controller.signal.aborted) throw controller.signal.reason || new Error('Prompt interrupted')
         const agent=new Agent(selectedProvider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,onStatus,skills,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification,tasks)
-        return await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:opts.autonomous,mode,customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
+        const result = await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:opts.autonomous,mode,customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
+        void (async()=>{
+          if(!(await telegramCompanion.isOwnerPaired())) return
+          const prefs=await notificationOutbox.getPreferences()
+          if(prefs.categories['run.completed']!==true) return
+          const intent=intentFromRuntimeEvent({type:'run.completed',projectId:path.basename(path.resolve(cwd)),sessionId,runId:streamId,title:'Agent run completed',summary:typeof result==='string'&&result.trim()?result.slice(0,260):'The requested task finished.'})
+          if(intent){ await notificationOutbox.enqueue(intent); telegramService.scheduleDispatchSoon() }
+        })().catch(()=>undefined)
+        return result
       } catch(error) {
         finalState=controller.signal.aborted?'interrupted':'failed'
+        if(!controller.signal.aborted){
+          const errText=error instanceof Error?error.message:String(error)
+          void (async()=>{
+            if(!(await telegramCompanion.isOwnerPaired())) return
+            const intent=intentFromRuntimeEvent({type:'run.failed',projectId:path.basename(path.resolve(cwd)),sessionId,runId:streamId,title:'Agent run failed',error:errText})
+            if(intent){ await notificationOutbox.enqueue(intent); telegramService.scheduleDispatchSoon() }
+          })().catch(()=>undefined)
+        }
         throw error
       } finally {
         if(opts.signal)opts.signal.removeEventListener('abort',forwardAbort)
@@ -301,6 +349,7 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
     },
     async close(){
       shuttingDown=true
+      telegramService.close()
       await commandAuth.close()
       for(const controller of activeControllers.values())controller.abort()
       await Promise.all([...activeRunCompletions.values()])

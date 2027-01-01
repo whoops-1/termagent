@@ -29,6 +29,7 @@ import {
 } from './provider-model-picker.js'
 import type { TodoItem } from '../tools/todo.js'
 import { PluginManagerController, type PluginManagerCallbacks, type PluginManagerMode, type PluginManagerSnapshot } from './tui/plugin-manager.js'
+import { TelegramManagerController, type TelegramManagerCallbacks, type TelegramManagerScreen } from './tui/telegram-manager.js'
 import { detectColorCapability } from '../design-system/ansi.js'
 import { renderActivity } from '../design-system/activity.js'
 import { animationFrame, elapsedSecondsSince, renderCompletion, renderStartup } from '../design-system/motion.js'
@@ -217,6 +218,10 @@ const COMMAND_DESCRIPTIONS: Record<string, string> = {
   models: 'List configured models and routing roles',
   vim: 'Toggle Vim-style prompt editing',
   auto: 'Run an autonomous coding task',
+  telegram: 'Set up and manage Telegram owner companion',
+  notify: 'Inspect notification outbox and preferences',
+  health: 'Inspect daemon health and watchdog status',
+  schedule: 'Manage scheduled automations',
   clear: 'Clear the visible conversation',
   quit: 'Exit TermAgent',
   exit: 'Exit TermAgent',
@@ -386,6 +391,12 @@ export class TerminalUI {
   private pluginManagerEscape = ''
   private pluginManagerEscapeTimer: ReturnType<typeof setTimeout> | undefined
   private pluginManagerInputBuffer = ''
+  private telegramManager: TelegramManagerController | null = null
+  private telegramManagerResolver: ((value: string | undefined) => void) | null = null
+  private telegramManagerEscape = ''
+  private telegramManagerEscapeTimer: ReturnType<typeof setTimeout> | undefined
+  private telegramManagerInputBuffer = ''
+  private telegramManagerPasteBuffer: string | null = null
   private providerManagerEscape = ''
   private providerManagerEscapeTimer: ReturnType<typeof setTimeout> | undefined
   private modelPicker: PendingModelPicker | null = null
@@ -464,6 +475,7 @@ export class TerminalUI {
     this.cancelQuestion()
     this.cancelProviderManager()
     this.cancelPluginManager()
+    this.cancelTelegramManager()
     this.closeInspector(false)
     this.endAgentTurn()
     this.output.off?.('resize', this.onResize)
@@ -475,6 +487,7 @@ export class TerminalUI {
     if (this.permissionEscapeTimer) clearTimeout(this.permissionEscapeTimer)
     if (this.providerManagerEscapeTimer) clearTimeout(this.providerManagerEscapeTimer)
     if (this.pluginManagerEscapeTimer) clearTimeout(this.pluginManagerEscapeTimer)
+    if (this.telegramManagerEscapeTimer) clearTimeout(this.telegramManagerEscapeTimer)
     if (this.modelPickerEscapeTimer) clearTimeout(this.modelPickerEscapeTimer)
     if (this.inspectorEscapeTimer) clearTimeout(this.inspectorEscapeTimer)
     if (this.activityTimer) clearInterval(this.activityTimer)
@@ -824,7 +837,7 @@ export class TerminalUI {
 
   /** Keep exactly one TTY input owner for the active editor/turn/inspector state. */
   private syncTurnInputOwnership() {
-    if (!this.inputStream.isTTY || this.permission || this.question || this.providerManager || this.modelPicker || this.pluginManager) return
+    if (!this.inputStream.isTTY || this.permission || this.question || this.providerManager || this.modelPicker || this.pluginManager || this.telegramManager) return
     this.inputStream.off('data', this.onTurnInput)
     this.inputStream.off('data', this.onInspectorData)
     if (this.editorReading) return
@@ -985,6 +998,7 @@ export class TerminalUI {
   isProviderManagerActive() { return this.providerManager !== null }
   isModelPickerActive() { return this.modelPicker !== null }
   isPluginManagerActive() { return this.pluginManager !== null }
+  isTelegramManagerActive() { return this.telegramManager !== null }
   isInspectorActive() { return this.inspector !== null }
   setEditorReading(active: boolean) {
     if (this.editorReading === active) return
@@ -1034,6 +1048,7 @@ export class TerminalUI {
     if (!this.active || !this.inputStream.isTTY) return undefined
     this.closeInspector(false)
     this.cancelPluginManager()
+    this.cancelTelegramManager()
     this.cancelModelPicker()
     if (this.permission) this.cancelPermission('deny')
     if (this.question) this.cancelQuestion()
@@ -1078,6 +1093,7 @@ export class TerminalUI {
     if (!this.active || !this.inputStream.isTTY) return undefined
     this.closeInspector(false)
     this.cancelPluginManager()
+    this.cancelTelegramManager()
     this.cancelProviderManager()
     if (this.permission) this.cancelPermission('deny')
     if (this.question) this.cancelQuestion()
@@ -1224,6 +1240,7 @@ export class TerminalUI {
   async openPluginManager(callbacks: PluginManagerCallbacks, mode: PluginManagerMode = 'plugins', initialQuery = ''): Promise<string | undefined> {
     if (!this.active || !this.inputStream.isTTY || this.turnActive) return undefined
     this.closeInspector(false)
+    this.cancelTelegramManager()
     if (this.permission) this.cancelPermission('deny')
     if (this.question) this.cancelQuestion()
     this.completion = null
@@ -1272,6 +1289,149 @@ export class TerminalUI {
 
   private cancelPluginManager() {
     if (this.pluginManager) this.closePluginManager()
+  }
+
+  async openTelegramManager(callbacks: TelegramManagerCallbacks, initialScreen: TelegramManagerScreen = 'overview'): Promise<string | undefined> {
+    if (!this.active || !this.inputStream.isTTY || this.turnActive) return undefined
+    this.closeInspector(false)
+    this.cancelPluginManager()
+    this.cancelProviderManager()
+    this.cancelModelPicker()
+    if (this.permission) this.cancelPermission('deny')
+    if (this.question) this.cancelQuestion()
+    this.completion = null
+    let snapshot: Awaited<ReturnType<TelegramManagerCallbacks['refresh']>>
+    try {
+      snapshot = await callbacks.refresh()
+    } catch (error) {
+      this.system(`Telegram: ${error instanceof Error ? error.message : String(error)}`, 'error')
+      return undefined
+    }
+    return await new Promise<string | undefined>((resolve) => {
+      const controller = new TelegramManagerController(
+        callbacks,
+        snapshot,
+        this.theme,
+        this.colorCapability,
+        initialScreen,
+        () => { if (this.telegramManager === controller) this.scheduleRender() },
+      )
+      this.telegramManager = controller
+      this.telegramManagerResolver = resolve
+      this.telegramManagerEscape = ''
+      this.telegramManagerInputBuffer = ''
+      this.telegramManagerPasteBuffer = null
+      this.promptFocused = false
+      this.status = ''
+      this.setActivity('idle', '')
+      if (this.inputStream.isTTY) {
+        this.inputStream.setRawMode?.(true)
+        this.inputStream.resume()
+        this.inputStream.setEncoding('utf8')
+      }
+      this.render()
+      this.inputStream.on('data', this.onTelegramManagerData)
+    })
+  }
+
+  private closeTelegramManager(message?: string) {
+    if (!this.telegramManager) return
+    this.inputStream.off('data', this.onTelegramManagerData)
+    if (this.telegramManagerEscapeTimer) { clearTimeout(this.telegramManagerEscapeTimer); this.telegramManagerEscapeTimer = undefined }
+    this.telegramManager.dispose()
+    this.telegramManager = null
+    this.telegramManagerEscape = ''
+    this.telegramManagerInputBuffer = ''
+    this.telegramManagerPasteBuffer = null
+    if (this.inputStream.isTTY) {
+      this.inputStream.setRawMode?.(false)
+      this.inputStream.pause?.()
+    }
+    this.promptFocused = !this.turnActive
+    const resolve = this.telegramManagerResolver
+    this.telegramManagerResolver = null
+    if (message) this.system(message)
+    resolve?.(message)
+    this.scheduleRender()
+  }
+
+  private cancelTelegramManager() {
+    if (this.telegramManager) this.closeTelegramManager()
+  }
+
+  private onTelegramManagerData = (chunk: string | Uint8Array) => {
+    const manager = this.telegramManager
+    if (!manager) return
+    const decoded = typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk)
+    let text = this.telegramManagerInputBuffer + decoded
+    this.telegramManagerInputBuffer = ''
+
+    const runKey = async (key: string) => {
+      const result = await manager.handleKey(key)
+      if (this.telegramManager !== manager) return
+      if (result === 'close') this.closeTelegramManager()
+      this.scheduleRender()
+    }
+
+    let i = 0
+    while (i < text.length) {
+      if (this.telegramManagerPasteBuffer !== null) {
+        const endIdx = text.indexOf('\x1b[201~', i)
+        if (endIdx < 0) {
+          this.telegramManagerPasteBuffer += text.slice(i)
+          break
+        }
+        this.telegramManagerPasteBuffer += text.slice(i, endIdx)
+        const pasted = this.telegramManagerPasteBuffer
+        this.telegramManagerPasteBuffer = null
+        i = endIdx + 6
+        void runKey(`paste:${pasted}`)
+        continue
+      }
+      const remainder = text.slice(i)
+      if (remainder.startsWith('\x1b[200~')) {
+        this.telegramManagerPasteBuffer = ''
+        i += 6
+        continue
+      }
+      if (remainder.startsWith(`${CSI}A`)) { void runKey('up'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}B`)) { void runKey('down'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}C`)) { void runKey('right'); i += 3; continue }
+      if (remainder.startsWith(`${CSI}D`)) { void runKey('left'); i += 3; continue }
+      if (/^\x1b\[[0-9;?]*$/.test(remainder)) {
+        this.telegramManagerInputBuffer = remainder
+        break
+      }
+      const ch = text[i]!
+      if (ch === '\x1b') {
+        if (remainder === '\x1b') {
+          this.telegramManagerEscape = '\x1b'
+          if (this.telegramManagerEscapeTimer) clearTimeout(this.telegramManagerEscapeTimer)
+          this.telegramManagerEscapeTimer = setTimeout(() => {
+            if (this.telegramManagerEscape === '\x1b') {
+              this.telegramManagerEscape = ''
+              void runKey('escape')
+            }
+          }, 120)
+          i++
+          continue
+        }
+        i++
+        continue
+      }
+      if (this.telegramManagerEscape) {
+        this.telegramManagerEscape = ''
+        if (this.telegramManagerEscapeTimer) { clearTimeout(this.telegramManagerEscapeTimer); this.telegramManagerEscapeTimer = undefined }
+      }
+      if (ch === '\x03') { void runKey('ctrl+c'); i++; continue }
+      if (ch === '\x12') { void runKey('ctrl+r'); i++; continue }
+      if (ch === '\x15') { void runKey('ctrl+u'); i++; continue }
+      if (ch === '\t') { void runKey('tab'); i++; continue }
+      if (ch === '\r' || ch === '\n') { void runKey('enter'); i++; continue }
+      if (ch === '\x7f' || ch === '\b') { void runKey('backspace'); i++; continue }
+      void runKey(ch)
+      i++
+    }
   }
 
   private onPluginManagerData = (chunk: string | Uint8Array) => {
@@ -2330,10 +2490,10 @@ export class TerminalUI {
     this.lastSize = { width, height }
 
     const footerLines = 1
-    const completionActive = Boolean(this.completion?.items.length) && !this.inspector && !this.permission && !this.question && !this.providerManager && !this.modelPicker && !this.pluginManager
+    const completionActive = Boolean(this.completion?.items.length) && !this.inspector && !this.permission && !this.question && !this.providerManager && !this.modelPicker && !this.pluginManager && !this.telegramManager
     const showSplash = this.entries.length === 0 && !this.turnActive && !completionActive
     const inspectorActive = Boolean(this.inspector)
-    const modalActive = inspectorActive || Boolean(this.providerManager || this.modelPicker || this.pluginManager)
+    const modalActive = inspectorActive || Boolean(this.providerManager || this.modelPicker || this.pluginManager || this.telegramManager)
     const showSidebar = !showSplash && !modalActive && width >= 112 && height >= 16
     const sidebarWidth = showSidebar ? Math.min(34, Math.max(28, Math.floor(width * 0.25))) : 0
     const mainWidth = showSidebar ? width - sidebarWidth - 1 : width
@@ -2480,6 +2640,7 @@ export class TerminalUI {
 
   private renderBlockingModalScreen(width: number, height: number) {
     if (this.pluginManager) return this.renderPluginManagerScreen(width, height)
+    if (this.telegramManager) return this.renderTelegramManagerScreen(width, height)
     if (this.modelPicker) return this.renderModelPickerScreen(width, height)
     const pending = this.providerManager!
     const content = this.providerManagerContent(Math.min(86, width - 6), Math.max(8, height - 10))
@@ -2611,6 +2772,27 @@ export class TerminalUI {
       theme: this.theme,
       capability: this.colorCapability,
       tone: 'info',
+      maxWidth: dialogMaxWidth,
+      preserveAnsi: true,
+    })
+  }
+
+  private renderTelegramManagerScreen(width: number, height: number) {
+    const manager = this.telegramManager!
+    const dialogMaxWidth = Math.max(24, Math.min(96, width))
+    const innerWidth = Math.max(20, dialogMaxWidth - 4)
+    const innerHeight = Math.max(8, height - 7)
+    const content = manager.renderDialogContent(innerWidth, innerHeight)
+    return renderDialogFrame({
+      width,
+      height,
+      title: content.title,
+      subtitle: content.subtitle,
+      content: content.lines,
+      footer: content.footer,
+      theme: this.theme,
+      capability: this.colorCapability,
+      tone: content.tone,
       maxWidth: dialogMaxWidth,
       preserveAnsi: true,
     })

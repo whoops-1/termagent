@@ -713,20 +713,35 @@ export class TermAgentClient {
   recoverOutboxClaims(): Promise<{ recoveredPending: number; markedUnknown: number }> {
     return this.json(apiPath.notificationRecover(), 'POST', {})
   }
-  telegramStatus(): Promise<import('../notifications/telegram.js').TelegramCompanionStatus> {
+  telegramStatus(): Promise<import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean }> {
     return this.request(apiPath.telegramStatus())
   }
-  telegramCreatePairing(): Promise<{ code: string; expiresAt: number; ttlMs: number }> {
+  telegramCreatePairing(): Promise<import('../notifications/telegram.js').TelegramPairingChallenge & { pollingActive?: boolean }> {
     return this.json(apiPath.telegramPair(), 'POST', {})
   }
-  telegramRevoke(): Promise<{ revoked: boolean; status: import('../notifications/telegram.js').TelegramCompanionStatus }> {
+  telegramRevoke(): Promise<{ revoked: boolean; status: import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean } }> {
     return this.json(apiPath.telegramRevoke(), 'POST', {})
   }
   telegramDispatchPending(maxBatch = 10): Promise<import('../notifications/outbox.js').DispatchBatchSummary> {
     return this.json(apiPath.telegramDispatch(), 'POST', { maxBatch })
   }
-  telegramPoll(maxUpdates = 20): Promise<{ processed: number; paired?: boolean; results?: unknown[] }> {
+  telegramPoll(maxUpdates = 20): Promise<{ processed: number; paired?: boolean; updates?: import('../notifications/telegram.js').TelegramInboundResult[]; status?: import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean } }> {
     return this.json(apiPath.telegramPoll(), 'POST', { maxUpdates })
+  }
+  telegramConfigureToken(botToken: string, options: { verify?: boolean; clearWebhook?: boolean } = {}): Promise<{ ok: true; bot?: import('../notifications/telegram.js').TelegramBotIdentity; webhookActive: boolean; webhookUrl?: string; webhookWarning?: string; envOverrideWarning?: string; status: import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean } }> {
+    return this.json(apiPath.telegramToken(), 'POST', { botToken, ...options })
+  }
+  telegramClearToken(): Promise<{ removed: boolean; envTokenActive: boolean; status: import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean } }> {
+    return this.remove(apiPath.telegramToken())
+  }
+  telegramVerify(): Promise<{ ok: true; bot: import('../notifications/telegram.js').TelegramBotIdentity; webhookActive: boolean; webhookUrl?: string; webhookWarning?: string; status: import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean } }> {
+    return this.json(apiPath.telegramVerify(), 'POST', {})
+  }
+  telegramClearWebhook(): Promise<{ ok: boolean; status: import('../notifications/telegram.js').TelegramCompanionStatus & { pollingActive?: boolean } }> {
+    return this.json(apiPath.telegramWebhookClear(), 'POST', {})
+  }
+  telegramTest(input: { title?: string; summary?: string } = {}): Promise<import('../notifications/worker.js').TelegramTestMessageResult> {
+    return this.json(apiPath.telegramTest(), 'POST', input)
   }
   listSchedules(includeRemoved = false): Promise<{ schedules: import('../automation/types.js').ScheduleRecord[] }> {
     return this.request(apiPath.schedules(includeRemoved))

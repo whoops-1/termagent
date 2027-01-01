@@ -11,11 +11,14 @@ import type {
 } from './types.js'
 
 export const TELEGRAM_STATE_SCHEMA = 'termagent-telegram-companion-v1'
+export const TELEGRAM_CREDENTIALS_SCHEMA = 'termagent-telegram-credentials-v1'
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 const TELEGRAM_SAFE_TEXT_LIMIT = 3900
 const MAX_PROCESSED_UPDATES = 256
+export const TELEGRAM_BOT_TOKEN_RE = /^\d{5,15}:[A-Za-z0-9_-]{20,120}$/
 
 export type TelegramIngressMode = 'none' | 'polling' | 'webhook'
+export type TelegramTokenSource = 'option' | 'env' | 'store' | 'none'
 
 export interface TelegramOwnerPairing {
   readonly chatId: number
@@ -33,6 +36,20 @@ export interface TelegramPendingChallenge {
   readonly consumedAt?: number
 }
 
+export interface TelegramBotIdentity {
+  readonly id: number
+  readonly username?: string
+  readonly firstName?: string
+  readonly verifiedAt?: number
+}
+
+export interface TelegramWebhookInfo {
+  readonly active: boolean
+  readonly url?: string
+  readonly pendingUpdateCount?: number
+  readonly lastErrorMessage?: string
+}
+
 export interface TelegramCompanionState {
   readonly schema: typeof TELEGRAM_STATE_SCHEMA
   readonly updatedAt: number
@@ -42,6 +59,11 @@ export interface TelegramCompanionState {
   readonly failedAttempts: number[]
   readonly lastUpdateId: number
   readonly processedUpdateIds: number[]
+  readonly bot?: TelegramBotIdentity
+  readonly webhookActive?: boolean
+  readonly webhookUrl?: string
+  readonly lastPollAt?: number
+  readonly lastError?: string
 }
 
 export interface TelegramChat {
@@ -71,12 +93,6 @@ export interface TelegramUpdate {
   readonly message?: TelegramMessage
 }
 
-export interface TelegramBotIdentity {
-  readonly id: number
-  readonly username?: string
-  readonly firstName?: string
-}
-
 export interface TelegramInboundResult {
   readonly updateId: number
   readonly handled: boolean
@@ -92,21 +108,42 @@ export interface TelegramInboundResult {
     | 'deferred_control_command'
     | 'ignored'
   readonly replyText?: string
+  readonly replySent?: boolean
+  readonly replyError?: string
   readonly owner?: TelegramOwnerPairing
 }
 
 export interface TelegramCompanionStatus {
   readonly ingressMode: TelegramIngressMode
   readonly tokenConfigured: boolean
+  readonly tokenSource: TelegramTokenSource
   readonly paired: boolean
-  readonly owner?: Omit<TelegramOwnerPairing, 'chatId'> & { readonly chatIdMasked: string }
+  readonly owner?: Omit<TelegramOwnerPairing, 'chatId' | 'userId'> & { readonly chatIdMasked: string }
+  readonly bot?: TelegramBotIdentity
+  readonly webhookActive?: boolean
+  readonly webhookUrl?: string
   readonly hasPendingChallenge: boolean
+  readonly pairingExpiresAt?: number
   readonly lastUpdateId: number
+  readonly lastPollAt?: number
+  readonly lastError?: string
+}
+
+export interface TelegramPairingChallenge {
+  readonly code: string
+  readonly expiresAt: number
+  readonly ttlMs: number
+  readonly botUsername?: string
+  readonly deepLink?: string
 }
 
 export interface TelegramCompanionOptions {
-  /** Daemon-only Telegram Bot API token. Never persisted to disk or exposed to child processes. */
+  /** Daemon-only Telegram Bot API token. Never persisted to state.json or exposed to child processes. */
   readonly botToken?: string
+  /** Optional explicit source label when botToken is supplied (defaults to 'option'). */
+  readonly tokenSource?: Exclude<TelegramTokenSource, 'none' | 'store'>
+  /** Whether to read/write <telegramDir>/credentials.json (0600) when no explicit token is active. Defaults to true. */
+  readonly useCredentialStore?: boolean
   readonly apiBaseUrl?: string
   readonly ingressMode?: TelegramIngressMode
   readonly webhookSecret?: string
@@ -204,6 +241,7 @@ async function atomicWriteJson(filePath: string, payload: unknown): Promise<void
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
   const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
   await fs.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+  await fs.chmod(tmp, 0o600).catch(() => undefined)
   await fs.rename(tmp, filePath)
 }
 
@@ -260,9 +298,12 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
   readonly channel = 'telegram'
   readonly dir: string
   readonly statePath: string
+  readonly credentialsPath: string
   readonly ingressMode: TelegramIngressMode
   private readonly lockPath: string
-  private readonly botToken?: string
+  private readonly explicitBotToken?: string
+  private readonly explicitTokenSource?: Exclude<TelegramTokenSource, 'none' | 'store'>
+  private readonly useCredentialStore: boolean
   private readonly apiBaseUrl: string
   private readonly webhookSecret?: string
   private readonly minChatIntervalMs: number
@@ -278,8 +319,11 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
     const paths = createRuntimePaths({ stateRoot: options.stateRoot })
     this.dir = options.telegramDir ?? paths.telegramDir
     this.statePath = path.join(this.dir, 'state.json')
+    this.credentialsPath = path.join(this.dir, 'credentials.json')
     this.lockPath = path.join(this.dir, '.telegram.lock')
-    this.botToken = options.botToken?.trim() || undefined
+    this.explicitBotToken = options.botToken?.trim() || undefined
+    this.explicitTokenSource = this.explicitBotToken ? (options.tokenSource ?? 'option') : undefined
+    this.useCredentialStore = options.useCredentialStore ?? true
     this.apiBaseUrl = (options.apiBaseUrl?.trim() || 'https://api.telegram.org').replace(/\/+$/, '')
     this.ingressMode = options.ingressMode ?? 'polling'
     this.webhookSecret = options.webhookSecret?.trim() || undefined
@@ -290,6 +334,41 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.nowFn = options.now ?? (() => Date.now())
     this.sleepFn = options.sleep ?? defaultSleep
+  }
+
+  private async readStoredToken(): Promise<string | undefined> {
+    if (!this.useCredentialStore) return undefined
+    try {
+      const raw = await fs.readFile(this.credentialsPath, 'utf8')
+      const parsed = JSON.parse(raw) as { schema?: string; botToken?: unknown }
+      if (parsed.schema === TELEGRAM_CREDENTIALS_SCHEMA && typeof parsed.botToken === 'string') {
+        const trimmed = parsed.botToken.trim()
+        return trimmed || undefined
+      }
+      return undefined
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ENOENT') return undefined
+      return undefined
+    }
+  }
+
+  private async resolveTokenInfo(): Promise<{ token?: string; source: TelegramTokenSource }> {
+    if (this.explicitBotToken) {
+      return { token: this.explicitBotToken, source: this.explicitTokenSource ?? 'option' }
+    }
+    const stored = await this.readStoredToken()
+    if (stored) return { token: stored, source: 'store' }
+    return { token: undefined, source: 'none' }
+  }
+
+  private async updateState(fn: (state: TelegramCompanionState, nowMs: number) => TelegramCompanionState): Promise<TelegramCompanionState> {
+    const nowMs = this.nowFn()
+    return this.withLock('telegram:update-state', async () => {
+      const state = await this.readStateUnlocked(nowMs)
+      const next = fn(state, nowMs)
+      await this.writeStateUnlocked(next)
+      return next
+    })
   }
 
   private defaultState(nowMs: number): TelegramCompanionState {
@@ -327,6 +406,11 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
           failedAttempts: Array.isArray(parsed.failedAttempts) ? parsed.failedAttempts : [],
           lastUpdateId: typeof parsed.lastUpdateId === 'number' ? parsed.lastUpdateId : 0,
           processedUpdateIds: Array.isArray(parsed.processedUpdateIds) ? parsed.processedUpdateIds : [],
+          bot: parsed.bot,
+          webhookActive: parsed.webhookActive,
+          webhookUrl: parsed.webhookUrl,
+          lastPollAt: parsed.lastPollAt,
+          lastError: parsed.lastError,
         }
       }
       return this.defaultState(nowMs)
@@ -346,7 +430,10 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
   }
 
   async getStatus(nowMs = this.nowFn()): Promise<TelegramCompanionStatus> {
-    const state = await this.readStateUnlocked(nowMs)
+    const [state, tokenInfo] = await Promise.all([
+      this.readStateUnlocked(nowMs),
+      this.resolveTokenInfo(),
+    ])
     const hasPendingChallenge = Boolean(
       state.pendingChallenge &&
       !state.pendingChallenge.consumedAt &&
@@ -354,13 +441,13 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
     )
     return {
       ingressMode: this.ingressMode,
-      tokenConfigured: Boolean(this.botToken),
+      tokenConfigured: Boolean(tokenInfo.token),
+      tokenSource: tokenInfo.source,
       paired: Boolean(state.owner),
       ...(state.owner
         ? {
             owner: {
               chatIdMasked: maskChatId(state.owner.chatId),
-              userId: state.owner.userId,
               username: state.owner.username,
               firstName: state.owner.firstName,
               pairedAt: state.owner.pairedAt,
@@ -368,8 +455,14 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
             },
           }
         : {}),
+      ...(state.bot ? { bot: state.bot } : {}),
+      ...(state.webhookActive !== undefined ? { webhookActive: state.webhookActive } : {}),
+      ...(state.webhookUrl ? { webhookUrl: state.webhookUrl } : {}),
       hasPendingChallenge,
+      ...(hasPendingChallenge && state.pendingChallenge ? { pairingExpiresAt: state.pendingChallenge.expiresAt } : {}),
       lastUpdateId: state.lastUpdateId,
+      ...(state.lastPollAt !== undefined ? { lastPollAt: state.lastPollAt } : {}),
+      ...(state.lastError ? { lastError: state.lastError } : {}),
     }
   }
 
@@ -377,11 +470,13 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
    * Generate a one-time, expiring pairing challenge.
    * Only the SHA-256 hash of the pairing code is persisted on disk.
    */
-  async createPairingChallenge(nowMs = this.nowFn()): Promise<{ code: string; expiresAt: number; ttlMs: number }> {
+  async createPairingChallenge(nowMs = this.nowFn()): Promise<TelegramPairingChallenge> {
     const code = crypto.randomBytes(16).toString('base64url')
     const expiresAt = nowMs + this.pairingTtlMs
+    let botUsername: string | undefined
     await this.withLock('telegram:create-challenge', async () => {
       const state = await this.readStateUnlocked(nowMs)
+      botUsername = state.bot?.username
       const next: TelegramCompanionState = {
         ...state,
         updatedAt: nowMs,
@@ -393,7 +488,16 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
       }
       await this.writeStateUnlocked(next)
     })
-    return { code, expiresAt, ttlMs: this.pairingTtlMs }
+    const deepLink = botUsername
+      ? `https://t.me/${encodeURIComponent(botUsername)}?start=${encodeURIComponent(code)}`
+      : undefined
+    return {
+      code,
+      expiresAt,
+      ttlMs: this.pairingTtlMs,
+      ...(botUsername ? { botUsername } : {}),
+      ...(deepLink ? { deepLink } : {}),
+    }
   }
 
   /**
@@ -600,136 +704,31 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
     return this.handleInboundUpdate(update, nowMs)
   }
 
-  /**
-   * Poll Telegram `getUpdates` once (only permitted when `ingressMode === 'polling'`).
-   */
-  async pollUpdates(options: { timeoutSeconds?: number; limit?: number; signal?: AbortSignal } = {}): Promise<TelegramInboundResult[]> {
-    if (this.ingressMode !== 'polling') {
-      throw new Error(`Telegram polling ingress is disabled (configured ingressMode: "${this.ingressMode}")`)
-    }
-    if (!this.botToken) {
-      throw new Error('Telegram bot token is not configured')
-    }
-
-    const state = await this.readStateUnlocked(this.nowFn())
-    const offset = state.lastUpdateId > 0 ? state.lastUpdateId + 1 : 0
-    const timeout = Math.max(0, Math.min(50, Math.floor(options.timeoutSeconds ?? 0)))
-    const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 20)))
-
-    const url = `${this.apiBaseUrl}/bot${this.botToken}/getUpdates`
+  private async sendTextMessage(
+    token: string,
+    chatId: number,
+    text: string,
+    options: { parseMode?: 'HTML'; signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; externalId?: string; error?: string; status?: number; retryAfterMs?: number; ambiguous?: boolean }> {
+    const url = `${this.apiBaseUrl}/bot${token}/sendMessage`
     let response: Response
     try {
       response = await this.fetchImpl(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ...(offset > 0 ? { offset } : {}),
-          timeout,
-          limit,
-          allowed_updates: ['message'],
+          chat_id: chatId,
+          text,
+          ...(options.parseMode ? { parse_mode: options.parseMode } : {}),
+          disable_web_page_preview: true,
         }),
         signal: options.signal,
       })
     } catch (error) {
-      throw new Error(`Telegram getUpdates failed: ${redactTelegramError(error, this.botToken)}`)
-    }
-
-    const payload = await response.json().catch(() => ({})) as {
-      ok?: boolean
-      description?: string
-      result?: TelegramUpdate[]
-    }
-    if (!response.ok || !payload.ok || !Array.isArray(payload.result)) {
-      throw new Error(
-        `Telegram getUpdates error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', this.botToken)}`,
-      )
-    }
-
-    const results: TelegramInboundResult[] = []
-    for (const update of payload.result) {
-      results.push(await this.handleInboundUpdate(update))
-    }
-    return results
-  }
-
-  /**
-   * Verify bot identity via Telegram `getMe` without exposing the bot token.
-   */
-  async getMe(signal?: AbortSignal): Promise<TelegramBotIdentity> {
-    if (!this.botToken) {
-      throw new Error('Telegram bot token is not configured')
-    }
-    const url = `${this.apiBaseUrl}/bot${this.botToken}/getMe`
-    let response: Response
-    try {
-      response = await this.fetchImpl(url, { method: 'GET', signal })
-    } catch (error) {
-      throw new Error(`Telegram getMe failed: ${redactTelegramError(error, this.botToken)}`)
-    }
-    const payload = await response.json().catch(() => ({})) as {
-      ok?: boolean
-      description?: string
-      result?: { id: number; username?: string; first_name?: string }
-    }
-    if (!response.ok || !payload.ok || !payload.result) {
-      throw new Error(
-        `Telegram getMe error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', this.botToken)}`,
-      )
-    }
-    return {
-      id: payload.result.id,
-      username: payload.result.username,
-      firstName: payload.result.first_name,
-    }
-  }
-
-  /**
-   * Deliver a single notification record to the paired private owner chat.
-   * Respects per-chat pacing, HTML formatting, 4096-char limit, 429 retry_after,
-   * and ambiguous-delivery classification (`unknown`).
-   */
-  async deliver(record: NotificationOutboxRecord, signal?: AbortSignal): Promise<NotificationDeliveryResult> {
-    if (!this.botToken) {
-      return { outcome: 'failed', error: 'Telegram bot token is not configured' }
-    }
-
-    const state = await this.readStateUnlocked(this.nowFn())
-    if (!state.owner) {
-      return { outcome: 'failed', error: 'No Telegram owner chat is paired' }
-    }
-
-    // Per-chat pacing
-    const nowMs = this.nowFn()
-    const elapsed = nowMs - this.lastSendAtMs
-    if (this.lastSendAtMs > 0 && elapsed < this.minChatIntervalMs) {
-      try {
-        await this.sleepFn(this.minChatIntervalMs - elapsed, signal)
-      } catch (error) {
-        return { outcome: 'failed', error: redactTelegramError(error, this.botToken) }
-      }
-    }
-
-    const text = formatTelegramNotification(record)
-    const url = `${this.apiBaseUrl}/bot${this.botToken}/sendMessage`
-    this.lastSendAtMs = this.nowFn()
-
-    let response: Response
-    try {
-      response = await this.fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: state.owner.chatId,
-          text,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal,
-      })
-    } catch (error) {
       return {
-        outcome: isAmbiguousTelegramError(error) ? 'unknown' : 'failed',
-        error: redactTelegramError(error, this.botToken),
+        ok: false,
+        ambiguous: isAmbiguousTelegramError(error),
+        error: redactTelegramError(error, token),
       }
     }
 
@@ -746,7 +745,8 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
         ? payload.parameters.retry_after
         : 5
       return {
-        outcome: 'failed',
+        ok: false,
+        status: 429,
         retryAfterMs: retryAfterSec * 1000,
         error: `Telegram rate limited (429): retry after ${retryAfterSec}s`,
       }
@@ -754,14 +754,395 @@ export class TelegramCompanion implements NotificationDeliveryAdapter {
 
     if (!response.ok || !payload.ok) {
       return {
+        ok: false,
+        status: response.status,
+        error: `Telegram API error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', token)}`,
+      }
+    }
+
+    return {
+      ok: true,
+      externalId: payload.result?.message_id !== undefined ? `tg:${payload.result.message_id}` : undefined,
+    }
+  }
+
+  private async getMeWithToken(token: string, signal?: AbortSignal): Promise<TelegramBotIdentity> {
+    const url = `${this.apiBaseUrl}/bot${token}/getMe`
+    let response: Response
+    try {
+      response = await this.fetchImpl(url, { method: 'GET', signal })
+    } catch (error) {
+      throw new Error(`Telegram getMe failed: ${redactTelegramError(error, token)}`)
+    }
+    const payload = await response.json().catch(() => ({})) as {
+      ok?: boolean
+      description?: string
+      result?: { id: number; username?: string; first_name?: string }
+    }
+    if (!response.ok || !payload.ok || !payload.result) {
+      throw new Error(
+        `Telegram getMe error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', token)}`,
+      )
+    }
+    return {
+      id: payload.result.id,
+      username: payload.result.username,
+      firstName: payload.result.first_name,
+      verifiedAt: this.nowFn(),
+    }
+  }
+
+  private async getWebhookInfoWithToken(token: string, signal?: AbortSignal): Promise<TelegramWebhookInfo> {
+    const url = `${this.apiBaseUrl}/bot${token}/getWebhookInfo`
+    let response: Response
+    try {
+      response = await this.fetchImpl(url, { method: 'GET', signal })
+    } catch (error) {
+      throw new Error(`Telegram getWebhookInfo failed: ${redactTelegramError(error, token)}`)
+    }
+    const payload = await response.json().catch(() => ({})) as {
+      ok?: boolean
+      description?: string
+      result?: { url?: string; pending_update_count?: number; last_error_message?: string }
+    }
+    if (!response.ok || !payload.ok || !payload.result) {
+      throw new Error(
+        `Telegram getWebhookInfo error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', token)}`,
+      )
+    }
+    const rawUrl = typeof payload.result.url === 'string' && payload.result.url.trim()
+      ? redactTelegramError(payload.result.url.trim(), token)
+      : undefined
+    return {
+      active: Boolean(rawUrl),
+      ...(rawUrl ? { url: rawUrl } : {}),
+      ...(typeof payload.result.pending_update_count === 'number' ? { pendingUpdateCount: payload.result.pending_update_count } : {}),
+      ...(payload.result.last_error_message ? { lastErrorMessage: redactTelegramError(payload.result.last_error_message, token) } : {}),
+    }
+  }
+
+  /**
+   * Remove an active Telegram webhook (for switching cleanly back to polling mode).
+   */
+  async deleteWebhook(options: { dropPendingUpdates?: boolean; signal?: AbortSignal } = {}): Promise<{ ok: boolean; status: TelegramCompanionStatus }> {
+    const { token } = await this.resolveTokenInfo()
+    if (!token) throw new Error('Telegram bot token is not configured')
+    const url = `${this.apiBaseUrl}/bot${token}/deleteWebhook`
+    let response: Response
+    try {
+      response = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ drop_pending_updates: Boolean(options.dropPendingUpdates) }),
+        signal: options.signal,
+      })
+    } catch (error) {
+      throw new Error(`Telegram deleteWebhook failed: ${redactTelegramError(error, token)}`)
+    }
+    const payload = await response.json().catch(() => ({})) as { ok?: boolean; description?: string }
+    if (!response.ok || !payload.ok) {
+      throw new Error(
+        `Telegram deleteWebhook error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', token)}`,
+      )
+    }
+    await this.updateState((state, nowMs) => ({
+      ...state,
+      updatedAt: nowMs,
+      webhookActive: false,
+      webhookUrl: undefined,
+      lastError: undefined,
+    }))
+    return { ok: true, status: await this.getStatus() }
+  }
+
+  /**
+   * Verify bot identity and webhook status without exposing the bot token.
+   */
+  async verifyBot(signal?: AbortSignal): Promise<{ ok: true; bot: TelegramBotIdentity; webhookActive: boolean; webhookUrl?: string; webhookWarning?: string; status: TelegramCompanionStatus }> {
+    const { token } = await this.resolveTokenInfo()
+    if (!token) throw new Error('Telegram bot token is not configured')
+    let bot: TelegramBotIdentity
+    try {
+      bot = await this.getMeWithToken(token, signal)
+    } catch (error) {
+      const safe = redactTelegramError(error, token)
+      await this.updateState((state, nowMs) => ({ ...state, updatedAt: nowMs, lastError: safe }))
+      throw error
+    }
+    let webhookInfo: TelegramWebhookInfo = { active: false }
+    try {
+      webhookInfo = await this.getWebhookInfoWithToken(token, signal)
+    } catch {
+      // Non-fatal: getMe already proved the bot token is valid.
+    }
+    await this.updateState((state, nowMs) => ({
+      ...state,
+      updatedAt: nowMs,
+      bot,
+      webhookActive: webhookInfo.active,
+      webhookUrl: webhookInfo.url,
+      lastError: undefined,
+    }))
+    const webhookWarning = webhookInfo.active && this.ingressMode === 'polling'
+      ? `Bot currently has an active webhook (${webhookInfo.url}); polling will return HTTP 409 until it is cleared.`
+      : undefined
+    return {
+      ok: true,
+      bot,
+      webhookActive: webhookInfo.active,
+      ...(webhookInfo.url ? { webhookUrl: webhookInfo.url } : {}),
+      ...(webhookWarning ? { webhookWarning } : {}),
+      status: await this.getStatus(),
+    }
+  }
+
+  /**
+   * Validate a bot token live via Telegram `getMe`, persist it strictly in `<telegramDir>/credentials.json` (0600),
+   * and cache only the non-secret bot identity in `state.json`.
+   */
+  async configureBotToken(
+    rawToken: string,
+    options: { verify?: boolean; clearWebhook?: boolean; signal?: AbortSignal } = {},
+  ): Promise<{ ok: true; bot?: TelegramBotIdentity; webhookActive: boolean; webhookUrl?: string; webhookWarning?: string; envOverrideWarning?: string; status: TelegramCompanionStatus }> {
+    if (!this.useCredentialStore) {
+      throw new Error('Telegram credential store is disabled for this companion instance')
+    }
+    const token = String(rawToken ?? '').trim()
+    if (!token) throw new Error('Telegram bot token is required')
+    if (!TELEGRAM_BOT_TOKEN_RE.test(token)) {
+      throw new Error('Invalid Telegram bot token format. Copy the full token from @BotFather (e.g. 123456789:AAH...).')
+    }
+
+    let bot: TelegramBotIdentity | undefined
+    let webhookInfo: TelegramWebhookInfo = { active: false }
+    if (options.verify !== false) {
+      bot = await this.getMeWithToken(token, options.signal)
+      try {
+        webhookInfo = await this.getWebhookInfoWithToken(token, options.signal)
+      } catch {
+        // Non-fatal
+      }
+      if (webhookInfo.active && options.clearWebhook) {
+        const delRes = await this.fetchImpl(`${this.apiBaseUrl}/bot${token}/deleteWebhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ drop_pending_updates: false }),
+          signal: options.signal,
+        }).catch(() => undefined)
+        const delPayload = delRes ? await delRes.json().catch(() => ({})) as { ok?: boolean } : {}
+        if (delRes?.ok && delPayload.ok) {
+          webhookInfo = { active: false }
+        }
+      }
+    }
+
+    await fs.mkdir(this.dir, { recursive: true, mode: 0o700 })
+    await atomicWriteJson(this.credentialsPath, {
+      schema: TELEGRAM_CREDENTIALS_SCHEMA,
+      updatedAt: this.nowFn(),
+      botToken: token,
+    })
+
+    await this.updateState((state, nowMs) => {
+      const botChanged = Boolean(bot && state.bot?.id !== undefined && state.bot.id !== bot.id)
+      return {
+        ...state,
+        updatedAt: nowMs,
+        ...(botChanged ? { owner: undefined, pendingChallenge: undefined, lastUpdateId: 0, processedUpdateIds: [] } : {}),
+        ...(bot ? { bot } : {}),
+        webhookActive: webhookInfo.active,
+        webhookUrl: webhookInfo.url,
+        lastError: undefined,
+      }
+    })
+
+    const webhookWarning = webhookInfo.active && this.ingressMode === 'polling'
+      ? `Bot currently has an active webhook (${webhookInfo.url}); clear it before polling updates.`
+      : undefined
+    const envOverrideWarning = this.explicitBotToken
+      ? 'Token saved, but an environment or explicit bot token currently takes precedence until removed/restarted.'
+      : undefined
+
+    return {
+      ok: true,
+      ...(bot ? { bot } : {}),
+      webhookActive: webhookInfo.active,
+      ...(webhookInfo.url ? { webhookUrl: webhookInfo.url } : {}),
+      ...(webhookWarning ? { webhookWarning } : {}),
+      ...(envOverrideWarning ? { envOverrideWarning } : {}),
+      status: await this.getStatus(),
+    }
+  }
+
+  /**
+   * Remove the stored bot token from `<telegramDir>/credentials.json`.
+   */
+  async clearBotToken(): Promise<{ removed: boolean; envTokenActive: boolean; status: TelegramCompanionStatus }> {
+    let removed = false
+    try {
+      await fs.unlink(this.credentialsPath)
+      removed = true
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') throw error
+    }
+    const envTokenActive = Boolean(this.explicitBotToken)
+    if (!envTokenActive) {
+      await this.updateState((state, nowMs) => ({
+        ...state,
+        updatedAt: nowMs,
+        bot: undefined,
+        webhookActive: undefined,
+        webhookUrl: undefined,
+        lastError: undefined,
+      }))
+    }
+    return {
+      removed,
+      envTokenActive,
+      status: await this.getStatus(),
+    }
+  }
+
+  /**
+   * Poll Telegram `getUpdates` once (only permitted when `ingressMode === 'polling'`),
+   * process each inbound update durably, and deliver any private-chat replies back to Telegram.
+   */
+  async pollUpdates(options: { timeoutSeconds?: number; limit?: number; signal?: AbortSignal } = {}): Promise<TelegramInboundResult[]> {
+    if (this.ingressMode !== 'polling') {
+      throw new Error(`Telegram polling ingress is disabled (configured ingressMode: "${this.ingressMode}")`)
+    }
+    const { token } = await this.resolveTokenInfo()
+    if (!token) {
+      throw new Error('Telegram bot token is not configured')
+    }
+
+    const state = await this.readStateUnlocked(this.nowFn())
+    const offset = state.lastUpdateId > 0 ? state.lastUpdateId + 1 : 0
+    const timeout = Math.max(0, Math.min(50, Math.floor(options.timeoutSeconds ?? 0)))
+    const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 20)))
+
+    const url = `${this.apiBaseUrl}/bot${token}/getUpdates`
+    let response: Response
+    try {
+      response = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(offset > 0 ? { offset } : {}),
+          timeout,
+          limit,
+          allowed_updates: ['message'],
+        }),
+        signal: options.signal,
+      })
+    } catch (error) {
+      const safeErr = `Telegram getUpdates failed: ${redactTelegramError(error, token)}`
+      await this.updateState((cur, nowMs) => ({ ...cur, updatedAt: nowMs, lastError: safeErr })).catch(() => undefined)
+      throw new Error(safeErr)
+    }
+
+    const payload = await response.json().catch(() => ({})) as {
+      ok?: boolean
+      description?: string
+      result?: TelegramUpdate[]
+    }
+    if (!response.ok || !payload.ok || !Array.isArray(payload.result)) {
+      const safeDesc = redactTelegramError(payload.description ?? 'unknown error', token)
+      const msg = response.status === 409
+        ? `Telegram getUpdates conflict (409): another poller or active webhook is using this bot. Clear the webhook or stop the other poller. (${safeDesc})`
+        : `Telegram getUpdates error (${response.status}): ${safeDesc}`
+      await this.updateState((cur, nowMs) => ({ ...cur, updatedAt: nowMs, lastError: msg })).catch(() => undefined)
+      throw new Error(msg)
+    }
+
+    await this.updateState((cur, nowMs) => ({
+      ...cur,
+      updatedAt: nowMs,
+      lastPollAt: nowMs,
+      lastError: undefined,
+    }))
+
+    const results: TelegramInboundResult[] = []
+    for (const update of payload.result) {
+      const result = await this.handleInboundUpdate(update)
+      const msg = update.message
+      if (result.replyText && msg?.chat?.type === 'private' && !msg.from?.is_bot && Number.isSafeInteger(msg.chat.id)) {
+        const sent = await this.sendTextMessage(token, msg.chat.id, result.replyText, { signal: options.signal })
+        results.push({
+          ...result,
+          replySent: sent.ok,
+          ...(sent.error ? { replyError: sent.error } : {}),
+        })
+      } else {
+        results.push(result)
+      }
+    }
+    return results
+  }
+
+  /**
+   * Verify bot identity via Telegram `getMe` without exposing the bot token.
+   */
+  async getMe(signal?: AbortSignal): Promise<TelegramBotIdentity> {
+    const { token } = await this.resolveTokenInfo()
+    if (!token) {
+      throw new Error('Telegram bot token is not configured')
+    }
+    return this.getMeWithToken(token, signal)
+  }
+
+  /**
+   * Deliver a single notification record to the paired private owner chat.
+   * Respects per-chat pacing, HTML formatting, 4096-char limit, 429 retry_after,
+   * and ambiguous-delivery classification (`unknown`).
+   */
+  async deliver(record: NotificationOutboxRecord, signal?: AbortSignal): Promise<NotificationDeliveryResult> {
+    const { token } = await this.resolveTokenInfo()
+    if (!token) {
+      return { outcome: 'failed', error: 'Telegram bot token is not configured' }
+    }
+
+    const state = await this.readStateUnlocked(this.nowFn())
+    if (!state.owner) {
+      return { outcome: 'failed', error: 'No Telegram owner chat is paired' }
+    }
+
+    // Per-chat pacing
+    const nowMs = this.nowFn()
+    const elapsed = nowMs - this.lastSendAtMs
+    if (this.lastSendAtMs > 0 && elapsed < this.minChatIntervalMs) {
+      try {
+        await this.sleepFn(this.minChatIntervalMs - elapsed, signal)
+      } catch (error) {
+        return { outcome: 'failed', error: redactTelegramError(error, token) }
+      }
+    }
+
+    const text = formatTelegramNotification(record)
+    this.lastSendAtMs = this.nowFn()
+    const sent = await this.sendTextMessage(token, state.owner.chatId, text, {
+      parseMode: 'HTML',
+      signal,
+    })
+
+    if (sent.status === 429 && sent.retryAfterMs) {
+      return {
         outcome: 'failed',
-        error: `Telegram API error (${response.status}): ${redactTelegramError(payload.description ?? 'unknown error', this.botToken)}`,
+        retryAfterMs: sent.retryAfterMs,
+        error: sent.error,
+      }
+    }
+
+    if (!sent.ok) {
+      return {
+        outcome: sent.ambiguous ? 'unknown' : 'failed',
+        error: sent.error ?? 'Telegram API send failed',
       }
     }
 
     return {
       outcome: 'delivered',
-      externalId: payload.result?.message_id !== undefined ? `tg:${payload.result.message_id}` : undefined,
+      externalId: sent.externalId,
     }
   }
 }

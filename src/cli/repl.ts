@@ -77,6 +77,13 @@ import { renderEffectPickerRows } from '../design-system/effects.js'
 import { renderBannerStyleRows } from '../design-system/banner.js'
 import { acquireDaemonOwner, readDaemonOwner, type DaemonOwnerPublicInfo } from '../server/daemon-owner.js'
 import { startDaemonClient } from './daemon-client.js'
+import {
+  NotificationOutbox,
+  TelegramCompanion,
+  TelegramRuntimeService,
+  createNotifyOwnerTool,
+  type TelegramIngressMode,
+} from '../notifications/index.js'
 
 async function waitForExistingServerOwner(cwd:string):Promise<DaemonOwnerPublicInfo|undefined>{
  let owner=await readDaemonOwner(cwd)
@@ -107,6 +114,30 @@ export async function start(cwd=process.cwd(),resume?:string){
  let cfg=await loadConfig(cwd); const themeCatalog=await loadThemeCatalog(cwd); const store=new SessionStore(); const tasks=new TaskManager(); tasks.setSessionStore(store); await tasks.recover(); const activeTaskSessions=new Set((await tasks.list()).filter(task=>task.status==='running'&&task.pid&&typeof task.cwd==='string'&&path.resolve(task.cwd)===path.resolve(cwd)).flatMap(task=>[task.childSessionId,task.sessionId].filter((id):id is string=>Boolean(id)))); await store.recoverOrphanedRuntimeState(cwd,daemonOwner.id,activeTaskSessions); let session:any; let messages:any[]=[]; let initialTodo:any[]=[]; let initialUsage:ProviderUsageReport|undefined
  if(resume){const loaded=await store.load(resume);session=loaded.meta;messages=loaded.messages;initialUsage=latestProviderUsageFromEvents(loaded.events);const latest=[...loaded.events].reverse().find((e:any)=>e.type==='todo');if(Array.isArray(latest?.data?.items))initialTodo=activeTodoItems(latest.data.items)}else session=await store.create(cwd,cfg.model)
  const gate=new PermissionGate(cfg.approvals, process.stdin, process.stdout, cfg.permissionRules || []); const registry=new ToolRegistry(gate)
+ const notificationOutbox=new NotificationOutbox()
+ const telegramIngressEnv=(process.env.TERMAGENT_TELEGRAM_INGRESS_MODE||'polling').trim().toLowerCase()
+ const telegramIngressMode:TelegramIngressMode=telegramIngressEnv==='webhook'||telegramIngressEnv==='none'?telegramIngressEnv:'polling'
+ const envTelegramToken=(process.env.TERMAGENT_TELEGRAM_BOT_TOKEN||process.env.TELEGRAM_BOT_TOKEN||'').trim()||undefined
+ const telegramCompanion=new TelegramCompanion({
+  botToken:envTelegramToken,
+  tokenSource:envTelegramToken?'env':undefined,
+  webhookSecret:process.env.TERMAGENT_TELEGRAM_WEBHOOK_SECRET||process.env.TELEGRAM_WEBHOOK_SECRET,
+  ingressMode:telegramIngressMode,
+ })
+ const telegramService=new TelegramRuntimeService({
+  outbox:notificationOutbox,
+  telegram:telegramCompanion,
+  projectId:path.basename(path.resolve(cwd)),
+ })
+ registry.add(createNotifyOwnerTool({
+  outbox:notificationOutbox,
+  policy:{
+   isOwnerPaired:()=>telegramCompanion.isOwnerPaired(),
+   projectId:path.basename(path.resolve(cwd)),
+  },
+  onEnqueued:async(_id,signal)=>{ await telegramService.flushNow(5,signal) },
+ }))
+ void telegramCompanion.getStatus().then(st=>{ if(st.tokenConfigured && st.hasPendingChallenge && !st.paired && st.ingressMode==='polling') telegramService.ensurePairingPoller() }).catch(()=>undefined)
  builtinTools({timeout:cfg.shellTimeoutMs,maxOutput:cfg.maxOutputBytes,toolOutputMaxLines:cfg.toolOutputMaxLines,toolOutputMaxBytes:cfg.toolOutputMaxBytes,toolOutputRetentionDays:cfg.toolOutputRetentionDays}).forEach(t=>registry.add(t)); registry.add(questionTool(store))
  // A trusted provider plugin may define the OAuth descriptor needed while
  // hydrating existing credential references, so load it before resolving the route.
@@ -275,7 +306,7 @@ export async function start(cwd=process.cwd(),resume?:string){
  // Upgrades are deliberately background-only: the current session keeps the
  // already-loaded component set and picks up installed versions after restart.
  autoUpdatePluginsInBackground({onProgress:(message)=>uiRef?.setStatus(message)})
- const commands=[...new Set(['help','model','models','variants','provider','agent','agents','commands','theme','effect','banner','animations','plugins','marketplace','marketplace-auto-update','skill','skill-registry','plan','build','explore','sessions','resume','fork','skills','doctor','permissions','context','compact','thinking','details','undo','redo','diff','repomap','history','editor','export','stash','queue','vim','tasks','task-log','checkpoints','checkpoint','restore','cancel','auto','clear','quit','exit',...customCommands.map(command=>command.name)])]
+ const commands=[...new Set(['help','model','models','variants','provider','agent','agents','commands','theme','effect','banner','animations','plugins','marketplace','marketplace-auto-update','skill','skill-registry','plan','build','explore','sessions','resume','fork','skills','doctor','permissions','context','compact','thinking','details','undo','redo','diff','repomap','history','editor','export','stash','queue','vim','tasks','task-log','checkpoints','checkpoint','restore','cancel','auto','telegram','notify','clear','quit','exit',...customCommands.map(command=>command.name)])]
  let mcpCommandNames=new Set(customCommands.filter(command=>command.source==='mcp').map(command=>command.name))
  mcp.onPromptCatalogChanged(()=>{
    const fixed=customCommands.filter(command=>command.source!=='mcp')
@@ -397,7 +428,7 @@ export async function start(cwd=process.cwd(),resume?:string){
   onOverlayKey:async key=>{ await ui?.handleInputOverlayKey(key) },
   isOverlayActive:()=>Boolean(ui?.isInputOverlayActive()),
   onReadStateChange:(active)=>ui?.setEditorReading(active),
-  isModalActive:()=>Boolean(ui?.isProviderManagerActive() || ui?.isPluginManagerActive() || ui?.isPermissionActive() || ui?.isQuestionActive() || ui?.isInspectorActive())
+  isModalActive:()=>Boolean(ui?.isProviderManagerActive() || ui?.isPluginManagerActive() || ui?.isTelegramManagerActive() || ui?.isPermissionActive() || ui?.isQuestionActive() || ui?.isInspectorActive())
  })
  const output=(text:string,tone:'dim'|'warn'|'error'='dim')=>ui?ui.system(text,tone):console.log(text)
  const showError=(e:unknown)=>ui?ui.system((e as Error).message||String(e),'error'):error(e)
@@ -598,7 +629,145 @@ export async function start(cwd=process.cwd(),resume?:string){
     if(input==='/quit'||input==='/exit') return true
     ui?.setInput('', 0)
     ui?.addUser(input)
-    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /clear  /quit');return false}
+    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /clear  /quit');return false}
+    if(input==='/telegram' || input.startsWith('/telegram ')){
+      const parts=input.slice('/telegram'.length).trim().split(/\s+/).filter(Boolean)
+      const sub=(parts[0]||'').toLowerCase()
+      const telegramCallbacks={
+        refresh:async()=>{
+          const [status,preferences,pending]=await Promise.all([
+            telegramCompanion.getStatus().then(s=>({...s,pollingActive:telegramService.isPairingLoopActive()})),
+            notificationOutbox.getPreferences().catch(()=>undefined),
+            notificationOutbox.list({status:'pending'}).catch(()=>[]),
+          ])
+          return {status,preferences,pendingCount:pending.length}
+        },
+        configureToken:async(botToken:string,options?:{clearWebhook?:boolean})=>{
+          const res=await telegramCompanion.configureBotToken(botToken,{verify:true,clearWebhook:options?.clearWebhook})
+          if(res.status.hasPendingChallenge && !res.status.paired && res.status.ingressMode==='polling' && !res.webhookActive) telegramService.ensurePairingPoller()
+          return {...res,status:{...res.status,pollingActive:telegramService.isPairingLoopActive()}}
+        },
+        clearToken:async()=>{
+          const res=await telegramCompanion.clearBotToken()
+          if(!res.status.tokenConfigured) telegramService.stopPairingPoller()
+          return {...res,status:{...res.status,pollingActive:telegramService.isPairingLoopActive()}}
+        },
+        verify:async()=>{
+          const res=await telegramCompanion.verifyBot()
+          return {...res,status:{...res.status,pollingActive:telegramService.isPairingLoopActive()}}
+        },
+        clearWebhook:async()=>{
+          const res=await telegramCompanion.deleteWebhook({dropPendingUpdates:false})
+          if(res.status.hasPendingChallenge && !res.status.paired && res.status.ingressMode==='polling') telegramService.ensurePairingPoller()
+          return {...res,status:{...res.status,pollingActive:telegramService.isPairingLoopActive()}}
+        },
+        createPairing:async()=>{
+          const ch=await telegramCompanion.createPairingChallenge()
+          telegramService.ensurePairingPoller()
+          return {...ch,pollingActive:telegramService.isPairingLoopActive()}
+        },
+        poll:async()=>{
+          const updates=await telegramCompanion.pollUpdates()
+          const paired=updates.some(u=>u.action==='paired')
+          if(paired) telegramService.stopPairingPoller()
+          return {processed:updates.length,paired,status:{...(await telegramCompanion.getStatus()),pollingActive:telegramService.isPairingLoopActive()}}
+        },
+        dispatch:async()=>notificationOutbox.dispatchPending(telegramCompanion,{maxBatch:10}),
+        sendTest:async()=>telegramService.sendTestMessage(),
+        revoke:async()=>{
+          await telegramCompanion.revokeOwner()
+          telegramService.stopPairingPoller()
+          return {revoked:true,status:{...(await telegramCompanion.getStatus()),pollingActive:telegramService.isPairingLoopActive()}}
+        },
+        updatePreferences:async(patch:any)=>({preferences:await notificationOutbox.updatePreferences(patch)}),
+      }
+      if((!sub||sub==='setup'||sub==='wizard'||sub==='ui') && interactive && ui){
+        await ui.openTelegramManager(telegramCallbacks,sub==='setup'?'token':'overview')
+        return false
+      }
+      if(!sub||sub==='status'){
+        const st=await telegramCompanion.getStatus()
+        const botPart=st.bot?.username?` · bot=@${st.bot.username}`:''
+        const ownerPart=st.paired?` · paired=${st.owner?.username?`@${st.owner.username} `:''}(${st.owner?.chatIdMasked||'owner'})`:' · paired=no'
+        const errPart=st.lastError?` · lastError=${st.lastError}`:''
+        output(`Telegram companion: ingress=${st.ingressMode} · token=${st.tokenConfigured?st.tokenSource:'missing'}${botPart}${ownerPart} · lastUpdateId=${st.lastUpdateId}${errPart}`)
+        if(!st.tokenConfigured) output('Setup: run /telegram in interactive mode (or open Telegram in Web View) to paste your @BotFather token.','warn')
+        return false
+      }
+      if(sub==='pair'){
+        const ch=await telegramCallbacks.createPairing()
+        output(`One-time Telegram pairing code (expires ${new Date(ch.expiresAt).toISOString()}): /start ${ch.code}`)
+        if(ch.deepLink) output(`Open in Telegram: ${ch.deepLink}`)
+        if(ch.pollingActive) output('Auto-polling is active; your bot will reply as soon as you send /start.')
+        return false
+      }
+      if(sub==='verify'){
+        const res=await telegramCallbacks.verify()
+        output(`Verified @${res.bot.username||res.bot.id}${res.webhookWarning?` · warning: ${res.webhookWarning}`:' · polling ready'}`)
+        return false
+      }
+      if(sub==='test'){
+        const custom=parts.slice(1).join(' ').trim()
+        const res=await telegramService.sendTestMessage(custom?{summary:custom}:{})
+        output(`Telegram test message: status=${res.record.status}${res.record.externalId?` (${res.record.externalId})`:''}${res.record.lastError?` · ${res.record.lastError}`:''}`)
+        return false
+      }
+      if(sub==='token'){
+        if((parts[1]||'').toLowerCase()==='clear'){
+          const res=await telegramCallbacks.clearToken()
+          output(res.envTokenActive?'Stored token removed; TERMAGENT_TELEGRAM_BOT_TOKEN env var is still active.':'Stored Telegram bot token removed.')
+          return false
+        }
+        output('Do not pass raw bot tokens in slash commands (they are saved in history). Run /telegram setup to enter your token safely with masked input.','warn')
+        return false
+      }
+      if(sub==='webhook' && (parts[1]||'').toLowerCase()==='clear'){
+        await telegramCallbacks.clearWebhook()
+        output('Telegram webhook cleared. Polling mode is ready.')
+        return false
+      }
+      if(sub==='revoke'){ await telegramCallbacks.revoke(); output('Telegram owner pairing revoked.'); return false }
+      if(sub==='dispatch'){
+        const res=await telegramCallbacks.dispatch()
+        output(`Telegram dispatch: attempted=${res.attempted}, delivered=${res.delivered}, retried=${res.retried}, failed=${res.failed}, unknown=${res.unknown}`)
+        return false
+      }
+      if(sub==='poll'){
+        const res=await telegramCallbacks.poll()
+        output(`Telegram poll: processed=${res.processed}${res.paired?' · owner paired':''}`)
+        return false
+      }
+      output('Usage: /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]','warn')
+      return false
+    }
+    if(input==='/notify' || input.startsWith('/notify ')){
+      const parts=input.slice('/notify'.length).trim().split(/\s+/).filter(Boolean)
+      const sub=(parts[0]||'list').toLowerCase()
+      if(sub==='list'){
+        const records=await notificationOutbox.list()
+        if(!records.length) output('Notification outbox is empty.')
+        else for(const rec of records.slice(-20)) output(`${rec.id} · ${rec.status} · ${rec.category} (${rec.importance}) · ${rec.title}`)
+        return false
+      }
+      if(sub==='prefs'){
+        const prefs=await notificationOutbox.getPreferences()
+        output(`Notifications enabled=${prefs.enabled} · minImportance=${prefs.minImportance} · coalesce=${prefs.coalesceWindowMs}ms · rateLimit=${prefs.rateLimit.maxPerWindow}/${prefs.rateLimit.windowMs}ms`)
+        return false
+      }
+      if(sub==='audit'){
+        const entries=await notificationOutbox.readAuditLog(20)
+        if(!entries.length) output('No notification audit entries yet.')
+        else for(const e of entries) output(`${new Date(e.ts).toISOString()} · ${e.id} · ${e.status} · ${e.category}${e.reason?` (${e.reason})`:''}`)
+        return false
+      }
+      if(sub==='recover'){
+        const r=await notificationOutbox.recoverStaleClaims()
+        output(`Recovered ${r.recoveredPending} stale pending claim(s); marked ${r.markedUnknown} post-dispatch claim(s) unknown.`)
+        return false
+      }
+      output('Usage: /notify [list|prefs|audit|recover]','warn')
+      return false
+    }
     if(input==='/mcp' && ui){ await ui.openPluginManager(pluginManagerCallbacks,'mcp'); return false }
     if(input==='/mcp' || input.startsWith('/mcp ')){
       const args=input.slice(4).trim().split(/\s+/).filter(Boolean)
@@ -1306,6 +1475,7 @@ available: showcase, split, signal, minimal`);return false}
    lineReader.close()
  }
  await localProviderCommandAuth.close()
+ telegramService.close()
  await mcp.close()
  ui?.leave(session.id)
  } finally {

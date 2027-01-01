@@ -128,6 +128,31 @@ export async function doctor(cwd = process.cwd()): Promise<DoctorReport> {
     check(checks, { group: 'configuration', label: 'Config', status: 'error', value: 'invalid', detail: error instanceof Error ? error.message : String(error), remediation: 'Fix the JSON in .termagent/config.json and rerun /doctor.' })
   }
 
+  try {
+    const { TelegramCompanion } = await import('./notifications/telegram.js')
+    const envTg = (process.env.TERMAGENT_TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN || '').trim() || undefined
+    const tg = new TelegramCompanion({ botToken: envTg, tokenSource: envTg ? 'env' : undefined })
+    const st = await tg.getStatus()
+    check(checks, {
+      group: 'configuration',
+      label: 'Telegram companion',
+      status: st.tokenConfigured && !st.paired ? 'warn' : 'ok',
+      value: st.paired
+        ? `paired${st.owner?.username ? ` (@${st.owner.username})` : ''}`
+        : st.tokenConfigured
+          ? `token configured (${st.tokenSource}), not paired`
+          : 'not configured',
+      detail: `ingress=${st.ingressMode}${st.bot?.username ? `, bot=@${st.bot.username}` : ''}${st.lastError ? `, lastError=${st.lastError}` : ''}`,
+      remediation: st.tokenConfigured && !st.paired
+        ? 'Run /telegram in TermAgent TUI (or open Telegram in Web View) to pair your private chat.'
+        : !st.tokenConfigured
+          ? 'Optional: run /telegram in TermAgent TUI or open Telegram in Web View to connect a @BotFather bot.'
+          : undefined,
+    })
+  } catch (error) {
+    check(checks, { group: 'configuration', label: 'Telegram companion', status: 'warn', value: 'unavailable', detail: error instanceof Error ? error.message : String(error) })
+  }
+
   const legacy = await inspectLegacyLayout(project)
   if (legacy.hasLegacyState) {
     const aliasCount = legacy.configAliasEntries.length + legacy.globalConfigAliasEntries.length

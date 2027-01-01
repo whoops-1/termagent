@@ -26,7 +26,7 @@ import { getPublicProviderCatalog } from '../providers/public-catalog.js'
 import { listAwsCliProfiles } from '../providers/aws-bedrock-identity.js'
 import { GoogleVertexPlatformClient, type VertexEmbeddingInput, type VertexImageInput } from '../providers/google-vertex-platform.js'
 import { ProjectKnowledgeStore, type KnowledgeImportOptions, type KnowledgeKind, type SaveKnowledgeInput } from '../context/knowledge.js'
-import { NotificationOutbox, TelegramCompanion, type NotificationIntent, type NotificationPreferences, type OutboxListFilter, type TelegramIngressMode } from '../notifications/index.js'
+import { NotificationOutbox, TelegramCompanion, TelegramRuntimeService, type NotificationIntent, type NotificationPreferences, type OutboxListFilter, type TelegramIngressMode } from '../notifications/index.js'
 import { AutomationManager, type CreateScheduleInput, type EditScheduleInput, type RegisterWebhookInput } from '../automation/index.js'
 import { DaemonWatchdog, collectDaemonHealth, recoverDaemonAfterRestart } from '../runtime/health.js'
 import { fetchSkillsShCatalog, installSkillsShSkill, searchSkillsSh } from '../skills/skills-sh.js'
@@ -64,13 +64,21 @@ export function createApi(runtime: Runtime) {
   const providerModelCacheMaxEntries = 64
   const workspaceRoot = path.resolve(runtime.cwd)
   const knowledgeStore = new ProjectKnowledgeStore(workspaceRoot)
-  const notificationOutbox = new NotificationOutbox()
+  const runtimeAny = runtime as Record<string, any>
+  const notificationOutbox: NotificationOutbox = runtimeAny.notificationOutbox ?? new NotificationOutbox()
   const telegramIngressEnv = (process.env.TERMAGENT_TELEGRAM_INGRESS_MODE || 'polling').trim().toLowerCase()
   const telegramIngressMode: TelegramIngressMode = telegramIngressEnv === 'webhook' || telegramIngressEnv === 'none' ? telegramIngressEnv : 'polling'
-  const telegramCompanion = new TelegramCompanion({
-    botToken: process.env.TERMAGENT_TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN,
+  const envTelegramToken = (process.env.TERMAGENT_TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN || '').trim() || undefined
+  const telegramCompanion: TelegramCompanion = runtimeAny.telegramCompanion ?? new TelegramCompanion({
+    botToken: envTelegramToken,
+    tokenSource: envTelegramToken ? 'env' : undefined,
     webhookSecret: process.env.TERMAGENT_TELEGRAM_WEBHOOK_SECRET || process.env.TELEGRAM_WEBHOOK_SECRET,
     ingressMode: telegramIngressMode,
+  })
+  const telegramService: TelegramRuntimeService = runtimeAny.telegramService ?? new TelegramRuntimeService({
+    outbox: notificationOutbox,
+    telegram: telegramCompanion,
+    projectId: path.basename(workspaceRoot),
   })
   const automationManager = new AutomationManager()
   const daemonWatchdog = new DaemonWatchdog({
@@ -915,17 +923,82 @@ export function createApi(runtime: Runtime) {
     listNotifications: async (filter: OutboxListFilter = {}) => ({ records: await notificationOutbox.list(filter) }),
     getNotificationPreferences: async () => ({ preferences: await notificationOutbox.getPreferences() }),
     updateNotificationPreferences: async (patch: Partial<NotificationPreferences>) => ({ preferences: await notificationOutbox.updatePreferences(patch) }),
-    enqueueNotification: async (intent: NotificationIntent) => notificationOutbox.enqueue(intent),
+    enqueueNotification: async (intent: NotificationIntent) => {
+      const result = await notificationOutbox.enqueue(intent)
+      if (result.action === 'enqueued' || result.action === 'coalesced') {
+        telegramService.scheduleDispatchSoon()
+      }
+      return result
+    },
     notificationAudit: async (limit = 100) => ({ entries: await notificationOutbox.readAuditLog(limit) }),
     recoverOutboxClaims: async () => notificationOutbox.recoverStaleClaims(),
-    telegramStatus: async () => telegramCompanion.getStatus(),
-    telegramCreatePairing: async () => telegramCompanion.createPairingChallenge(),
+    telegramStatus: async () => ({
+      ...(await telegramCompanion.getStatus()),
+      pollingActive: telegramService.isPairingLoopActive(),
+    }),
+    telegramCreatePairing: async () => {
+      const challenge = await telegramCompanion.createPairingChallenge()
+      telegramService.ensurePairingPoller()
+      return { ...challenge, pollingActive: telegramService.isPairingLoopActive() }
+    },
     telegramRevoke: async () => {
       await telegramCompanion.revokeOwner()
-      return { revoked: true, status: await telegramCompanion.getStatus() }
+      telegramService.stopPairingPoller()
+      return {
+        revoked: true,
+        status: { ...(await telegramCompanion.getStatus()), pollingActive: telegramService.isPairingLoopActive() },
+      }
     },
     telegramDispatchPending: async (maxBatch = 10) => notificationOutbox.dispatchPending(telegramCompanion, { maxBatch }),
-    telegramPollUpdates: async () => ({ updates: await telegramCompanion.pollUpdates() }),
+    telegramPollUpdates: async () => {
+      const updates = await telegramCompanion.pollUpdates()
+      const status = { ...(await telegramCompanion.getStatus()), pollingActive: telegramService.isPairingLoopActive() }
+      const paired = updates.some(u => u.action === 'paired')
+      if (paired) telegramService.stopPairingPoller()
+      return { processed: updates.length, paired, updates, status }
+    },
+    telegramConfigureToken: async (botToken: string, options: { verify?: boolean; clearWebhook?: boolean } = {}) => {
+      const result = await telegramCompanion.configureBotToken(botToken, options)
+      if (result.status.hasPendingChallenge && !result.status.paired && result.status.ingressMode === 'polling' && !result.webhookActive) {
+        telegramService.ensurePairingPoller()
+      }
+      return {
+        ...result,
+        status: { ...result.status, pollingActive: telegramService.isPairingLoopActive() },
+      }
+    },
+    telegramClearToken: async () => {
+      const result = await telegramCompanion.clearBotToken()
+      if (!result.status.tokenConfigured) telegramService.stopPairingPoller()
+      return {
+        ...result,
+        status: { ...result.status, pollingActive: telegramService.isPairingLoopActive() },
+      }
+    },
+    telegramVerify: async () => {
+      const result = await telegramCompanion.verifyBot()
+      return {
+        ...result,
+        status: { ...result.status, pollingActive: telegramService.isPairingLoopActive() },
+      }
+    },
+    telegramClearWebhook: async () => {
+      const result = await telegramCompanion.deleteWebhook({ dropPendingUpdates: false })
+      if (result.status.hasPendingChallenge && !result.status.paired && result.status.ingressMode === 'polling') {
+        telegramService.ensurePairingPoller()
+      }
+      return {
+        ...result,
+        status: { ...result.status, pollingActive: telegramService.isPairingLoopActive() },
+      }
+    },
+    telegramTest: async (input: { title?: string; summary?: string } = {}) => {
+      const result = await telegramService.sendTestMessage(input)
+      return {
+        ...result,
+        status: { ...result.status, pollingActive: telegramService.isPairingLoopActive() },
+      }
+    },
     listSchedules: async (includeRemoved = false) => ({ schedules: await automationManager.listSchedules(includeRemoved) }),
     createSchedule: async (input: CreateScheduleInput) => ({ schedule: await automationManager.createSchedule({ ...input, workspaceCwd: input.workspaceCwd || workspaceRoot }) }),
     editSchedule: async (id: string, patch: EditScheduleInput) => ({ schedule: await automationManager.editSchedule(id, patch) }),
