@@ -42,6 +42,7 @@ import { GoalController } from '../agent/goal.js'
 import { buildOrchestrationCommand, type OrchestrationKind } from '../agent/orchestration.js'
 import { WorktreeManager } from '../runtime/worktrees.js'
 import { HomeMemoryStore, buildHomeMemoryMaintenancePrompt, collectMaintenanceTranscripts } from '../context/home-memory.js'
+import { SIDE_THREAD_MAX_ENTRIES, SIDE_THREAD_NOTICE, type SideThreadEntry } from '../session/side-thread.js'
 import { loadInstalledPluginComponents } from '../plugins/components.js'
 import { PluginHookManager } from '../plugins/hooks.js'
 import { SessionEventBus } from '../session/event-bus.js'
@@ -191,12 +192,46 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
   const goalController=new GoalController(store)
   const worktrees=new WorktreeManager()
   const homeMemory=new HomeMemoryStore()
+  const sideThreads=new Map<string, SideThreadEntry[]>()
   let repositoryMap=await buildRepositoryMap(cwd)
   const runtime:any = {
     cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,notificationOutbox,telegramCompanion,telegramService,goalController,worktrees,homeMemory,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
     async getGoal(sessionId:string){ return await goalController.get(sessionId) },
     async pauseGoal(sessionId:string,reason?:string){ return await goalController.pause(sessionId,reason) },
     async clearGoal(sessionId:string){ await goalController.clear(sessionId); return { goal: null } },
+    getSideThread(sessionId:string){ return [...(sideThreads.get(sessionId)||[])] },
+    clearSideThread(sessionId:string){ sideThreads.delete(sessionId) },
+    async askSideThread(sessionId:string,question:string,opts:{signal?:AbortSignal}={}){
+      const trimmed=String(question||'').trim()
+      if(!trimmed) throw new Error('Usage: /btw <question> | clear')
+      const loaded=await store.load(sessionId)
+      const history=sideThreads.get(sessionId)||[]
+      const selectedProvider=routeAuthority.createExecution({role:'explore',userText:trimmed,turnNumber:loaded.messages.length+1,hasNonTextContent:false,hasImageContent:false,hasDocumentContent:false})
+      const sideBudget=repositoryBudgetFor(selectedProvider,cfg,'default',repositoryMap.files.length,trimmed,loaded.messages.length+1)
+      const repoHint=formatRepositoryMap(repositoryMap,sideBudget.mapPaths,Math.min(2_000,sideBudget.mapTokens))
+      const retrieved=await retrieveContext(repositoryMap,trimmed,{maxFiles:Math.min(6,sideBudget.retrievalFiles),maxBytes:Math.min(16_000,sideBudget.retrievalBytes),maxTokens:Math.min(4_000,sideBudget.retrievalTokens),maxFileBytes:Math.min(8_000,sideBudget.retrievalFileBytes)})
+      const sideMessages:any[]=[
+        ...loaded.messages.slice(-24).map(m=>({...m})),
+        {role:'system',content:`${SIDE_THREAD_NOTICE}\n\nRepository hints:\n${repoHint}\n\n${retrieved}`},
+        ...history.flatMap(entry=>[{role:'user',content:entry.question},{role:'assistant',content:entry.answer}]),
+        {role:'user',content:trimmed},
+      ]
+      const controller=new AbortController()
+      const forward=()=>{ if(!controller.signal.aborted) controller.abort(opts.signal?.reason) }
+      if(opts.signal){ if(opts.signal.aborted) forward(); else opts.signal.addEventListener('abort',forward,{once:true}) }
+      let answer=''
+      try {
+        for await(const event of selectedProvider.stream(sideMessages,[],controller.signal)){
+          if(event.type==='text') answer+=event.delta
+        }
+      } finally {
+        opts.signal?.removeEventListener('abort',forward)
+      }
+      const entry:SideThreadEntry={id:`btw_${crypto.randomBytes(6).toString('hex')}`,question:trimmed,answer:answer.trim()||'(no response)',ts:Date.now()}
+      const next=[...history,entry].slice(-SIDE_THREAD_MAX_ENTRIES)
+      sideThreads.set(sessionId,next)
+      return {entry,entries:next}
+    },
     async reloadProviderConfiguration(){
       // Build and validate the replacement completely before publishing it. Any
       // invalid routing target or unavailable credential leaves the live router

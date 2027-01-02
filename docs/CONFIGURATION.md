@@ -160,6 +160,8 @@ The main execution limits are opt-in or deliberately more tolerant defaults:
 | `TERMAGENT_HOME_MEMORY` | enabled | Set to `0`, `false`, `off`, or `disabled` to omit the personal home-memory reference from the system prompt. |
 | `TERMAGENT_HOME_MEMORY_ROOT` | `<stateRoot>/home-memory` | Override the directory backing `/home-memory` personal notes, docs, and scripts. |
 | `TERMAGENT_WORKTREES_ROOT` | `<stateRoot>/worktrees` | Override the directory storing managed `/worktree` checkouts and manifests. |
+| `TERMAGENT_MODEL_EDIT_POLICY` | enabled | Set to `0`, `false`, `off`, or `disabled` to expose all registered edit tools regardless of model family. |
+| `TERMAGENT_DEFAULT_VERBOSITY` | enabled | Set to `0`, `false`, `off`, or `disabled` to omit default `low` verbosity for OpenAI/Azure GPT-5+/6+ models. |
 
 Set an optional limit only when a particular environment or agent needs bounded execution. A round/step cap causes a text-only finalization request when reached; the normal default does not inject that ceiling. Semantic and exact-call protection remains active to catch clearly repetitive behavior, but read-only or write-only activity by itself is not treated as proof of a loop.
 

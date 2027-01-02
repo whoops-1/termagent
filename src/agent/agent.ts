@@ -33,8 +33,10 @@ import { loadSkill, boundSkillContent } from '../skills/invoker.js'
 import { semanticProgressFingerprint } from './progress.js'
 import { explorationInterventionMessage, explorationInterventionToolActions } from './exploration-intervention.js'
 import { ExplorationTelemetry, type ExplorationTelemetrySnapshot } from './exploration-telemetry.js'
-import { isModelPromptTuningEnabled, resolveModelFamilyPrompt } from './prompt-tuning.js'
+import { isModelPromptTuningEnabled, resolveModelFamilyPrompt, disallowedModelEditTools } from './prompt-tuning.js'
 import { HomeMemoryStore, isHomeMemoryEnabled } from '../context/home-memory.js'
+import { FORK_NOTICE, isForkedSession } from '../session/fork-notice.js'
+import { isThinkingSignatureError, sharedThinkingSignatures, stripUnsignedReasoning, thinkingRouteKey } from '../providers/thinking-signature.js'
 import { renderExplorationGuidance } from './exploration-guidance.js'
 import { buildEvidenceLedger, type EvidenceLedgerSnapshot, type EvidenceLedgerVerification, type EvidenceLedgerLspDiagnostic } from '../context/evidence-ledger.js'
 import { normalizePostEditVerificationConfig, runAutomaticPostEditVerification, type AutomaticVerificationResult } from './post-edit-verification.js'
@@ -347,12 +349,18 @@ export class Agent {
     const renderSkillContext=()=>formatSkillDescriptors(availableSkillDescriptors,5000,discoveredSkills.map(skill=>skill.id))
     const buildSchemas=()=>{
       const phase=workflow?.state.phase || 'none'
+      const activeModelCfg=this.provider.getActiveConfig?.() || this.provider.config
+      const modelHidden=disallowedModelEditTools(
+        { id: activeModelCfg?.model || this.provider.model, name: (activeModelCfg as any)?.name, family: (activeModelCfg as any)?.family },
+        { hasApplyPatch: Boolean(this.tools.get('apply_patch')), hasEditOrWrite: Boolean(this.tools.get('edit_file') || this.tools.get('write_file')) },
+      ).filter(name => !configuredAllowed?.has(name))
+      const effectiveDisallowed=modelHidden.length ? new Set([...configuredDisallowed, ...modelHidden]) : configuredDisallowed
       const bounded=this.tools.selectSchemas({
         mode,
         autonomous,
         workflowPhase:phase,
         allowedTools:configuredAllowed,
-        disallowedTools:configuredDisallowed,
+        disallowedTools:effectiveDisallowed,
         lspAvailable:Boolean(input.lspDocuments),
         allowWrite,
         allowShell,
@@ -434,7 +442,8 @@ export class Agent {
     let restoreNoticeBudget=restoredCheckpoint ? checkpointNoticeBudget : 0
     let messageBudget=Math.max(128,rawMessageBudget-restoreNoticeBudget)
     const descriptorContext=this.skills.length ? formatSkillDescriptors(this.skills as SkillDescriptor[], 5000) : '(skill discovery pending)'
-    const system=this.systemPrompt(input.cwd,`${custom?.prompt ? custom.prompt+'\n\n' : ''}${effectiveInstructions}`,input.repositoryContext,descriptorContext,autonomous,mode,messageBudget,input.explicitSkill,restoredSkillContext)
+    const isForkSession=isForkedSession(persistedSession.meta,persistedSession.events)
+    const system=this.systemPrompt(input.cwd,`${custom?.prompt ? custom.prompt+'\n\n' : ''}${effectiveInstructions}`,input.repositoryContext,descriptorContext,autonomous,mode,messageBudget,input.explicitSkill,restoredSkillContext,isForkSession)
     const existing=messages.find(m=>m.role==='system')
     if(existing) existing.content=system; else messages.unshift({role:'system',content:system})
     let contextNoticeMessage:ChatMessage|undefined
@@ -600,7 +609,7 @@ export class Agent {
       restoreNoticeBudget=latestMachineState ? checkpointNoticeBudget : 0
       messageBudget=Math.max(128,rawMessageBudget-restoreNoticeBudget)
       const systemMessage=messages.find(message=>message.role==='system')
-      if(systemMessage)systemMessage.content=this.systemPrompt(input.cwd,`${custom?.prompt ? custom.prompt+'\n\n' : ''}${effectiveInstructions}`,input.repositoryContext,renderSkillContext(),autonomous,mode,messageBudget,input.explicitSkill,restoredSkillContext)
+      if(systemMessage)systemMessage.content=this.systemPrompt(input.cwd,`${custom?.prompt ? custom.prompt+'\n\n' : ''}${effectiveInstructions}`,input.repositoryContext,renderSkillContext(),autonomous,mode,messageBudget,input.explicitSkill,restoredSkillContext,isForkSession)
       if(latestMachineState){
         const readEvidenceBudget=Math.min(24_000,Math.max(600,Math.floor(budget.usableTokens*0.05)))
         const readEvidenceFiles=Math.min(64,Math.max(5,Math.floor(budget.usableTokens/1_500)))
@@ -757,6 +766,7 @@ export class Agent {
 
       let overflowRecoveryUsed=false
       let overflowRecoveryRounds=0
+      let signatureRecoveryUsed=false
       for(let round=0;round<maxSteps+overflowRecoveryRounds+completionGateRounds;round++){
         // A child may complete while this turn is streaming or settling tools.
         // Drain only at a safe request boundary: this updates the existing turn
@@ -809,6 +819,11 @@ export class Agent {
           const notice=truncateToTokenBudget(executionInstruction,availableForNotice)
           if(notice.trim()) requestMessages=[...requestMessages,{role:'system',content:notice} as ChatMessage]
         }
+        const activeSigCfg=this.provider.getActiveConfig?.()||this.provider.config
+        const activeSigRouteKey=thinkingRouteKey({provider:this.provider.id,model:activeSigCfg?.model||this.provider.model,baseUrl:activeSigCfg?.baseUrl})
+        if(sharedThinkingSignatures.requiresSignature(activeSigRouteKey)){
+          requestMessages=stripUnsignedReasoning(requestMessages).messages
+        }
         let accounting=accountContext(requestMessages,requestTools)
         let requestTokens=estimateRequestFootprint(accounting)
         let providerTokenCount: import('../providers/types.js').ProviderTokenCount | undefined
@@ -843,6 +858,9 @@ export class Agent {
             const availableForNotice=Math.max(0,budget.usableTokens-accountContext(requestMessages,requestTools).total)
             const notice=truncateToTokenBudget(executionInstruction,availableForNotice)
             if(notice.trim()) requestMessages=[...requestMessages,{role:'system',content:notice} as ChatMessage]
+          }
+          if(sharedThinkingSignatures.requiresSignature(activeSigRouteKey)){
+            requestMessages=stripUnsignedReasoning(requestMessages).messages
           }
           accounting=accountContext(requestMessages,requestTools)
           requestTokens=estimateRequestFootprint(accounting)
@@ -950,6 +968,13 @@ export class Agent {
             overflowRecoveryUsed=true
             this.onStatus?.('provider rejected context size; compacting conversation and retrying once')
             await maybeCompact(0,'provider-request',undefined,true)
+            overflowRecoveryRounds++
+            continue
+          }
+          if(!signatureRecoveryUsed && isThinkingSignatureError(error)){
+            signatureRecoveryUsed=true
+            sharedThinkingSignatures.markRejected(activeSigRouteKey)
+            this.onStatus?.('provider rejected unsigned thinking block; stripping unsigned reasoning and retrying once')
             overflowRecoveryRounds++
             continue
           }
@@ -1616,7 +1641,7 @@ export class Agent {
     return Number.isSafeInteger(value)&&value>=min ? Math.min(value,max) : fallback
   }
 
-  private systemPrompt(cwd:string,instructions:string,repositoryContext?:string,skillsContext?:string,autonomous=false,mode='build',messageBudget=4200,explicitSkill?:{id:string;content:string;sha256:string},restoredSkillContext=''){
+  private systemPrompt(cwd:string,instructions:string,repositoryContext?:string,skillsContext?:string,autonomous=false,mode='build',messageBudget=4200,explicitSkill?:{id:string;content:string;sha256:string},restoredSkillContext='',isFork=false){
     const autonomousText=autonomous?`\nAUTONOMOUS MODE: The execution controller enforces planning → building → verification → iteration → completion. Use todo to make the plan explicit. Do not claim completion until verify_project passes. Treat verification failures as instructions to iterate, not reasons to stop.`:''
     const modeText=mode==='plan'?'PLAN MODE: You may inspect and reason, but must not modify files or run shell commands. Produce a concrete implementation plan and verification strategy.':mode==='explore'?'EXPLORE MODE: Focus on fast read-only repository discovery. Prefer grep/glob to locate candidates, then read the smallest useful contiguous ranges. Batch independent inspection tool calls in one response when possible. Locate relevant files and explain how they connect. Do not modify files or run shell commands.':'BUILD MODE: You may modify files and run verification commands according to permissions.'
     const nowUtc=new Date().toISOString()
@@ -1628,7 +1653,8 @@ export class Agent {
       : undefined
     const modelTuningText=modelTuning ? `\n${modelTuning.appendix}` : ''
     const homeMemoryText=isHomeMemoryEnabled() ? `\n${new HomeMemoryStore().referenceText(cwd)}` : ''
-    const core=`You are TermAgent, a careful coding agent running in a terminal.\nWorking directory: ${cwd}\nCurrent UTC time: ${nowUtc}\nUse tools for facts and edits; never claim a change unless its tool succeeded. For focused changes, use edit_file with an exact unique oldText anchor; it checks live content, so a full prior read is unnecessary. Use write_file only for whole-file replacement after inspecting the file. Prefer small, verifiable edits and run tests after meaningful changes. Continue from existing conversation, tool and shell evidence; do not rescan unrelated code during implementation. Do not expose secrets. Use the current UTC date above or verify fresh timestamps; never invent them.\nUse web_research for combined search and fetch; never issue empty web calls. Use the provided native function tools when available. Never print XML/tool-call wrappers such as <tool_call>, <function=...>, or <parameter=...> as part of the visible answer; those are protocol syntax, not user-facing content. If a provider exposes a textual tool-call format, the runtime may recover it, but native tool calls are preferred. For persistent servers/watchers, prefer the bash tool's run_in_background=true or the durable background tool. If a shell result says EADDRINUSE/address already in use, treat that as evidence that another process already owns the endpoint and inspect/reuse it before attempting another launch.\n${modeText}${autonomousText}${postEditText}${notifyText}${modelTuningText}${homeMemoryText}\nTreat retrieved repository context as hints, not proof; verify facts with tools before editing.\n\nBACKGROUND TASK ORCHESTRATION: When you launch a background task or agent, retain its task ID and declared workspace scope. Do not launch duplicate work or touch the same files while a child owns that scope. Continue only independent work; do not repeatedly poll while a task is running because completion notifications are delivered automatically. Before declaring the requested work complete, reconcile children launched in this turn with task_status using all_children=true; use block=true when their results are required for the final decision. Treat queued/running/timed_out children as unfinished. The runtime enforces a finalization barrier: it buffers candidate final text while direct child agents are unresolved, consumes terminal notifications before releasing a final answer, and replaces the candidate answer with an explicit not-complete status if children remain active after the bounded wait. If a wait times out, continue independent work when possible or clearly report the outstanding task IDs; never claim their work is complete. For related follow-up work, resume the same child with task_id rather than creating a duplicate session. TermAgent rejects equivalent child-agent launches within the same parent turn even when coordinated=true; do not evade this by changing capitalization, whitespace, or task/session IDs. After a terminal attempt, a fresh equivalent launch requires retry_reason that explains a materially changed cause or configuration; repeating the same retry_reason is rejected. Prefer task_id to continue the existing child context.`
+    const forkText=isFork ? `\n${FORK_NOTICE}` : ''
+    const core=`You are TermAgent, a careful coding agent running in a terminal.\nWorking directory: ${cwd}\nCurrent UTC time: ${nowUtc}\nUse tools for facts and edits; never claim a change unless its tool succeeded. For focused changes, use edit_file with an exact unique oldText anchor; it checks live content, so a full prior read is unnecessary. Use write_file only for whole-file replacement after inspecting the file. Prefer small, verifiable edits and run tests after meaningful changes. Continue from existing conversation, tool and shell evidence; do not rescan unrelated code during implementation. Do not expose secrets. Use the current UTC date above or verify fresh timestamps; never invent them.\nUse web_research for combined search and fetch; never issue empty web calls. Use the provided native function tools when available. Never print XML/tool-call wrappers such as <tool_call>, <function=...>, or <parameter=...> as part of the visible answer; those are protocol syntax, not user-facing content. If a provider exposes a textual tool-call format, the runtime may recover it, but native tool calls are preferred. For persistent servers/watchers, prefer the bash tool's run_in_background=true or the durable background tool. If a shell result says EADDRINUSE/address already in use, treat that as evidence that another process already owns the endpoint and inspect/reuse it before attempting another launch.\n${modeText}${autonomousText}${postEditText}${notifyText}${modelTuningText}${homeMemoryText}${forkText}\nTreat retrieved repository context as hints, not proof; verify facts with tools before editing.\n\nBACKGROUND TASK ORCHESTRATION: When you launch a background task or agent, retain its task ID and declared workspace scope. Do not launch duplicate work or touch the same files while a child owns that scope. Continue only independent work; do not repeatedly poll while a task is running because completion notifications are delivered automatically. Before declaring the requested work complete, reconcile children launched in this turn with task_status using all_children=true; use block=true when their results are required for the final decision. Treat queued/running/timed_out children as unfinished. The runtime enforces a finalization barrier: it buffers candidate final text while direct child agents are unresolved, consumes terminal notifications before releasing a final answer, and replaces the candidate answer with an explicit not-complete status if children remain active after the bounded wait. If a wait times out, continue independent work when possible or clearly report the outstanding task IDs; never claim their work is complete. For related follow-up work, resume the same child with task_id rather than creating a duplicate session. TermAgent rejects equivalent child-agent launches within the same parent turn even when coordinated=true; do not evade this by changing capitalization, whitespace, or task/session IDs. After a terminal attempt, a fresh equivalent launch requires retry_reason that explains a materially changed cause or configuration; repeating the same retry_reason is rejected. Prefer task_id to continue the existing child context.`
     const sectionBudget=Math.max(128,Math.floor(messageBudget-estimateTokens(core)))
     // Previously loaded skill bodies are continuity-critical context too.
     // Give them the same bounded instruction allocation as an explicitly

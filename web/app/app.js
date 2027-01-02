@@ -1336,6 +1336,7 @@ const SLASH_COMMANDS = [
   { command: '/init', label: 'Init AGENTS.md', desc: 'Investigate the repo and create or update AGENTS.md' },
   { command: '/worktree', label: 'Git worktrees', desc: 'List, create, remove, or prune managed git worktrees' },
   { command: '/home-memory', label: 'Home memory', desc: 'Inspect, search, write, or maintain personal cross-project memory' },
+  { command: '/btw', label: 'Side question', desc: 'Ask a read-only question without polluting the main session' },
   { command: '/compact', label: 'Compact context', desc: 'Summarize older conversation context' },
   { command: '/undo', label: 'Undo last turn', desc: 'Restore the previous workspace snapshot' },
   { command: '/redo', label: 'Redo last turn', desc: 'Reapply the reverted turn' },
@@ -1702,6 +1703,23 @@ async function executeSlash(value) {
         } else {
           toast('Usage: /home-memory [status|list [scope]|search <query>|maintain [--force]]');
         }
+        break;
+      }
+      case '/btw': {
+        const question = trimmed.slice('/btw'.length).trim();
+        if (!question) {
+          const { entries } = await state.client.getSideThread(state.activeId);
+          toast(entries.length ? entries.slice(-2).map(e => `Q: ${e.question.slice(0, 60)} → ${e.answer.slice(0, 120)}`).join(' | ') : 'No /btw side questions yet. Usage: /btw <question> | clear');
+          break;
+        }
+        if (question.toLowerCase() === 'clear') {
+          await state.client.clearSideThread(state.activeId);
+          toast('Side thread cleared');
+          break;
+        }
+        toast('Asking /btw side question…');
+        const { entry } = await state.client.askSideThread(state.activeId, question);
+        toast(`/btw: ${entry.answer.slice(0, 220)}`);
         break;
       }
       case '/compact': await state.client.compact(state.activeId); toast('Context compacted'); await refreshCurrent(); break;

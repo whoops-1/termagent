@@ -156,7 +156,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
   const userSkillCommands = availableSkills.filter(skill => skill.userInvocable && skill.commandName)
   const skillCommandByName = new Map(userSkillCommands.map(skill => [skill.commandName!, skill]))
   const mcpPromptByName = new Map(initialMcpPrompts.commands.map(command => [command.name.toLowerCase(), command]))
-  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'auto', 'goal', 'swarm', 'teamwork', 'review', 'init', 'worktree', 'home-memory', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
+  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'auto', 'goal', 'swarm', 'teamwork', 'review', 'init', 'worktree', 'home-memory', 'btw', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
   const commands = [...baseCommands, ...initialMcpPrompts.commands.map(command => command.name)]
   let commandCompletionProvider = defaultCompletionItems([
     ...baseCommands.filter(name => !userSkillCommands.some(skill => skill.commandName === name)),
@@ -793,7 +793,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       switch (commandName) {
         case 'quit': case 'exit': return true
         case 'help':
-          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /goal <objective [--max-rounds N]|pause|resume|clear>, /swarm [--agents 2-4] <task>, /teamwork [--plan-only] <task>, /review [target], /init [focus], /worktree [list|create|remove|prune], /home-memory [status|list|read|write|rm|search|maintain], /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
+          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /goal <objective [--max-rounds N]|pause|resume|clear>, /swarm [--agents 2-4] <task>, /teamwork [--plan-only] <task>, /review [target], /init [focus], /worktree [list|create|remove|prune], /home-memory [status|list|read|write|rm|search|maintain], /btw <question|clear>, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
           return false
         case 'plugins': {
           if (!ui) { write('Extensions hub is only available in interactive mode'); return false }
@@ -1596,6 +1596,24 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           } else {
             warn('Usage: /home-memory [status|list [scope]|read <path>|write <path> <text>|rm <path>|search <query>|maintain [--force]]')
           }
+          return false
+        }
+        case 'btw': {
+          const question = arg.trim()
+          if (!question) {
+            const { entries } = await client.getSideThread(session.id)
+            write(entries.length ? entries.map(e => `[btw] Q: ${e.question}\n      A: ${e.answer}`).join('\n') : 'No /btw side questions yet. Usage: /btw <question> | clear')
+            return false
+          }
+          if (question.toLowerCase() === 'clear') {
+            await client.clearSideThread(session.id)
+            write('Side thread cleared.')
+            return false
+          }
+          ui?.setStatus('/btw thinking…')
+          const { entry } = await client.askSideThread(session.id, question)
+          ui?.clearStatus()
+          write(`[btw] ${entry.answer}`)
           return false
         }
         case 'queue': {

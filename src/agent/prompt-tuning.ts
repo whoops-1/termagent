@@ -68,3 +68,70 @@ function detectFromIdentifier(text: string): ModelPromptFamily | undefined {
   if (/\bmuse(?:[-_. ]|\b)|\bllama[-_. ]?[34]/.test(text)) return 'meta'
   return undefined
 }
+
+export function isModelEditPolicyEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = String(env.TERMAGENT_MODEL_EDIT_POLICY ?? '').trim().toLowerCase()
+  return raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'disabled'
+}
+
+/**
+ * GPT-5+ and GPT-6+ models (excluding GPT-4 and open-weight `oss` variants) edit
+ * more reliably with `apply_patch`; other models prefer `edit_file`/`write_file`.
+ */
+export function modelUsesPatchEditing(model?: ModelPromptMatch | string): boolean {
+  if (!model) return false
+  const id = (typeof model === 'string' ? model : `${model.id || ''} ${model.name || ''}`).trim().toLowerCase()
+  if (!id.includes('gpt-') || id.includes('oss') || id.includes('gpt-4')) return false
+  return /\bgpt-(?:[5-9]|\d{2,})(?:[._\s-]|$)/.test(id)
+}
+
+/**
+ * Returns edit tool names to hide for the active model while guaranteeing at
+ * least one edit mechanism stays visible whenever registered.
+ */
+export function disallowedModelEditTools(
+  model: ModelPromptMatch | string | undefined,
+  available: { hasApplyPatch: boolean; hasEditOrWrite: boolean },
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  if (!model || !isModelEditPolicyEnabled(env)) return []
+  if (modelUsesPatchEditing(model)) {
+    return available.hasApplyPatch ? ['edit_file', 'write_file'] : []
+  }
+  const id = (typeof model === 'string' ? model : `${model.id || ''} ${model.name || ''}`).toLowerCase()
+  const knownNonPatch = Boolean(resolveModelFamilyPrompt(model)) || id.includes('gpt-4') || id.includes('oss')
+  return knownNonPatch && available.hasEditOrWrite ? ['apply_patch'] : []
+}
+
+export function isDefaultVerbosityEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = String(env.TERMAGENT_DEFAULT_VERBOSITY ?? '').trim().toLowerCase()
+  return raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'disabled'
+}
+
+/**
+ * Returns default `'low'` text verbosity for OpenAI/Azure GPT-5+ and GPT-6+
+ * models (excluding `-chat` / `-image` variants) so responses stay concise.
+ * Third-party OpenAI-compatible endpoints are left unset unless configured
+ * explicitly to avoid HTTP 400 on unknown fields.
+ */
+export function defaultTextVerbosity(input: {
+  model?: string
+  provider?: string
+  baseUrl?: string
+}): 'low' | undefined {
+  const rawModel = String(input.model || '').trim().toLowerCase()
+  if (!rawModel) return undefined
+  const provider = String(input.provider || '').trim().toLowerCase()
+  const baseUrl = String(input.baseUrl || '').trim().toLowerCase()
+  const isOfficialOpenAI = provider === 'openai' || provider === 'azure' || /^https:\/\/api\.openai\.com(?:\/|$)/.test(baseUrl) || /\.openai\.azure\.com(?:\/|$)/.test(baseUrl)
+  const isGatewayOpenAI = (rawModel.startsWith('openai/') || rawModel.startsWith('openai.')) && provider !== 'ollama' && provider !== 'lmstudio'
+  if (!isOfficialOpenAI && !isGatewayOpenAI) return undefined
+
+  const modelId = rawModel.startsWith('openai/') ? rawModel.slice('openai/'.length) : rawModel.startsWith('openai.') ? rawModel.slice('openai.'.length) : rawModel
+  if (modelId.includes('-chat') || modelId.includes('-image')) return undefined
+  if (modelId.includes('gpt-6')) return 'low'
+  if (/(?:^|[/.])gpt-5\.[1-6](?:[.:-]|$)/.test(modelId) || /(?:^|[/.])gpt-5(?:-(?:mini|nano)(?:[.:-]|$)|$)/.test(modelId)) {
+    return 'low'
+  }
+  return undefined
+}

@@ -783,6 +783,15 @@ export class TermAgentClient {
   clearGoal(id: string): Promise<{ goal: null }> {
     return this.json(apiPath.goal(id), 'POST', { action: 'clear' })
   }
+  getSideThread(id: string): Promise<{ entries: import('../session/side-thread.js').SideThreadEntry[] }> {
+    return this.request(apiPath.btw(id))
+  }
+  askSideThread(id: string, question: string): Promise<{ entry: import('../session/side-thread.js').SideThreadEntry; entries: import('../session/side-thread.js').SideThreadEntry[] }> {
+    return this.json(apiPath.btw(id), 'POST', { question })
+  }
+  clearSideThread(id: string): Promise<{ entries: [] }> {
+    return this.remove(apiPath.btw(id))
+  }
   listWorktrees(): Promise<{ projectRoot: string; entries: import('../runtime/worktrees.js').WorktreeEntry[] }> {
     return this.request(apiPath.worktrees())
   }

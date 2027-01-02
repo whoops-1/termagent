@@ -893,6 +893,19 @@ export function createApi(runtime: Runtime) {
       await assertSessionScope(id)
       return await runtime.clearGoal(id)
     },
+    getSideThread: async (id: string) => {
+      await assertSessionScope(id)
+      return { entries: runtime.getSideThread?.(id) ?? [] }
+    },
+    askSideThread: async (id: string, question: string, opts: { signal?: AbortSignal } = {}) => {
+      await assertSessionScope(id)
+      return await runtime.askSideThread(id, question, opts)
+    },
+    clearSideThread: async (id: string) => {
+      await assertSessionScope(id)
+      runtime.clearSideThread?.(id)
+      return { entries: [] }
+    },
     listWorktrees: async () => await worktrees.list(workspaceRoot),
     createWorktree: async (input: { name?: string; branch?: string; from?: string } = {}) => await worktrees.create(workspaceRoot, input),
     removeWorktree: async (input: { target: string; force?: boolean }) => await worktrees.remove(workspaceRoot, input),

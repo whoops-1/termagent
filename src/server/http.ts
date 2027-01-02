@@ -1451,6 +1451,21 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
           if (action === 'clear') return json(res, 200, await api.clearGoal(id))
           return json(res, 400, { error: 'action must be status, pause, or clear' })
         }
+        if (method === 'GET' && tail[0] === 'btw') return json(res, 200, await api.getSideThread(id))
+        if (method === 'DELETE' && tail[0] === 'btw') {
+          if (!requireScope(auth, 'workspace:write')) return json(res, 403, { error: 'Insufficient device scope' })
+          return json(res, 200, await api.clearSideThread(id))
+        }
+        if (method === 'POST' && tail[0] === 'btw') {
+          if (!requireScope(auth, 'workspace:write')) return json(res, 403, { error: 'Insufficient device scope' })
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          if (String(body.action || '').trim().toLowerCase() === 'clear') {
+            return json(res, 200, await api.clearSideThread(id))
+          }
+          const question = String(body.question || '').trim()
+          if (!question) return json(res, 400, { error: 'question is required' })
+          return json(res, 200, await api.askSideThread(id, question))
+        }
         if (method === 'GET' && tail[0] === 'queue') return json(res, 200, await api.queue(id, url.searchParams.get('active') !== '0'))
         if (method === 'GET' && tail[0] === 'checkpoints') return json(res, 200, { checkpoints: await api.checkpoints(id) })
 

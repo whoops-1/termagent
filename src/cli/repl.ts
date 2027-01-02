@@ -57,6 +57,7 @@ import { GoalController, describeGoal, parseGoalCommand } from '../agent/goal.js
 import { buildOrchestrationCommand } from '../agent/orchestration.js'
 import { WorktreeManager } from '../runtime/worktrees.js'
 import { HomeMemoryStore, buildHomeMemoryMaintenancePrompt, collectMaintenanceTranscripts } from '../context/home-memory.js'
+import { SIDE_THREAD_MAX_ENTRIES, SIDE_THREAD_NOTICE, type SideThreadEntry } from '../session/side-thread.js'
 import { banner, error, toolEnd, toolStart } from './renderer.js'
 import { loadCustomAgents, loadCustomCommands } from '../agent/custom.js'
 import { loadInstalledPluginComponents } from '../plugins/components.js'
@@ -633,7 +634,7 @@ export async function start(cwd=process.cwd(),resume?:string){
     if(input==='/quit'||input==='/exit') return true
     ui?.setInput('', 0)
     ui?.addUser(input)
-    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /goal <objective|pause|resume|clear>  /swarm [--agents 2-4] <task>  /teamwork [--plan-only] <task>  /review [target]  /init [focus]  /worktree [list|create|remove|prune]  /home-memory [status|list|read|write|rm|search|maintain]  /clear  /quit');return false}
+    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /goal <objective|pause|resume|clear>  /swarm [--agents 2-4] <task>  /teamwork [--plan-only] <task>  /review [target]  /init [focus]  /worktree [list|create|remove|prune]  /home-memory [status|list|read|write|rm|search|maintain]  /btw <question|clear>  /clear  /quit');return false}
     if(input==='/telegram' || input.startsWith('/telegram ')){
       const parts=input.slice('/telegram'.length).trim().split(/\s+/).filter(Boolean)
       const sub=(parts[0]||'').toLowerCase()
@@ -1383,7 +1384,7 @@ available: showcase, split, signal, minimal`);return false}
     if(input==='/checkpoint'){const cp=await store.checkpoint(session.id,messages,{agent:agentMode,provider:provider.id,model:provider.model});output(`checkpoint saved: ${cp.id}`);return false}
     if(input.startsWith('/resume ')){await resumeSession(input.slice(8).trim());return false}
     if(input.startsWith('/restore ')){const parts=input.slice(9).trim().split(/\s+/);const checkpointId=parts[0];if(!checkpointId)throw new Error('Usage: /restore <checkpoint-id>');const restored=await store.restoreCheckpoint(session.id,checkpointId);messages=restored.messages;ui?.clearConversation();ui?.hydrate(messages);output(`restored checkpoint ${restored.checkpoint.id} · workspace restored`);return false}
-    if(input.startsWith('/') && !/^\/(?:auto|goal|swarm|teamwork|review|init|worktree|home-memory)(?:\s|$)/.test(input)){
+    if(input.startsWith('/') && !/^\/(?:auto|goal|swarm|teamwork|review|init|worktree|home-memory|btw)(?:\s|$)/.test(input)){
       const commandText=input.slice(1)
       const commandMatch=/^(\S+)(?:\s+([\s\S]*))?$/.exec(commandText)
       const commandName=commandMatch?.[1]?.toLowerCase()
@@ -1393,6 +1394,40 @@ available: showcase, split, signal, minimal`);return false}
       if(cmd){
         if(cmd.skillId){await executeExplicitSkill(cmd.skillId,rawCommandArgs);return false}
         clearCompletedTodoState();ui?.setStatus('working…');let rendered:string;if(cmd.mcpPrompt){const definition=cmd.mcpPrompt.arguments; if(commandArgs.length>definition.length)throw new Error(`Usage: /${cmd.name}${cmd.argumentHint?` ${cmd.argumentHint}`:''}`);const promptArgs:Record<string,string>=Object.create(null);for(let index=0;index<definition.length;index++){const argument=definition[index]!;const value=commandArgs[index];if(value===undefined){if(argument.required)throw new Error(`Missing required MCP prompt argument: ${argument.name}`);continue}promptArgs[argument.name]=value}rendered=await mcp.executePromptCommand(cmd.mcpPrompt.server,cmd.mcpPrompt.promptName,promptArgs)}else{rendered=await interpolateCommandTemplate(cmd.template,commandArgs,cwd,cfg.maxOutputBytes||12000,cmd.baseDir,async(command)=>{const shellContext={sessionID:session.id,agent:agentMode,cwd,abort:new AbortController().signal,toolCallId:crypto.randomUUID()};const result=await registry.execute('bash',{command},shellContext);return result.output})}const agentName=cmd.agent||agentMode;const custom=customAgents.find(a=>a.name===agentName);const prompt=custom?`${custom.prompt}\n\nUSER COMMAND:\n${rendered}`:rendered;const mode=custom?.mode==='subagent'?'build':(['build','plan','explore'].includes(agentName)?agentName:'build');const requestProvider=selectRequestProvider(custom,prompt,mode,cmd.model);const requestRole=mode==='plan'?'planning':mode==='build'?'building':'default';const commandRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,prompt,messages.length+1);await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,commandRepoBudget.mapPaths,commandRepoBudget.mapTokens),prompt,cfg,'(automatic skill discovery is performed by the agent)',false,mode,custom,ui,requestQuestion,undefined,cmd.allowedTools,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false}
+    }
+    if(input==='/btw' || input.startsWith('/btw ')){
+      const sideStore=(globalThis as any).__termagentSideThreads ?? ((globalThis as any).__termagentSideThreads=new Map<string,SideThreadEntry[]>())
+      const question=input.slice(4).trim()
+      const history:SideThreadEntry[]=sideStore.get(session.id)||[]
+      if(!question){
+        output(history.length?history.map(e=>`[btw] Q: ${e.question}\n      A: ${e.answer}`).join('\n'):'No /btw side questions yet. Usage: /btw <question> | clear')
+        return false
+      }
+      if(question.toLowerCase()==='clear'){
+        sideStore.delete(session.id)
+        output('Side thread cleared.')
+        return false
+      }
+      const sideProvider=selectRequestProvider(undefined,question,'explore',undefined,false)
+      const sideBudget=repositoryBudgetFor(sideProvider,cfg,'default',repositoryMap.files.length,question,messages.length+1)
+      const repoHint=formatRepositoryMap(repositoryMap,sideBudget.mapPaths,Math.min(2_000,sideBudget.mapTokens))
+      const retrieved=await retrieveContext(repositoryMap,question,{maxFiles:Math.min(6,sideBudget.retrievalFiles),maxBytes:Math.min(16_000,sideBudget.retrievalBytes),maxTokens:Math.min(4_000,sideBudget.retrievalTokens),maxFileBytes:Math.min(8_000,sideBudget.retrievalFileBytes)})
+      const sideMessages:any[]=[
+        ...messages.slice(-24).map(m=>({...m})),
+        {role:'system',content:`${SIDE_THREAD_NOTICE}\n\nRepository hints:\n${repoHint}\n\n${retrieved}`},
+        ...history.flatMap(e=>[{role:'user',content:e.question},{role:'assistant',content:e.answer}]),
+        {role:'user',content:question},
+      ]
+      ui?.setStatus('/btw thinking…')
+      let answer=''
+      for await(const ev of sideProvider.stream(sideMessages,[],new AbortController().signal)){
+        if(ev.type==='text') answer+=ev.delta
+      }
+      ui?.clearStatus()
+      const entry:SideThreadEntry={id:`btw_${crypto.randomBytes(6).toString('hex')}`,question,answer:answer.trim()||'(no response)',ts:Date.now()}
+      sideStore.set(session.id,[...history,entry].slice(-SIDE_THREAD_MAX_ENTRIES))
+      output(`[btw] ${entry.answer}`)
+      return false
     }
     if(input==='/worktree' || input.startsWith('/worktree ')){
       const wt=new WorktreeManager()

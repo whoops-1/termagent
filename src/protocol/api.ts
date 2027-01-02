@@ -537,6 +537,7 @@ export const apiPath = {
   question: (id: string, requestId: string) => `${sessionBase(id)}/questions/${encodeURIComponent(requestId)}`,
   todo: (id: string) => `${sessionBase(id)}/todo`,
   goal: (id: string) => `${sessionBase(id)}/goal`,
+  btw: (id: string) => `${sessionBase(id)}/btw`,
   queue: (id: string) => `${sessionBase(id)}/queue`,
   queueItem: (id: string, queueId: string) => `${sessionBase(id)}/queue/${encodeURIComponent(queueId)}`,
   prompt: (id: string) => `${sessionBase(id)}/prompt`,

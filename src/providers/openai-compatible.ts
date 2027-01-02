@@ -6,6 +6,7 @@ import { ProviderHttpError, ProviderStreamError, responseHeaders } from './error
 import { discoverOpenAICompatibleModels } from './model-discovery.js'
 import { resolveCloudflareApiKey, resolveCloudflareEndpoint } from './registry.js'
 import { planCacheBreakpoints, resolveGatewayExplicitCache, validateResponseFormat } from './cache-policy.js'
+import { defaultTextVerbosity, isDefaultVerbosityEnabled } from '../agent/prompt-tuning.js'
 
 export type { ProviderAdapter, ProviderAdapter as Provider, StreamEvent }
 
@@ -171,6 +172,14 @@ export function buildOpenAICompatibleRequest(
   }
   if (cfg.thinkingMode !== 'disabled' && cfg.reasoningEffort) {
     body.reasoning_effort = cfg.reasoningEffort
+  }
+  const resolvedVerbosity = cfg.textVerbosity ?? (
+    isDefaultVerbosityEnabled()
+      ? defaultTextVerbosity({ model: cfg.model, provider: cfg.provider, baseUrl: cfg.baseUrl })
+      : undefined
+  )
+  if (resolvedVerbosity && body.verbosity === undefined) {
+    body.verbosity = resolvedVerbosity
   }
   if (cfg.cache?.promptCacheKey && typeof cfg.cache.promptCacheKey === 'string' && cfg.cache.promptCacheKey.trim()) {
     body.prompt_cache_key = cfg.cache.promptCacheKey.trim().slice(0, 128)

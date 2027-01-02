@@ -34,9 +34,27 @@ export type PermissionGateOptions = {
 
 export type PermissionRequester = (request: PermissionRequest) => Promise<PermissionChoice>
 
-function globMatches(pattern: string, value: string) {
+const PATH_ACTIONS = new Set<PermissionAction>(['read', 'edit', 'external_directory'])
+const WINDOWS_PATH_RE = /^(?:[A-Za-z]:[\\/]|\/\/|\\\\)/
+
+export function pathRuleIgnoresCase(
+  action: string,
+  resource?: string,
+  options: { caseInsensitive?: boolean } = {},
+): boolean {
+  if (!PATH_ACTIONS.has(action as PermissionAction)) return process.platform === 'win32'
+  if (resource !== undefined && WINDOWS_PATH_RE.test(resource)) return true
+  if (options.caseInsensitive !== undefined) return options.caseInsensitive
+  return process.platform === 'darwin' || process.platform === 'win32'
+}
+
+export function normalizePathForMatch(value: string): string {
+  return WINDOWS_PATH_RE.test(value) ? value.replace(/\\/g, '/') : value
+}
+
+function globMatches(pattern: string, value: string, ignoreCase = true) {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
-  try { return new RegExp(`^${escaped}$`, 'is').test(value) } catch { return false }
+  try { return new RegExp(`^${escaped}$`, ignoreCase ? 'is' : 's').test(value) } catch { return false }
 }
 
 export function defaultPermissionAction(name:string,risk:ToolDefinition['risk']):PermissionAction {
@@ -130,7 +148,9 @@ export class PermissionGate {
       if (!globMatches(rule.tool, tool.name) && !globMatches(rule.tool, action)) continue
       if (rule.pattern) {
         const candidates=[resource,text].filter((value):value is string=>typeof value==='string')
-        if (!candidates.some(value=>globMatches(rule.pattern!,value))) continue
+        const isPathAction=PATH_ACTIONS.has(action)
+        const pattern=isPathAction ? normalizePathForMatch(rule.pattern) : rule.pattern
+        if (!candidates.some(value=>globMatches(pattern,isPathAction ? normalizePathForMatch(value) : value,pathRuleIgnoresCase(action,value)))) continue
       }
       return rule
     }
