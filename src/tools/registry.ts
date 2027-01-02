@@ -2,6 +2,7 @@ import { boundToolSchemas, type BoundToolSchemas } from '../context/budget.js'
 import type { ToolContext, ToolDefinition, ToolKind, ToolPermissionRequest } from './types.js'
 import { PermissionGate, defaultPermissionAction } from './permissions.js'
 import { validateToolInput, validateToolOutput } from './schema.js'
+import { repairToolInput, resolveToolAlias } from './input-repair.js'
 
 export type ToolSchema = {
   type:'function'
@@ -131,15 +132,22 @@ export class ToolRegistry {
   }
 
   async execute(name:string,args:any,ctx:ToolContext) {
-    const tool=this.get(name)
+    const resolved=resolveToolAlias(name,candidate=>Boolean(this.get(candidate)))
+    const tool=this.get(resolved.name)
     if(!tool) throw new Error(`Unknown tool: ${name}`)
-    if(tool.kind==='provider-hosted' || tool.kind==='declarative' || !tool.execute) throw new Error(`Tool '${name}' is not locally executable`)
-    const validated=validateToolInput(args,tool.inputSchema||tool.schema)
+    if(tool.kind==='provider-hosted' || tool.kind==='declarative' || !tool.execute) throw new Error(`Tool '${resolved.name}' is not locally executable`)
+    const schema=tool.inputSchema||tool.schema
+    const repaired=repairToolInput(args,schema,{stripUnknown:false})
+    const validated=validateToolInput(repaired.value,schema)
     if(tool.preflight) await tool.preflight(validated,ctx)
     await this.gate.check(tool,validated,ctx.abort,ctx)
     const result=await tool.execute(validated,ctx)
-    if(!result || typeof result.output!=='string') throw new Error(`Tool '${name}' returned an invalid result: output must be a string`)
+    if(!result || typeof result.output!=='string') throw new Error(`Tool '${resolved.name}' returned an invalid result: output must be a string`)
     if(tool.outputSchema) validateToolOutput(result.output,tool.outputSchema)
+    if(resolved.aliased){
+      const note=`<tool-repair>\nThere is no "${name}" tool, so this ran as "${resolved.name}". Call "${resolved.name}" next time.\n</tool-repair>\n`
+      return {...result,output:`${note}${result.output}`}
+    }
     return result
   }
 

@@ -783,6 +783,39 @@ export class TermAgentClient {
   clearGoal(id: string): Promise<{ goal: null }> {
     return this.json(apiPath.goal(id), 'POST', { action: 'clear' })
   }
+  listWorktrees(): Promise<{ projectRoot: string; entries: import('../runtime/worktrees.js').WorktreeEntry[] }> {
+    return this.request(apiPath.worktrees())
+  }
+  createWorktree(input: import('../runtime/worktrees.js').CreateWorktreeInput = {}): Promise<import('../runtime/worktrees.js').WorktreeEntry> {
+    return this.json(apiPath.worktrees(), 'POST', input)
+  }
+  removeWorktree(input: import('../runtime/worktrees.js').RemoveWorktreeInput): Promise<{ directory: string; removed: boolean }> {
+    return this.json(apiPath.worktreesRemove(), 'POST', input)
+  }
+  pruneWorktrees(): Promise<{ projectRoot: string; pruned: number; entries: import('../runtime/worktrees.js').WorktreeEntry[] }> {
+    return this.json(apiPath.worktreesPrune(), 'POST', {})
+  }
+  homeMemoryStatus(): Promise<import('../context/home-memory.js').HomeMemoryStatus> {
+    return this.request(apiPath.homeMemory())
+  }
+  homeMemoryList(scope?: string): Promise<{ entries: import('../context/home-memory.js').HomeMemoryEntry[] }> {
+    return this.request(apiPath.homeMemoryList(scope))
+  }
+  homeMemorySearch(query: string): Promise<{ hits: import('../context/home-memory.js').HomeMemorySearchHit[] }> {
+    return this.request(apiPath.homeMemorySearch(query))
+  }
+  homeMemoryRead(relPath: string): Promise<{ relativePath: string; content: string; truncated: boolean }> {
+    return this.request(`${apiPath.homeMemoryNote()}?path=${encodeURIComponent(relPath)}`)
+  }
+  homeMemoryWrite(relPath: string, content: string): Promise<{ relativePath: string; bytes: number }> {
+    return this.json(apiPath.homeMemoryNote(), 'POST', { path: relPath, content })
+  }
+  homeMemoryRemove(relPath: string): Promise<{ relativePath: string; removed: boolean }> {
+    return this.remove(`${apiPath.homeMemoryNote()}?path=${encodeURIComponent(relPath)}`)
+  }
+  homeMemoryMaintain(force = false): Promise<{ due: boolean; initializedWatermark?: boolean; prompt?: string; rootDir: string }> {
+    return this.json(apiPath.homeMemoryMaintain(), 'POST', { force })
+  }
 }
 
 export type { SessionMeta, SessionHistory, SessionSnapshot, SessionStatus, RuntimeStatus, ServerInfo, ChatMessage, ApiEvent, ReconnectRequest, CommandReceipt, QueuedPrompt }

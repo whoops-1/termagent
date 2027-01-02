@@ -31,6 +31,8 @@ export interface RuntimePaths {
   readonly telegramDir: string
   readonly automationsDir: string
   readonly exportsDir: string
+  readonly userMemoryDir: string
+  readonly worktreesDir: string
   readonly domains: Readonly<Record<string, RuntimeDomainSpec>>
   sessionTasksDir(sessionId: string): string
   sessionTraceDir(sessionId: string): string
@@ -99,6 +101,8 @@ export function createRuntimePaths(options: RuntimePathOptions = {}): RuntimePat
   const telegramDir = path.join(stateRoot, 'telegram')
   const automationsDir = path.join(stateRoot, 'automations')
   const exportsDir = path.join(stateRoot, 'exports')
+  const userMemoryDir = path.resolve(env.TERMAGENT_HOME_MEMORY_ROOT?.trim() || path.join(stateRoot, 'home-memory'))
+  const worktreesDir = path.resolve(env.TERMAGENT_WORKTREES_ROOT?.trim() || path.join(stateRoot, 'worktrees'))
 
   const domains: Record<string, RuntimeDomainSpec> = {
     config: { domain: 'config', path: configFile, owner: 'Config', stateClass: 'DURABLE', opaque: false, mode: 0o600 },
@@ -117,6 +121,8 @@ export function createRuntimePaths(options: RuntimePathOptions = {}): RuntimePat
     telegram: { domain: 'telegram', path: telegramDir, owner: 'TelegramCompanion', stateClass: 'DURABLE', opaque: false, mode: 0o700 },
     automations: { domain: 'automations', path: automationsDir, owner: 'AutomationManager', stateClass: 'DURABLE', opaque: false, mode: 0o700 },
     exports: { domain: 'exports', path: exportsDir, owner: 'RuntimeExport', stateClass: 'ARTIFACT', opaque: false, mode: 0o700 },
+    userMemory: { domain: 'userMemory', path: userMemoryDir, owner: 'HomeMemoryStore', stateClass: 'DURABLE', opaque: false, mode: 0o700 },
+    worktrees: { domain: 'worktrees', path: worktreesDir, owner: 'WorktreeManager', stateClass: 'DURABLE', opaque: false, mode: 0o700 },
   }
 
   return Object.freeze({
@@ -138,6 +144,8 @@ export function createRuntimePaths(options: RuntimePathOptions = {}): RuntimePat
     telegramDir,
     automationsDir,
     exportsDir,
+    userMemoryDir,
+    worktreesDir,
     domains: Object.freeze(domains),
     sessionTasksDir(sessionId: string): string {
       return path.join(tasksDir, 'by-session', assertSafeSegment(sessionId, 'sessionId'))

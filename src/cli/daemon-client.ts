@@ -156,7 +156,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
   const userSkillCommands = availableSkills.filter(skill => skill.userInvocable && skill.commandName)
   const skillCommandByName = new Map(userSkillCommands.map(skill => [skill.commandName!, skill]))
   const mcpPromptByName = new Map(initialMcpPrompts.commands.map(command => [command.name.toLowerCase(), command]))
-  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'auto', 'goal', 'swarm', 'teamwork', 'review', 'init', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
+  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'auto', 'goal', 'swarm', 'teamwork', 'review', 'init', 'worktree', 'home-memory', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
   const commands = [...baseCommands, ...initialMcpPrompts.commands.map(command => command.name)]
   let commandCompletionProvider = defaultCompletionItems([
     ...baseCommands.filter(name => !userSkillCommands.some(skill => skill.commandName === name)),
@@ -793,7 +793,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       switch (commandName) {
         case 'quit': case 'exit': return true
         case 'help':
-          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /goal <objective [--max-rounds N]|pause|resume|clear>, /swarm [--agents 2-4] <task>, /teamwork [--plan-only] <task>, /review [target], /init [focus], /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
+          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /goal <objective [--max-rounds N]|pause|resume|clear>, /swarm [--agents 2-4] <task>, /teamwork [--plan-only] <task>, /review [target], /init [focus], /worktree [list|create|remove|prune], /home-memory [status|list|read|write|rm|search|maintain], /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
           return false
         case 'plugins': {
           if (!ui) { write('Extensions hub is only available in interactive mode'); return false }
@@ -1532,6 +1532,70 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           const cmd = buildOrchestrationCommand(commandName as 'swarm' | 'teamwork' | 'review' | 'init', arg)
           const fallback = cmd.kind === 'review' ? 'working tree' : cmd.kind === 'init' ? 'repository defaults' : ''
           await submitPrompt(arg.trim() || fallback, cmd.autonomous, undefined, cmd.kind, cmd.mode)
+          return false
+        }
+        case 'worktree': {
+          const action = (parts[0] || 'list').toLowerCase()
+          if (action === 'list') {
+            const res = await client.listWorktrees()
+            write(res.entries.length ? res.entries.map(e => `${e.type}${e.managed ? ' [managed]' : ''} · ${e.branch || '(detached)'} · ${e.directory}`).join('\n') : 'No git worktrees found.')
+          } else if (action === 'create') {
+            let name: string | undefined; let branch: string | undefined; let from: string | undefined
+            for (let i = 1; i < parts.length; i++) {
+              if (parts[i] === '--branch' && parts[i + 1]) { branch = parts[++i]; continue }
+              if (parts[i] === '--from' && parts[i + 1]) { from = parts[++i]; continue }
+              if (!parts[i]!.startsWith('--') && !name) name = parts[i]
+            }
+            const created = await client.createWorktree({ name, branch, from })
+            write(`Created worktree: ${created.directory}${created.branch ? ` (branch ${created.branch})` : ''}`)
+          } else if (action === 'remove' || action === 'rm') {
+            const force = parts.includes('--force')
+            const target = parts.slice(1).find(p => !p.startsWith('--'))
+            if (!target) { warn('Usage: /worktree remove <name-or-path> [--force]'); return false }
+            const removed = await client.removeWorktree({ target, force })
+            write(`Removed worktree: ${removed.directory}`)
+          } else if (action === 'prune') {
+            const res = await client.pruneWorktrees()
+            write(`Pruned ${res.pruned} stale managed worktree record(s). Active worktrees: ${res.entries.length}`)
+          } else {
+            warn('Usage: /worktree [list|create [name] [--branch <branch>] [--from <ref>]|remove <name-or-path> [--force]|prune]')
+          }
+          return false
+        }
+        case 'home-memory': {
+          const action = (parts[0] || 'status').toLowerCase()
+          if (action === 'status') {
+            const st = await client.homeMemoryStatus()
+            write(`Home memory (${st.enabled ? 'enabled' : 'disabled'}): ${st.rootDir}\nskills: ${st.skillsDir}\nfiles: total=${st.counts.total} (memory=${st.counts.memory}, projects=${st.counts.projects}, docs=${st.counts.docs}, scripts=${st.counts.scripts})${st.state ? `\nlast maintenance: ${new Date(st.state.lastRunAt).toISOString()}` : ''}`)
+          } else if (action === 'list') {
+            const { entries } = await client.homeMemoryList(parts[1])
+            write(entries.length ? entries.map(e => `${e.relativePath} (${e.size}B)`).join('\n') : 'Home memory is empty.')
+          } else if (action === 'read') {
+            if (!parts[1]) { warn('Usage: /home-memory read <memory|docs|scripts>/<file>'); return false }
+            const note = await client.homeMemoryRead(parts[1])
+            write(`${note.relativePath}${note.truncated ? ' [truncated]' : ''}:\n${note.content}`)
+          } else if (action === 'write') {
+            const rel = parts[1]
+            const content = arg.slice(action.length).trim().slice((rel || '').length).trim()
+            if (!rel || !content) { warn('Usage: /home-memory write <memory|docs|scripts>/<file> <content>'); return false }
+            const saved = await client.homeMemoryWrite(rel, content)
+            write(`Saved ${saved.relativePath} (${saved.bytes}B).`)
+          } else if (action === 'rm' || action === 'remove' || action === 'delete') {
+            if (!parts[1]) { warn('Usage: /home-memory rm <memory|docs|scripts>/<file>'); return false }
+            const res = await client.homeMemoryRemove(parts[1])
+            write(`Removed ${res.relativePath}.`)
+          } else if (action === 'search') {
+            const q = arg.slice(action.length).trim()
+            if (!q) { warn('Usage: /home-memory search <query>'); return false }
+            const { hits } = await client.homeMemorySearch(q)
+            write(hits.length ? hits.map(h => `${h.relativePath}:${h.line}: ${h.text}`).join('\n') : 'No matching home-memory notes.')
+          } else if (action === 'maintain') {
+            const res = await client.homeMemoryMaintain(parts.includes('--force'))
+            if (!res.due) write(res.initializedWatermark ? 'Initialized home-memory maintenance watermark.' : 'Home-memory maintenance is not due yet (pass --force to run now).')
+            else if (res.prompt) await submitPrompt(res.prompt, false, undefined, undefined, 'build')
+          } else {
+            warn('Usage: /home-memory [status|list [scope]|read <path>|write <path> <text>|rm <path>|search <query>|maintain [--force]]')
+          }
           return false
         }
         case 'queue': {

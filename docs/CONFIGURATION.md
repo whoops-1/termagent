@@ -156,6 +156,10 @@ The main execution limits are opt-in or deliberately more tolerant defaults:
 | `TERMAGENT_WORKFLOW_REPEAT_TOOL_CALLS` | `32` | Autonomous workflow exact-call protection; accepted range 2–64. |
 | `TERMAGENT_VERIFY_MAX_ITERATIONS` | `3` | Maximum failed verification attempts before autonomous workflow blocks; accepted range 1–20. |
 | `TERMAGENT_GOAL_MAX_ROUNDS` | `50` | Maximum `/goal` continuation rounds before pausing automatically; accepted range 1–100. |
+| `TERMAGENT_MODEL_PROMPT_TUNING` | enabled | Set to `0`, `false`, `off`, or `disabled` to suppress model-family prompt guidance. |
+| `TERMAGENT_HOME_MEMORY` | enabled | Set to `0`, `false`, `off`, or `disabled` to omit the personal home-memory reference from the system prompt. |
+| `TERMAGENT_HOME_MEMORY_ROOT` | `<stateRoot>/home-memory` | Override the directory backing `/home-memory` personal notes, docs, and scripts. |
+| `TERMAGENT_WORKTREES_ROOT` | `<stateRoot>/worktrees` | Override the directory storing managed `/worktree` checkouts and manifests. |
 
 Set an optional limit only when a particular environment or agent needs bounded execution. A round/step cap causes a text-only finalization request when reached; the normal default does not inject that ceiling. Semantic and exact-call protection remains active to catch clearly repetitive behavior, but read-only or write-only activity by itself is not treated as proof of a loop.
 

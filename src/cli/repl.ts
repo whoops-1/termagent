@@ -55,6 +55,8 @@ import { activeTodoItems, todoTool } from '../tools/todo.js'
 import { parallelAgentTool } from '../tools/parallel.js'
 import { GoalController, describeGoal, parseGoalCommand } from '../agent/goal.js'
 import { buildOrchestrationCommand } from '../agent/orchestration.js'
+import { WorktreeManager } from '../runtime/worktrees.js'
+import { HomeMemoryStore, buildHomeMemoryMaintenancePrompt, collectMaintenanceTranscripts } from '../context/home-memory.js'
 import { banner, error, toolEnd, toolStart } from './renderer.js'
 import { loadCustomAgents, loadCustomCommands } from '../agent/custom.js'
 import { loadInstalledPluginComponents } from '../plugins/components.js'
@@ -631,7 +633,7 @@ export async function start(cwd=process.cwd(),resume?:string){
     if(input==='/quit'||input==='/exit') return true
     ui?.setInput('', 0)
     ui?.addUser(input)
-    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /goal <objective|pause|resume|clear>  /swarm [--agents 2-4] <task>  /teamwork [--plan-only] <task>  /review [target]  /init [focus]  /clear  /quit');return false}
+    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /goal <objective|pause|resume|clear>  /swarm [--agents 2-4] <task>  /teamwork [--plan-only] <task>  /review [target]  /init [focus]  /worktree [list|create|remove|prune]  /home-memory [status|list|read|write|rm|search|maintain]  /clear  /quit');return false}
     if(input==='/telegram' || input.startsWith('/telegram ')){
       const parts=input.slice('/telegram'.length).trim().split(/\s+/).filter(Boolean)
       const sub=(parts[0]||'').toLowerCase()
@@ -1381,7 +1383,7 @@ available: showcase, split, signal, minimal`);return false}
     if(input==='/checkpoint'){const cp=await store.checkpoint(session.id,messages,{agent:agentMode,provider:provider.id,model:provider.model});output(`checkpoint saved: ${cp.id}`);return false}
     if(input.startsWith('/resume ')){await resumeSession(input.slice(8).trim());return false}
     if(input.startsWith('/restore ')){const parts=input.slice(9).trim().split(/\s+/);const checkpointId=parts[0];if(!checkpointId)throw new Error('Usage: /restore <checkpoint-id>');const restored=await store.restoreCheckpoint(session.id,checkpointId);messages=restored.messages;ui?.clearConversation();ui?.hydrate(messages);output(`restored checkpoint ${restored.checkpoint.id} · workspace restored`);return false}
-    if(input.startsWith('/') && !/^\/(?:auto|goal|swarm|teamwork|review|init)(?:\s|$)/.test(input)){
+    if(input.startsWith('/') && !/^\/(?:auto|goal|swarm|teamwork|review|init|worktree|home-memory)(?:\s|$)/.test(input)){
       const commandText=input.slice(1)
       const commandMatch=/^(\S+)(?:\s+([\s\S]*))?$/.exec(commandText)
       const commandName=commandMatch?.[1]?.toLowerCase()
@@ -1391,6 +1393,110 @@ available: showcase, split, signal, minimal`);return false}
       if(cmd){
         if(cmd.skillId){await executeExplicitSkill(cmd.skillId,rawCommandArgs);return false}
         clearCompletedTodoState();ui?.setStatus('working…');let rendered:string;if(cmd.mcpPrompt){const definition=cmd.mcpPrompt.arguments; if(commandArgs.length>definition.length)throw new Error(`Usage: /${cmd.name}${cmd.argumentHint?` ${cmd.argumentHint}`:''}`);const promptArgs:Record<string,string>=Object.create(null);for(let index=0;index<definition.length;index++){const argument=definition[index]!;const value=commandArgs[index];if(value===undefined){if(argument.required)throw new Error(`Missing required MCP prompt argument: ${argument.name}`);continue}promptArgs[argument.name]=value}rendered=await mcp.executePromptCommand(cmd.mcpPrompt.server,cmd.mcpPrompt.promptName,promptArgs)}else{rendered=await interpolateCommandTemplate(cmd.template,commandArgs,cwd,cfg.maxOutputBytes||12000,cmd.baseDir,async(command)=>{const shellContext={sessionID:session.id,agent:agentMode,cwd,abort:new AbortController().signal,toolCallId:crypto.randomUUID()};const result=await registry.execute('bash',{command},shellContext);return result.output})}const agentName=cmd.agent||agentMode;const custom=customAgents.find(a=>a.name===agentName);const prompt=custom?`${custom.prompt}\n\nUSER COMMAND:\n${rendered}`:rendered;const mode=custom?.mode==='subagent'?'build':(['build','plan','explore'].includes(agentName)?agentName:'build');const requestProvider=selectRequestProvider(custom,prompt,mode,cmd.model);const requestRole=mode==='plan'?'planning':mode==='build'?'building':'default';const commandRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,prompt,messages.length+1);await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,commandRepoBudget.mapPaths,commandRepoBudget.mapTokens),prompt,cfg,'(automatic skill discovery is performed by the agent)',false,mode,custom,ui,requestQuestion,undefined,cmd.allowedTools,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false}
+    }
+    if(input==='/worktree' || input.startsWith('/worktree ')){
+      const wt=new WorktreeManager()
+      const rest=input.slice('/worktree'.length).trim()
+      const parts=rest.split(/\s+/).filter(Boolean)
+      const action=(parts[0]||'list').toLowerCase()
+      if(action==='list'){
+        const res=await wt.list(cwd)
+        output(res.entries.length?res.entries.map(e=>`${e.type}${e.managed?' [managed]':''} · ${e.branch||'(detached)'} · ${e.directory}`).join('\n'):'No git worktrees found.')
+        return false
+      }
+      if(action==='create'){
+        let name:string|undefined; let branch:string|undefined; let from:string|undefined
+        for(let i=1;i<parts.length;i++){
+          if(parts[i]==='--branch' && parts[i+1]){ branch=parts[++i]; continue }
+          if(parts[i]==='--from' && parts[i+1]){ from=parts[++i]; continue }
+          if(!parts[i]!.startsWith('--') && !name) name=parts[i]
+        }
+        const created=await wt.create(cwd,{name,branch,from})
+        output(`Created worktree: ${created.directory}${created.branch?` (branch ${created.branch})`:''}`)
+        return false
+      }
+      if(action==='remove' || action==='rm'){
+        const force=parts.includes('--force')
+        const target=parts.slice(1).find(p=>!p.startsWith('--'))
+        if(!target){ output('Usage: /worktree remove <name-or-path> [--force]'); return false }
+        const removed=await wt.remove(cwd,{target,force})
+        output(`Removed worktree: ${removed.directory}`)
+        return false
+      }
+      if(action==='prune'){
+        const res=await wt.prune(cwd)
+        output(`Pruned ${res.pruned} stale managed worktree record(s). Active worktrees: ${res.entries.length}`)
+        return false
+      }
+      output('Usage: /worktree [list|create [name] [--branch <branch>] [--from <ref>]|remove <name-or-path> [--force]|prune]')
+      return false
+    }
+    if(input==='/home-memory' || input.startsWith('/home-memory ')){
+      const hm=new HomeMemoryStore()
+      const rest=input.slice('/home-memory'.length).trim()
+      const parts=rest.split(/\s+/).filter(Boolean)
+      const action=(parts[0]||'status').toLowerCase()
+      if(action==='status'){
+        const st=await hm.status()
+        output(`Home memory (${st.enabled?'enabled':'disabled'}): ${st.rootDir}\nskills: ${st.skillsDir}\nfiles: total=${st.counts.total} (memory=${st.counts.memory}, projects=${st.counts.projects}, docs=${st.counts.docs}, scripts=${st.counts.scripts})${st.state?`\nlast maintenance: ${new Date(st.state.lastRunAt).toISOString()}`:''}`)
+        return false
+      }
+      if(action==='list'){
+        const entries=await hm.list(parts[1])
+        output(entries.length?entries.map(e=>`${e.relativePath} (${e.size}B)`).join('\n'):'Home memory is empty.')
+        return false
+      }
+      if(action==='read'){
+        if(!parts[1]){ output('Usage: /home-memory read <memory|docs|scripts>/<file>'); return false }
+        const note=await hm.read(parts[1])
+        output(`${note.relativePath}${note.truncated?' [truncated]':''}:\n${note.content}`)
+        return false
+      }
+      if(action==='write'){
+        const rel=parts[1]
+        const content=rest.slice(action.length).trim().slice((rel||'').length).trim()
+        if(!rel || !content){ output('Usage: /home-memory write <memory|docs|scripts>/<file> <content>'); return false }
+        const saved=await hm.write(rel,content)
+        output(`Saved ${saved.relativePath} (${saved.bytes}B).`)
+        return false
+      }
+      if(action==='rm' || action==='remove' || action==='delete'){
+        if(!parts[1]){ output('Usage: /home-memory rm <memory|docs|scripts>/<file>'); return false }
+        const res=await hm.remove(parts[1])
+        output(`Removed ${res.relativePath}.`)
+        return false
+      }
+      if(action==='search'){
+        const q=rest.slice(action.length).trim()
+        if(!q){ output('Usage: /home-memory search <query>'); return false }
+        const hits=await hm.search(q)
+        output(hits.length?hits.map(h=>`${h.relativePath}:${h.line}: ${h.text}`).join('\n'):'No matching home-memory notes.')
+        return false
+      }
+      if(action==='maintain'){
+        const force=parts.includes('--force')
+        const check=force?{due:true,state:await hm.readState()}:await hm.isMaintenanceDue()
+        if(!check.due){ output((check as any).initializedWatermark?'Initialized home-memory maintenance watermark.':'Home-memory maintenance is not due yet (pass --force to run now).'); return false }
+        const since=check.state?.lastRunAt??0
+        const metas=await store.list()
+        const inputs=[]
+        for(const meta of metas.slice(0,50)){
+          if(meta.updated<since && !force) continue
+          const loaded=await store.load(meta.id).catch(()=>null)
+          if(loaded) inputs.push({id:meta.id,title:meta.title||meta.id,cwd:meta.cwd||cwd,updatedAt:meta.updated||Date.now(),messages:loaded.messages})
+        }
+        const transcripts=collectMaintenanceTranscripts(inputs,force?0:since,check.state?.lastSessionId)
+        if(!transcripts){ await hm.writeState({...(check.state||{}),lastRunAt:Date.now()}); output('No new conversations since the last maintenance pass.'); return false }
+        const prompt=buildHomeMemoryMaintenancePrompt(hm.rootDir,hm.skillsDir,transcripts)
+        await hm.writeState({...(check.state||{}),lastRunAt:Date.now()})
+        clearCompletedTodoState(); ui?.setStatus('home-memory maintenance…')
+        const requestProvider=selectRequestProvider(undefined,prompt,'build',undefined,false)
+        const budget=repositoryBudgetFor(requestProvider,cfg,'building',repositoryMap.files.length,prompt,messages.length+1)
+        await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,budget.mapPaths,budget.mapTokens),prompt,cfg,'(automatic skill discovery is performed by the agent)',false,'build',undefined,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry,tasks,lspRuntime?.documents)
+        return false
+      }
+      output('Usage: /home-memory [status|list [scope]|read <path>|write <path> <text>|rm <path>|search <query>|maintain [--force]]')
+      return false
     }
     if(input==='/goal' || input.startsWith('/goal ')){
       const goalController=new GoalController(store)

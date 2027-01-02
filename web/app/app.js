@@ -1334,6 +1334,8 @@ const SLASH_COMMANDS = [
   { command: '/teamwork', label: 'Team pipeline', desc: 'Run researcher/planner → coder → reviewer → tester' },
   { command: '/review', label: 'Code review', desc: 'Read-only bug-focused review of diff, commit, branch, or PR' },
   { command: '/init', label: 'Init AGENTS.md', desc: 'Investigate the repo and create or update AGENTS.md' },
+  { command: '/worktree', label: 'Git worktrees', desc: 'List, create, remove, or prune managed git worktrees' },
+  { command: '/home-memory', label: 'Home memory', desc: 'Inspect, search, write, or maintain personal cross-project memory' },
   { command: '/compact', label: 'Compact context', desc: 'Summarize older conversation context' },
   { command: '/undo', label: 'Undo last turn', desc: 'Restore the previous workspace snapshot' },
   { command: '/redo', label: 'Redo last turn', desc: 'Reapply the reverted turn' },
@@ -1647,6 +1649,59 @@ async function executeSlash(value) {
         const focus = trimmed.slice('/init'.length).trim();
         state.nextPromptOverride = { prompt: focus || 'repository defaults', displayPrompt: focus ? `/init ${focus}` : '/init', mode: 'build', autonomous: false, orchestration: 'init' };
         await submitPrompt();
+        break;
+      }
+      case '/worktree': {
+        const action = (args[0] || 'list').toLowerCase();
+        if (action === 'list') {
+          const res = await state.client.listWorktrees();
+          toast(res.entries.length ? res.entries.map(e => `${e.branch || '(detached)'} · ${e.directory}`).join(' | ') : 'No git worktrees found');
+        } else if (action === 'create') {
+          let name; let branch; let from;
+          for (let i = 1; i < args.length; i++) {
+            if (args[i] === '--branch' && args[i + 1]) { branch = args[++i]; continue; }
+            if (args[i] === '--from' && args[i + 1]) { from = args[++i]; continue; }
+            if (!args[i].startsWith('--') && !name) name = args[i];
+          }
+          const created = await state.client.createWorktree({ name, branch, from });
+          toast(`Created worktree: ${created.directory}`);
+        } else if (action === 'remove' || action === 'rm') {
+          const force = args.includes('--force');
+          const target = args.slice(1).find(p => !p.startsWith('--'));
+          if (!target) { toast('Usage: /worktree remove <name-or-path> [--force]'); break; }
+          const removed = await state.client.removeWorktree({ target, force });
+          toast(`Removed worktree: ${removed.directory}`);
+        } else if (action === 'prune') {
+          const res = await state.client.pruneWorktrees();
+          toast(`Pruned ${res.pruned} stale worktree record(s)`);
+        } else {
+          toast('Usage: /worktree [list|create [name] [--branch <branch>] [--from <ref>]|remove <name-or-path> [--force]|prune]');
+        }
+        break;
+      }
+      case '/home-memory': {
+        const action = (args[0] || 'status').toLowerCase();
+        if (action === 'status') {
+          const st = await state.client.homeMemoryStatus();
+          toast(`Home memory (${st.enabled ? 'on' : 'off'}): ${st.counts.total} files at ${st.rootDir}`);
+        } else if (action === 'list') {
+          const { entries } = await state.client.homeMemoryList(args[1]);
+          toast(entries.length ? entries.map(e => e.relativePath).join(', ') : 'Home memory is empty');
+        } else if (action === 'search') {
+          const q = args.slice(1).join(' ').trim();
+          if (!q) { toast('Usage: /home-memory search <query>'); break; }
+          const { hits } = await state.client.homeMemorySearch(q);
+          toast(hits.length ? `${hits.length} hit(s): ${hits.slice(0, 3).map(h => h.relativePath).join(', ')}` : 'No matching home-memory notes');
+        } else if (action === 'maintain') {
+          const res = await state.client.homeMemoryMaintain(args.includes('--force'));
+          if (!res.due) toast(res.initializedWatermark ? 'Initialized maintenance watermark' : 'Maintenance not due yet');
+          else if (res.prompt) {
+            state.nextPromptOverride = { prompt: res.prompt, displayPrompt: '/home-memory maintain', mode: 'build', autonomous: false };
+            await submitPrompt();
+          }
+        } else {
+          toast('Usage: /home-memory [status|list [scope]|search <query>|maintain [--force]]');
+        }
         break;
       }
       case '/compact': await state.client.compact(state.activeId); toast('Context compacted'); await refreshCurrent(); break;

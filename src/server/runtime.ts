@@ -40,6 +40,8 @@ import { parallelAgentTool } from '../tools/parallel.js'
 import { loadCustomAgents, loadCustomCommands } from '../agent/custom.js'
 import { GoalController } from '../agent/goal.js'
 import { buildOrchestrationCommand, type OrchestrationKind } from '../agent/orchestration.js'
+import { WorktreeManager } from '../runtime/worktrees.js'
+import { HomeMemoryStore, buildHomeMemoryMaintenancePrompt, collectMaintenanceTranscripts } from '../context/home-memory.js'
 import { loadInstalledPluginComponents } from '../plugins/components.js'
 import { PluginHookManager } from '../plugins/hooks.js'
 import { SessionEventBus } from '../session/event-bus.js'
@@ -187,9 +189,11 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
   let shuttingDown=false
   let kickQueue:(sessionId:string)=>Promise<void> = async()=>{}
   const goalController=new GoalController(store)
+  const worktrees=new WorktreeManager()
+  const homeMemory=new HomeMemoryStore()
   let repositoryMap=await buildRepositoryMap(cwd)
   const runtime:any = {
-    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,notificationOutbox,telegramCompanion,telegramService,goalController,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
+    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,notificationOutbox,telegramCompanion,telegramService,goalController,worktrees,homeMemory,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
     async getGoal(sessionId:string){ return await goalController.get(sessionId) },
     async pauseGoal(sessionId:string,reason?:string){ return await goalController.pause(sessionId,reason) },
     async clearGoal(sessionId:string){ await goalController.clear(sessionId); return { goal: null } },

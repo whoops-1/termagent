@@ -33,6 +33,8 @@ import { fetchSkillsShCatalog, installSkillsShSkill, searchSkillsSh } from '../s
 import { loadSkillCatalog } from '../skills/catalog.js'
 import { discoverPluginPackages } from '../plugins/registry.js'
 import { loadInstalledPlugins, loadKnownMarketplacesSafe } from '../plugins/marketplace.js'
+import { WorktreeManager } from '../runtime/worktrees.js'
+import { HomeMemoryStore, buildHomeMemoryMaintenancePrompt, collectMaintenanceTranscripts } from '../context/home-memory.js'
 
 export type ApiQuestionAsked = (request: Awaited<ReturnType<ReturnType<typeof createApi>['questions']>>[number]) => void | Promise<void>
 
@@ -67,6 +69,8 @@ export function createApi(runtime: Runtime) {
   const workspaceRoot = path.resolve(runtime.cwd)
   const knowledgeStore = new ProjectKnowledgeStore(workspaceRoot)
   const runtimeAny = runtime as Record<string, any>
+  const worktrees: WorktreeManager = runtimeAny.worktrees ?? new WorktreeManager()
+  const homeMemory: HomeMemoryStore = runtimeAny.homeMemory ?? new HomeMemoryStore()
   const notificationOutbox: NotificationOutbox = runtimeAny.notificationOutbox ?? new NotificationOutbox()
   const telegramIngressEnv = (process.env.TERMAGENT_TELEGRAM_INGRESS_MODE || 'polling').trim().toLowerCase()
   const telegramIngressMode: TelegramIngressMode = telegramIngressEnv === 'webhook' || telegramIngressEnv === 'none' ? telegramIngressEnv : 'polling'
@@ -888,6 +892,37 @@ export function createApi(runtime: Runtime) {
     clearGoal: async (id: string) => {
       await assertSessionScope(id)
       return await runtime.clearGoal(id)
+    },
+    listWorktrees: async () => await worktrees.list(workspaceRoot),
+    createWorktree: async (input: { name?: string; branch?: string; from?: string } = {}) => await worktrees.create(workspaceRoot, input),
+    removeWorktree: async (input: { target: string; force?: boolean }) => await worktrees.remove(workspaceRoot, input),
+    pruneWorktrees: async () => await worktrees.prune(workspaceRoot),
+    homeMemoryStatus: async () => await homeMemory.status(),
+    homeMemoryList: async (scope?: string) => ({ entries: await homeMemory.list(scope) }),
+    homeMemorySearch: async (query: string) => ({ hits: await homeMemory.search(query) }),
+    homeMemoryRead: async (relPath: string) => await homeMemory.read(relPath),
+    homeMemoryWrite: async (relPath: string, content: string) => await homeMemory.write(relPath, content),
+    homeMemoryRemove: async (relPath: string) => await homeMemory.remove(relPath),
+    homeMemoryMaintain: async (force = false) => {
+      const check = force ? { due: true, state: await homeMemory.readState() } : await homeMemory.isMaintenanceDue()
+      if (!check.due) return { due: false, initializedWatermark: Boolean((check as { initializedWatermark?: boolean }).initializedWatermark), rootDir: homeMemory.rootDir }
+      const since = check.state?.lastRunAt ?? 0
+      const metas = await runtime.store.list()
+      const inputs = []
+      for (const meta of metas.slice(0, 50)) {
+        if (meta.updated < since && !force) continue
+        const loaded = await runtime.store.load(meta.id).catch(() => null)
+        if (!loaded) continue
+        inputs.push({ id: meta.id, title: meta.title || meta.id, cwd: meta.cwd || workspaceRoot, updatedAt: meta.updated || Date.now(), messages: loaded.messages })
+      }
+      const transcripts = collectMaintenanceTranscripts(inputs, force ? 0 : since, check.state?.lastSessionId)
+      if (!transcripts) {
+        await homeMemory.writeState({ ...(check.state || {}), lastRunAt: Date.now() })
+        return { due: false, rootDir: homeMemory.rootDir }
+      }
+      const prompt = buildHomeMemoryMaintenancePrompt(homeMemory.rootDir, homeMemory.skillsDir, transcripts)
+      await homeMemory.writeState({ ...(check.state || {}), lastRunAt: Date.now() })
+      return { due: true, prompt, rootDir: homeMemory.rootDir }
     },
     findQuestion,
     executeCommand,

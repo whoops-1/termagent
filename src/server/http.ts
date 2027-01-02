@@ -1184,6 +1184,63 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
         }
       }
 
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'worktrees') {
+        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method === 'GET' && parts.length === 3) {
+          return json(res, 200, await api.listWorktrees())
+        }
+        if (method === 'POST' && parts.length === 3) {
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          return json(res, 201, await api.createWorktree({
+            name: typeof body.name === 'string' ? body.name : undefined,
+            branch: typeof body.branch === 'string' ? body.branch : undefined,
+            from: typeof body.from === 'string' ? body.from : undefined,
+          }))
+        }
+        if (method === 'POST' && parts[3] === 'remove' && parts.length === 4) {
+          const body = await readBody(req)
+          return json(res, 200, await api.removeWorktree({
+            target: String(body.target || body.directory || ''),
+            force: Boolean(body.force),
+          }))
+        }
+        if (method === 'POST' && parts[3] === 'prune' && parts.length === 4) {
+          return json(res, 200, await api.pruneWorktrees())
+        }
+      }
+
+      if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'home-memory') {
+        if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
+          return json(res, 403, { error: 'Insufficient device scope' })
+        }
+        if (method === 'GET' && parts.length === 3) {
+          return json(res, 200, await api.homeMemoryStatus())
+        }
+        if (method === 'GET' && parts[3] === 'list' && parts.length === 4) {
+          return json(res, 200, await api.homeMemoryList(url.searchParams.get('scope') || undefined))
+        }
+        if (method === 'GET' && parts[3] === 'search' && parts.length === 4) {
+          return json(res, 200, await api.homeMemorySearch(url.searchParams.get('q') || ''))
+        }
+        if (method === 'GET' && parts[3] === 'note' && parts.length === 4) {
+          return json(res, 200, await api.homeMemoryRead(url.searchParams.get('path') || ''))
+        }
+        if (method === 'POST' && parts[3] === 'note' && parts.length === 4) {
+          const body = await readBody(req)
+          return json(res, 200, await api.homeMemoryWrite(String(body.path || ''), String(body.content ?? '')))
+        }
+        if (method === 'DELETE' && parts[3] === 'note' && parts.length === 4) {
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          return json(res, 200, await api.homeMemoryRemove(url.searchParams.get('path') || String(body.path || '')))
+        }
+        if (method === 'POST' && parts[3] === 'maintain' && parts.length === 4) {
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          return json(res, 200, await api.homeMemoryMaintain(Boolean(body.force)))
+        }
+      }
+
       if (parts[0] === 'api' && parts[1] === 'v1' && parts[2] === 'schedules') {
         if (method !== 'GET' && !requireScope(auth, 'workspace:write')) {
           return json(res, 403, { error: 'Insufficient device scope' })
