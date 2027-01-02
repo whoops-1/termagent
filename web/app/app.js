@@ -1328,6 +1328,7 @@ input.addEventListener('keydown', (event) => {
 });
 
 const SLASH_COMMANDS = [
+  { command: '/auto', label: 'Autonomous run', desc: 'Run a task through plan → build → verify → iterate' },
   { command: '/compact', label: 'Compact context', desc: 'Summarize older conversation context' },
   { command: '/undo', label: 'Undo last turn', desc: 'Restore the previous workspace snapshot' },
   { command: '/redo', label: 'Redo last turn', desc: 'Reapply the reverted turn' },
@@ -1442,16 +1443,20 @@ function handlePromptStreamFrame(frame, sessionId) {
 }
 
 async function submitPrompt() {
-  const attachments = state.promptAttachments;
+  const override = state.nextPromptOverride;
+  state.nextPromptOverride = null;
+  const attachments = override ? [] : state.promptAttachments;
   const hasAttachments = attachments.length > 0;
-  const prompt = input.value.trim() || (hasAttachments ? 'Please review the attached images and documents.' : '');
+  const prompt = (override?.prompt ?? input.value).trim() || (hasAttachments ? 'Please review the attached images and documents.' : '');
   if (!prompt || !state.client || !state.activeId) return;
   hideSlash();
-  if (prompt.startsWith('/') && SLASH_COMMANDS.some((item) => item.command === prompt.split(/\s+/)[0])) {
+  if (!override && prompt.startsWith('/') && SLASH_COMMANDS.some((item) => item.command === prompt.split(/\s+/)[0])) {
     if (hasAttachments) { toast('Send attachments separately from slash commands'); return; }
     input.value = ''; sendButton.disabled = true; resizeInput();
     return executeSlash(prompt);
   }
+  const effectiveMode = override?.mode || (state.mode === 'Ask' ? 'explore' : state.mode.toLowerCase());
+  const isAutonomous = Boolean(override?.autonomous);
   const wasBusy = Boolean(state.status?.running || state.localRunning || state.runState === 'running');
   if (wasBusy && hasAttachments) {
     toast('Attachments cannot be queued yet. Wait for the active run to finish, then send them.');
@@ -1460,8 +1465,8 @@ async function submitPrompt() {
   input.value = ''; sendButton.disabled = true; resizeInput();
   if (wasBusy) {
     try {
-      await state.client.enqueue(state.activeId, prompt);
-      toast('Added to the session queue');
+      await state.client.enqueue(state.activeId, prompt, isAutonomous ? { mode: effectiveMode, autonomous: true } : undefined);
+      toast(isAutonomous ? 'Autonomous task added to the session queue' : 'Added to the session queue');
       await refreshCurrent();
     } catch (error) { toast(error.message || 'Could not queue prompt'); input.value = prompt; sendButton.disabled = false; resizeInput(); }
     return;
@@ -1481,7 +1486,7 @@ async function submitPrompt() {
   state.runError = '';
   state.runStartedAt = Date.now();
   state.runEndedAt = 0;
-  state.runLabel = 'Preparing workspace context';
+  state.runLabel = isAutonomous ? 'Autonomous run · planning' : 'Preparing workspace context';
   state.liveBlocks = [];
   state.liveToolCalls = new Map();
   state.liveStreamId = '';
@@ -1490,8 +1495,7 @@ async function submitPrompt() {
   let receivedDone = false;
   state.promptStreamActive = true;
   try {
-    const mode = state.mode === 'Ask' ? 'explore' : state.mode.toLowerCase();
-    for await (const frame of state.client.streamPrompt(promptSessionId, prompt, { mode, autonomous: false, ...mediaPayload })) {
+    for await (const frame of state.client.streamPrompt(promptSessionId, prompt, { mode: effectiveMode, autonomous: isAutonomous, ...mediaPayload })) {
       handlePromptStreamFrame(frame, promptSessionId);
       if (frame.event === 'done') receivedDone = true;
     }
@@ -1504,11 +1508,11 @@ async function submitPrompt() {
   } catch (error) {
     if (error instanceof TermAgentError && error.status === 409) {
       try {
-        await state.client.enqueue(state.activeId, prompt);
+        await state.client.enqueue(state.activeId, prompt, isAutonomous ? { mode: effectiveMode, autonomous: true } : undefined);
         state.localRunning = false;
         state.runState = 'running';
         state.pendingPrompt = '';
-        toast('Session is already working. Prompt queued instead.');
+        toast(isAutonomous ? 'Session is busy. Autonomous task queued instead.' : 'Session is already working. Prompt queued instead.');
         await refreshCurrent();
         return;
       } catch (queueError) { error = queueError; }
@@ -1534,9 +1538,17 @@ async function submitPrompt() {
 }
 
 async function executeSlash(value) {
-  const [command, ...args] = String(value).trim().split(/\s+/);
+  const trimmed = String(value).trim();
+  const [command, ...args] = trimmed.split(/\s+/);
   try {
     switch (command) {
+      case '/auto': {
+        const task = trimmed.slice('/auto'.length).trim();
+        if (!task) { input.value = '/auto '; sendButton.disabled = true; resizeInput(); input.focus(); toast('Usage: /auto <task>'); return; }
+        state.nextPromptOverride = { prompt: task, mode: 'build', autonomous: true };
+        await submitPrompt();
+        break;
+      }
       case '/compact': await state.client.compact(state.activeId); toast('Context compacted'); await refreshCurrent(); break;
       case '/undo': if (!confirm('Undo the last turn and restore its workspace snapshot?')) return; await state.client.undo(state.activeId); toast('Last turn undone'); await refreshCurrent(); break;
       case '/redo': await state.client.redo(state.activeId); toast('Last turn restored'); await refreshCurrent(); break;
@@ -1550,7 +1562,7 @@ async function executeSlash(value) {
       case '/theme': openTheme(); break;
       case '/focus': toggleFocus(); break;
       case '/help': openHelp(); break;
-      default: if (value.trim()) { input.value = value; sendButton.disabled = false; toast('Unknown command. Use /help for supported actions.'); }
+      default: if (trimmed) { input.value = value; sendButton.disabled = false; toast('Unknown command. Use /help for supported actions.'); }
     }
   } catch (error) { toast(error.message || `Command ${command} failed`); }
 }

@@ -322,6 +322,7 @@ export class Agent {
       this.readLoopGuardLimit(process.env.TERMAGENT_VERIFY_MAX_ITERATIONS,3,1,20),
       this.readLoopGuardLimit(process.env.TERMAGENT_WORKFLOW_NO_PROGRESS_ROUNDS,Number.MAX_SAFE_INTEGER),
       this.readLoopGuardLimit(process.env.TERMAGENT_WORKFLOW_REPEAT_TOOL_CALLS,32,2,64),
+      this.readLoopGuardLimit(process.env.TERMAGENT_WORKFLOW_EMPTY_ROUNDS,3,1,20),
     ) : undefined
     const skillDiscoveryEnabled = !input.skillDiscoverySuppressed && Boolean(this.tools.get('search_skills'))
     let discoveredSkills:SkillSearchResult[]=[]
@@ -355,7 +356,7 @@ export class Agent {
         allowShell,
         budgetTokens:budget.toolSchemaTokens,
         workflowAllowed:workflow ? (tool => workflow.allowedTool(tool,true)) : undefined,
-        extraSchemas:workflow && (phase==='planning' || phase==='building' || phase==='iterating') ? [WORKFLOW_TOOL_SCHEMA as any] : undefined,
+        extraSchemas:workflow && (phase==='planning' || phase==='building' || phase==='verifying' || phase==='iterating') ? [WORKFLOW_TOOL_SCHEMA as any] : undefined,
       })
       if(bounded.dropped.length) this.onStatus?.(`context: omitted ${bounded.dropped.length} low-priority tool schema(s) to fit budget`)
       if(this.tools.list().length > 0 && bounded.tools.length === 0){
@@ -739,6 +740,7 @@ export class Agent {
     let semanticTrackingActive=Boolean(workflow)
     let explorationInterventionNotice: ChatMessage|undefined
     let explorationStopNotice: string|undefined
+    let autonomousContinuationNotice: ChatMessage|undefined
     let lastSemanticProgressFingerprint=semanticProgressFingerprint({
       exploration:explorationState.snapshot(),
       todos:currentTodoItems,
@@ -799,6 +801,7 @@ export class Agent {
         let requestMessages:ChatMessage[]=messages
         if(explorationGuidanceText) requestMessages=[...requestMessages,{role:'system',content:truncateToTokenBudget(explorationGuidanceText,128)} as ChatMessage]
         if(explorationInterventionNotice && !finalStep) requestMessages=[...requestMessages,explorationInterventionNotice]
+        if(autonomousContinuationNotice && !finalStep) requestMessages=[...requestMessages,autonomousContinuationNotice]
         if(executionInstruction){
           const availableForNotice=Math.max(0,budget.usableTokens-accountContext(requestMessages,requestTools).total)
           const notice=truncateToTokenBudget(executionInstruction,availableForNotice)
@@ -1325,9 +1328,9 @@ export class Agent {
               await persistWorkflow()
               this.onStatus?.(`workflow ${workflow.state.phase}`)
             } else {
-              if(call.function.name==='todo'){try{const todos=metadata?.todo?.new ?? JSON.parse(output);if(workflow.applyTodo(Array.isArray(todos)?todos:[])) meaningfulProgress=true}catch{}}
+              if(call.function.name==='todo' && !toolError){try{const todos=metadata?.todo?.new ?? JSON.parse(output);if(workflow.applyTodo(Array.isArray(todos)?todos:[])) meaningfulProgress=true}catch{}}
               workflow.observeTool(call.function.name,args,output,toolError ? {ok:false,status:'failed',metadata} : metadata)
-              if(call.function.name==='todo' && !toolError && metadata?.todo?.verificationNudge && workflow.state.phase!=='verifying' && workflow.state.phase!=='complete'){
+              if(call.function.name==='todo' && !toolError && metadata?.todo?.verificationNudge && workflow.state.phase!=='verifying' && workflow.state.phase!=='complete' && workflow.state.phase!=='blocked'){
                 workflow.transitionTo('verifying','All todo items are complete; deterministic verification is now required.')
               }
               await persistWorkflow()
@@ -1521,7 +1524,10 @@ export class Agent {
           workflow.afterRound(calls.length>0,wroteFiles,meaningfulProgress)
           await persistWorkflow()
           this.onStatus?.(`workflow ${workflow.state.phase}`)
-          if(!calls.length && (workflow.state.phase==='complete'||workflow.state.phase==='blocked')){
+          if(calls.length>0){
+            autonomousContinuationNotice=undefined
+          } else if(workflow.state.phase==='complete'||workflow.state.phase==='blocked'){
+            autonomousContinuationNotice=undefined
             const gate=await reconcileChildAgentsBeforeFinal()
             if(gate.notifications){completionGateRounds++;continue}
             if(gate.pending.length){
@@ -1534,21 +1540,20 @@ export class Agent {
             if(workflow.state.phase==='complete' && !loopStopReason){explorationTelemetry.setTerminationReason('completed');publishExplorationTelemetry()}
             await maybeCompact(0,'post-provider-response')
             resultText=text;break
-          }
-          if(!calls.length && !text.trim() && workflow.state.phase!=='complete') throw new Error(`Autonomous workflow requires progress; current state: ${workflowSummary(workflow.state)}`)
-          if(calls.length===0 && workflow.state.phase==='complete'){
-            const gate=await reconcileChildAgentsBeforeFinal()
-            if(gate.notifications){completionGateRounds++;continue}
-            if(gate.pending.length){
-              const ids=gate.pending.map(task=>`${task.id} (${task.status})`).join(', ')
-              resultText=`This turn is not complete because delegated agent work is still running: ${ids}. The child tasks were left running and their results have not been reconciled.`
-              input.onText?.(resultText)
-              break
+          } else if(!text.trim()){
+            throw new Error(`Autonomous workflow requires progress; current state: ${workflowSummary(workflow.state)}`)
+          } else {
+            const nextAction=workflow.state.phase==='verifying'
+              ? 'Run verify_project to validate the current changes, or call workflow_phase with phase="iterating" if more edits are required.'
+              : workflow.state.lastVerificationStatus==='no_command'
+                ? 'Inspect project scripts and run verify_project with an explicit safe verification command.'
+                : workflow.state.phase==='planning'
+                  ? 'Inspect the repository and create a concrete todo plan before editing files.'
+                  : 'Use the available tools to finish the remaining work and run verify_project before completing.'
+            autonomousContinuationNotice={
+              role:'system',
+              content:`AUTONOMOUS CONTINUATION: The workflow is still in '${workflow.state.phase}' (${workflow.state.verificationPassed ? 'verification passed' : 'verification has not passed yet'}). Do not stop with prose alone. ${nextAction} If you cannot proceed, call workflow_phase with phase="blocked" and a concrete reason.`,
             }
-            flushDeferredText()
-            if(!loopStopReason){explorationTelemetry.setTerminationReason('completed');publishExplorationTelemetry()}
-            await maybeCompact(0,'post-provider-response')
-            resultText=text;break
           }
           await maybeCompact(0,'post-tool-round')
         } else {
@@ -1574,7 +1579,7 @@ export class Agent {
       turnError=error
       explorationTelemetry.setTerminationReason(controller.signal.aborted ? 'interrupted' : 'error')
       publishExplorationTelemetry()
-      if(workflow){workflow.state={...workflow.state,phase:'blocked',lastProgress:`execution error: ${(error as Error).message}`};await persistWorkflow().catch(()=>{})}
+      if(workflow && workflow.state.phase!=='complete'){workflow.state={...workflow.state,phase:'blocked',dirty:false,emptyActionRounds:0,lastProgress:`execution error: ${(error as Error).message}`};await persistWorkflow().catch(()=>{})}
       throw error
     } finally {
       removeInputAbortListener?.()

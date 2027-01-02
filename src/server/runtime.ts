@@ -263,7 +263,7 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
         if (explicitSkillInvocation) {
           await store.append(sessionId, { type: 'skill.load', ts: Date.now(), data: { action: 'load', id: explicitSkillInvocation.descriptor.id, source: 'slash', sha256: explicitSkillInvocation.sha256 } } as any)
         }
-        const mode=opts.mode||agentMode
+        const mode=opts.autonomous && !opts.customAgent ? 'build' : (opts.mode||agentMode)
         const custom=opts.customAgent
         const explicitProvider=custom?.model ? requireProviderTarget(cfg,custom.model,`custom agent ${String(custom.name||'').trim()||'(unnamed)'}`) : undefined
         const enforcedAutonomous=Boolean(opts.autonomous)&&Boolean(registry.get('todo'))&&Boolean(registry.get('verify_project'))
@@ -275,6 +275,13 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
         const retrievalSessionEvidence=retrievalSessionEvidenceFromMachineState(retrievalCheckpoint?.machineState)
         const retrieved=await retrieveContext(repositoryMap,prompt,{maxFiles:repoBudget.retrievalFiles,maxBytes:repoBudget.retrievalBytes,maxTokens:repoBudget.retrievalTokens,maxFileBytes:repoBudget.retrievalFileBytes,lspEvidence:lspRuntime.documents?.retrievalEvidence(),sessionEvidence:retrievalSessionEvidence})
         if(controller.signal.aborted) throw controller.signal.reason || new Error('Prompt interrupted')
+        if(opts.autonomous){
+          try {
+            await store.checkpoint(sessionId,messages,{label:'auto-start',agent:mode,provider:selectedProvider.id,model:selectedProvider.model})
+          } catch(cpError) {
+            onStatus(`auto-start checkpoint skipped: ${cpError instanceof Error?cpError.message:String(cpError)}`)
+          }
+        }
         const agent=new Agent(selectedProvider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,onStatus,skills,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification,tasks)
         const result = await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:opts.autonomous,mode,customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
         void (async()=>{

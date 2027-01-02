@@ -33,7 +33,7 @@ export function verifyTool(timeout=120000,maxOutput=20000,manager=new TaskManage
         output,
         metadata:{
           status,
-          ok:result.code===0,
+          ok:status==='passed',
           exitCode,
           signal:result.signal||undefined,
           command:cmd,

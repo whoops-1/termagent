@@ -152,6 +152,7 @@ The main execution limits are opt-in or deliberately more tolerant defaults:
 | `TERMAGENT_READ_LOOP_ROUNDS` | disabled | Optional positive threshold (minimum 2) for consecutive read-only rounds. |
 | `TERMAGENT_WRITE_LOOP_ROUNDS` | disabled | Optional positive threshold (minimum 2) for consecutive write-only rounds. |
 | `TERMAGENT_WORKFLOW_NO_PROGRESS_ROUNDS` | disabled | Optional positive threshold (minimum 2) for autonomous workflow no-progress rounds. |
+| `TERMAGENT_WORKFLOW_EMPTY_ROUNDS` | `3` | Maximum consecutive text-only autonomous rounds without tool calls before blocking; accepted range 1–20. |
 | `TERMAGENT_WORKFLOW_REPEAT_TOOL_CALLS` | `32` | Autonomous workflow exact-call protection; accepted range 2–64. |
 | `TERMAGENT_VERIFY_MAX_ITERATIONS` | `3` | Maximum failed verification attempts before autonomous workflow blocks; accepted range 1–20. |
 

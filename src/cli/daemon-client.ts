@@ -760,7 +760,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       write(`Updated queued prompt ${id}.`)
       return
     }
-    const result = await client.enqueue(session.id, prompt, { mode, autonomous, ...(selectedAgent ? { agent: selectedAgent } : {}), ...(skill ? { skill } : {}) })
+    const result = await client.enqueue(session.id, prompt, { mode: autonomous ? 'build' : mode, autonomous, ...(selectedAgent && !autonomous ? { agent: selectedAgent } : {}), ...(skill ? { skill } : {}) })
     editor.setValue('')
     await syncQueue()
     const queued = result.result as QueuedPrompt | undefined
@@ -778,7 +778,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       switch (commandName) {
         case 'quit': case 'exit': return true
         case 'help':
-          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
+          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
           return false
         case 'plugins': {
           if (!ui) { write('Extensions hub is only available in interactive mode'); return false }
@@ -1470,7 +1470,10 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           write(`Custom agent selected: ${name}`)
           return false
         }
-        case 'auto': await submitPrompt(arg, true); return false
+        case 'auto':
+          if (!arg.trim()) { warn('Usage: /auto <task>'); return false }
+          await submitPrompt(arg, true)
+          return false
         case 'queue': {
           const [sub, id] = parts
           if (!sub) { await queueList(); return false }
