@@ -46,6 +46,8 @@ export function legacyEventKind(event: Pick<StoredSessionEventLike, 'type' | 'da
       return 'session.todo.updated'
     case 'workflow':
       return 'session.workflow.updated'
+    case 'goal':
+      return 'session.goal.updated'
     case 'checkpoint':
       return 'session.checkpoint.created'
     case 'checkpoint.restore':

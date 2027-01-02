@@ -379,7 +379,8 @@ test('auto-mode: Web View and daemon-client expose /auto with build mode and emp
   assert.match(app, /state\.nextPromptOverride = \{ prompt: task, mode: 'build', autonomous: true \}/)
   assert.match(app, /Usage: \/auto <task>/)
   assert.match(daemonClient, /\/auto <task>/)
-  assert.match(daemonClient, /mode: autonomous \? 'build' : mode, autonomous/)
+  assert.match(daemonClient, /const effectiveMode = modeOverride \|\| \(autonomous \? 'build' : mode\)/)
+  assert.match(daemonClient, /mode: effectiveMode,\s*\n\s*autonomous,/)
   assert.match(daemonClient, /case 'auto':\s*\n\s*if \(!arg\.trim\(\)\) \{ warn\('Usage: \/auto <task>'\); return false \}/)
 })
 

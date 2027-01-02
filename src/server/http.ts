@@ -1384,6 +1384,16 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
         if (method === 'GET' && tail[0] === 'permissions') return json(res, 200, await api.permissions(id))
         if (method === 'GET' && tail[0] === 'questions') return json(res, 200, await api.questions(id))
         if (method === 'GET' && tail[0] === 'todo') return json(res, 200, await api.todo(id))
+        if (method === 'GET' && tail[0] === 'goal') return json(res, 200, await api.goal(id))
+        if (method === 'POST' && tail[0] === 'goal') {
+          const body = await readBody(req).catch(() => ({} as Record<string, unknown>))
+          const action = String(body.action || 'status').trim().toLowerCase()
+          if (action === 'status') return json(res, 200, await api.goal(id))
+          if (!requireScope(auth, 'workspace:write')) return json(res, 403, { error: 'Insufficient device scope' })
+          if (action === 'pause') return json(res, 200, await api.pauseGoal(id))
+          if (action === 'clear') return json(res, 200, await api.clearGoal(id))
+          return json(res, 400, { error: 'action must be status, pause, or clear' })
+        }
         if (method === 'GET' && tail[0] === 'queue') return json(res, 200, await api.queue(id, url.searchParams.get('active') !== '0'))
         if (method === 'GET' && tail[0] === 'checkpoints') return json(res, 200, { checkpoints: await api.checkpoints(id) })
 
@@ -1438,13 +1448,24 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
 
         if (method === 'POST' && tail[0] === 'prompt') {
           const body = await readBody(req, 12 * 1024 * 1024)
+          const validOrchestrations = new Set(['swarm', 'teamwork', 'review', 'init'])
+          const orchestration = typeof body.orchestration === 'string' && validOrchestrations.has(body.orchestration)
+            ? body.orchestration as 'swarm' | 'teamwork' | 'review' | 'init'
+            : undefined
+          const rawGoal = body.goal && typeof body.goal === 'object' ? body.goal as Record<string, unknown> : undefined
+          const goal = rawGoal && (rawGoal.action === 'start' || rawGoal.action === 'resume')
+            ? {
+                action: rawGoal.action as 'start' | 'resume',
+                ...(typeof rawGoal.maxRounds === 'number' && Number.isFinite(rawGoal.maxRounds) ? { maxRounds: rawGoal.maxRounds } : {}),
+              }
+            : undefined
           const prompt = String(body.prompt || '').trim()
-          if (!prompt) return json(res, 400, { error: 'prompt is required' })
+          if (!prompt && goal?.action !== 'resume') return json(res, 400, { error: 'prompt is required' })
           if (body.stream === false) {
             const controller = new AbortController()
             const authPoll = auth.authType === 'device' ? setInterval(() => { void requireDeviceCurrent().then(ok => { if (!ok) controller.abort(new Error('Device authorization expired or revoked')) }).catch(() => controller.abort()) }, 5_000) : undefined
             try {
-              const result = await api.prompt(id, prompt, { mode: typeof body.mode === 'string' ? body.mode : undefined, autonomous: Boolean(body.autonomous), agent: typeof body.agent === 'string' ? body.agent : undefined, skill: typeof body.skill === 'string' ? body.skill : undefined, images: Array.isArray(body.images) ? body.images as any : undefined, documents: Array.isArray(body.documents) ? body.documents as any : undefined, signal: controller.signal })
+              const result = await api.prompt(id, prompt, { mode: typeof body.mode === 'string' ? body.mode : undefined, autonomous: Boolean(body.autonomous), orchestration, goal, agent: typeof body.agent === 'string' ? body.agent : undefined, skill: typeof body.skill === 'string' ? body.skill : undefined, images: Array.isArray(body.images) ? body.images as any : undefined, documents: Array.isArray(body.documents) ? body.documents as any : undefined, signal: controller.signal })
               return json(res, 200, result)
             } finally { if (authPoll) clearInterval(authPoll) }
           }
@@ -1460,6 +1481,8 @@ export async function startServer(runtime: Runtime, opts: StartServerOptions): P
             const result = await api.prompt(id, prompt, {
               mode: typeof body.mode === 'string' ? body.mode : undefined,
               autonomous: Boolean(body.autonomous),
+              orchestration,
+              goal,
               agent: typeof body.agent === 'string' ? body.agent : undefined,
               skill: typeof body.skill === 'string' ? body.skill : undefined,
               images: Array.isArray(body.images) ? body.images as any : undefined,

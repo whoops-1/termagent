@@ -19,6 +19,8 @@ import { createExtensionsHubCallbacks } from './tui/extensions-hub.js'
 import { parseSkillArguments } from '../skills/arguments.js'
 import type { DiffResult } from '../diff/render.js'
 import { readDaemonOwner, type DaemonOwnerPublicInfo } from '../server/daemon-owner.js'
+import { describeGoal, parseGoalCommand } from '../agent/goal.js'
+import { buildOrchestrationCommand } from '../agent/orchestration.js'
 import type { QuestionPrompt } from '../tools/types.js'
 
 function isLoopbackUrl(value: string): boolean {
@@ -154,7 +156,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
   const userSkillCommands = availableSkills.filter(skill => skill.userInvocable && skill.commandName)
   const skillCommandByName = new Map(userSkillCommands.map(skill => [skill.commandName!, skill]))
   const mcpPromptByName = new Map(initialMcpPrompts.commands.map(command => [command.name.toLowerCase(), command]))
-  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
+  const baseCommands = ['help', 'status', 'models', 'sessions', 'resume', 'new', 'plan', 'build', 'explore', 'auto', 'goal', 'swarm', 'teamwork', 'review', 'init', 'mode', 'agent', 'queue', 'interrupt', 'cancel', 'abort', 'compact', 'undo', 'redo', 'fork', 'diff', 'tasks', 'subagents', 'subagent-send', 'subagent-resume', 'task-log', 'task-output', 'checkpoint', 'checkpoints', 'restore', 'branch', 'permissions', 'questions', 'device', 'provider', 'connect', 'plugins', 'marketplace', 'skills', 'mcp', 'skill', 'memory', 'health', 'notify', 'telegram', 'schedule', 'quit', 'exit', ...userSkillCommands.map(skill => skill.commandName!)]
   const commands = [...baseCommands, ...initialMcpPrompts.commands.map(command => command.name)]
   let commandCompletionProvider = defaultCompletionItems([
     ...baseCommands.filter(name => !userSkillCommands.some(skill => skill.commandName === name)),
@@ -502,6 +504,12 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
         ui?.setStatus(`workflow · ${summary}`)
         break
       }
+      case 'session.goal.updated': {
+        const goal = payload.goal && typeof payload.goal === 'object' ? payload.goal as Record<string, unknown> : null
+        if (!goal) ui?.setStatus('goal · cleared')
+        else ui?.setStatus(`goal · ${String(goal.status || 'updated')} (${String(goal.rounds ?? 0)}/${String(goal.maxRounds ?? 50)})`)
+        break
+      }
       case 'session.verification.completed':
         write(`Verification ${payload.ok === false || payload.status === 'failed' ? 'failed' : 'completed'}${typeof payload.exitCode === 'number' ? ` · exit ${payload.exitCode}` : ''}${typeof payload.error === 'string' ? ` · ${payload.error}` : ''}`)
         break
@@ -748,7 +756,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
     rows.forEach((item, index) => write(`${index + 1}. ${String(item.id || '').slice(0, 10)} · ${item.label || 'checkpoint'} · ${item.messageCount ?? 0} messages · ${item.ts ? new Date(item.ts).toLocaleString() : 'unknown time'}`))
   }
 
-  const submitPrompt = async (text: string, autonomous = false, skill?: string) => {
+  const submitPrompt = async (text: string, autonomous = false, skill?: string, orchestration?: 'swarm' | 'teamwork' | 'review' | 'init', modeOverride?: string) => {
     const prompt = text.trim()
     if (!prompt) return
     if (editingQueuedId) {
@@ -760,11 +768,18 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       write(`Updated queued prompt ${id}.`)
       return
     }
-    const result = await client.enqueue(session.id, prompt, { mode: autonomous ? 'build' : mode, autonomous, ...(selectedAgent && !autonomous ? { agent: selectedAgent } : {}), ...(skill ? { skill } : {}) })
+    const effectiveMode = modeOverride || (autonomous ? 'build' : mode)
+    const result = await client.enqueue(session.id, prompt, {
+      mode: effectiveMode,
+      autonomous,
+      ...(orchestration ? { orchestration } : {}),
+      ...(selectedAgent && !autonomous && !orchestration ? { agent: selectedAgent } : {}),
+      ...(skill ? { skill } : {}),
+    })
     editor.setValue('')
     await syncQueue()
     const queued = result.result as QueuedPrompt | undefined
-    write(queued ? `Queued prompt ${queued.position}.` : 'Prompt submitted to the daemon queue.')
+    write(queued ? `Queued ${orchestration ? `/${orchestration} ` : ''}prompt ${queued.position}.` : 'Prompt submitted to the daemon queue.')
   }
 
   const dispatchInput = async (raw: string): Promise<boolean> => {
@@ -778,7 +793,7 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
       switch (commandName) {
         case 'quit': case 'exit': return true
         case 'help':
-          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
+          write('Shared daemon commands: /status, /sessions, /resume <id>, /new, /plan, /build, /explore, /auto <task>, /goal <objective [--max-rounds N]|pause|resume|clear>, /swarm [--agents 2-4] <task>, /teamwork [--plan-only] <task>, /review [target], /init [focus], /agent <name>, /queue, /interrupt, /cancel [task-id], /abort, /compact, /undo, /redo, /fork, /diff [staged], /tasks, /subagents [task-id], /subagent-send <task-id> <message>, /subagent-resume <task-id> <message>, /task-log <id>, /task-output <id>, /checkpoint [label], /checkpoints, /restore <checkpoint-id>, /branch <checkpoint-id>, /permissions, /questions, /device revoke, /plugins [discover|skills|marketplaces|mcp], /marketplace, /skills, /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|remove], /provider accounts [provider-id], /provider audit, /provider connect [profile] [oauth|device-code|command|cloud-identity], /connect [profile] [oauth|device-code|command|cloud-identity], /models discover [profile] [--refresh], /models catalog [--refresh] [search <text>|<provider-id> [model-search]]. Terminal and Web View share the daemon-owned execution.')
           return false
         case 'plugins': {
           if (!ui) { write('Extensions hub is only available in interactive mode'); return false }
@@ -1474,6 +1489,51 @@ export async function startDaemonClient(cwd: string, resume: string | undefined,
           if (!arg.trim()) { warn('Usage: /auto <task>'); return false }
           await submitPrompt(arg, true)
           return false
+        case 'goal': {
+          const parsed = parseGoalCommand(arg)
+          if (parsed.action === 'status') {
+            const { goal } = await client.getGoal(session.id)
+            write(describeGoal(goal ?? undefined))
+            return false
+          }
+          if (parsed.action === 'pause') {
+            const { goal } = await client.pauseGoal(session.id)
+            write(describeGoal(goal))
+            return false
+          }
+          if (parsed.action === 'clear') {
+            await client.clearGoal(session.id)
+            write('Goal cleared.')
+            return false
+          }
+          editor.setValue('')
+          const goalPrompt = parsed.action === 'start' ? parsed.objective : 'Resume goal'
+          const goalOpts = parsed.action === 'start'
+            ? { action: 'start' as const, ...(parsed.maxRounds !== undefined ? { maxRounds: parsed.maxRounds } : {}) }
+            : { action: 'resume' as const }
+          write(parsed.action === 'start' ? `Starting goal: ${parsed.objective}` : 'Resuming goal…')
+          for await (const frame of client.streamPrompt(session.id, goalPrompt, { mode: 'build', autonomous: false, goal: goalOpts })) {
+            if (frame.event === 'status' && frame.data && typeof frame.data === 'object') {
+              const msg = String((frame.data as Record<string, unknown>).message || '')
+              if (msg) ui?.setStatus(msg)
+            } else if (frame.event === 'error' && frame.data && typeof frame.data === 'object') {
+              warn(String((frame.data as Record<string, unknown>).message || 'Goal run failed'))
+            }
+          }
+          await syncSnapshot(true)
+          const latest = await client.getGoal(session.id).catch(() => ({ goal: null }))
+          if (latest.goal) write(describeGoal(latest.goal))
+          return false
+        }
+        case 'swarm':
+        case 'teamwork':
+        case 'review':
+        case 'init': {
+          const cmd = buildOrchestrationCommand(commandName as 'swarm' | 'teamwork' | 'review' | 'init', arg)
+          const fallback = cmd.kind === 'review' ? 'working tree' : cmd.kind === 'init' ? 'repository defaults' : ''
+          await submitPrompt(arg.trim() || fallback, cmd.autonomous, undefined, cmd.kind, cmd.mode)
+          return false
+        }
         case 'queue': {
           const [sub, id] = parts
           if (!sub) { await queueList(); return false }

@@ -65,6 +65,8 @@ export type PromptOptions = {
   stream?: boolean
   mode?: string
   autonomous?: boolean
+  orchestration?: 'swarm' | 'teamwork' | 'review' | 'init'
+  goal?: { action: 'start' | 'resume'; maxRounds?: number }
   agent?: string
   skill?: string
   images?: ChatImageAttachment[]
@@ -93,6 +95,7 @@ export type CommandOptions = {
 export type EnqueueOptions = CommandOptions & {
   mode?: string
   autonomous?: boolean
+  orchestration?: 'swarm' | 'teamwork' | 'review' | 'init'
   agent?: string
   skill?: string
 }
@@ -610,11 +613,12 @@ export class TermAgentClient {
   }
 
   enqueue(id: string, prompt: string, options: EnqueueOptions = {}) {
-    const { mode, autonomous, agent, skill, ...commandOptions } = options
+    const { mode, autonomous, orchestration, agent, skill, ...commandOptions } = options
     return this.command(id, 'session.queue', {
       prompt,
       ...(mode ? { mode } : {}),
       ...(autonomous === undefined ? {} : { autonomous }),
+      ...(orchestration ? { orchestration } : {}),
       ...(agent ? { agent } : {}),
       ...(skill ? { skill } : {}),
     }, commandOptions)
@@ -769,6 +773,15 @@ export class TermAgentClient {
   }
   listAutomationLedger(limit = 100): Promise<{ entries: import('../automation/types.js').ExecutionLedgerEntry[] }> {
     return this.request(apiPath.schedulesLedger(limit))
+  }
+  getGoal(id: string): Promise<{ goal: import('../agent/goal.js').GoalState | null }> {
+    return this.request(apiPath.goal(id))
+  }
+  pauseGoal(id: string): Promise<{ goal: import('../agent/goal.js').GoalState }> {
+    return this.json(apiPath.goal(id), 'POST', { action: 'pause' })
+  }
+  clearGoal(id: string): Promise<{ goal: null }> {
+    return this.json(apiPath.goal(id), 'POST', { action: 'clear' })
   }
 }
 

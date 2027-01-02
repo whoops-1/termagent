@@ -13,6 +13,7 @@ export const RESERVED_SKILL_COMMAND_NAMES = [
   'clear', 'auto', 'vim', 'queue', 'tasks', 'task-log', 'checkpoints', 'checkpoint', 'restore', 'cancel',
   'repomap', 'editor', 'export', 'thinking', 'details', 'history', 'plugins', 'marketplace-auto-update',
   'new', 'mode', 'branch', 'subagents', 'task-output', 'questions', 'device',
+  'goal', 'swarm', 'teamwork', 'review', 'init',
 ]
 
 export type RegisteredSkillCommand = CustomCommand & {

@@ -53,6 +53,8 @@ import { verifyTool } from '../tools/verify.js'
 import { agentModeTool } from '../tools/agent-mode.js'
 import { activeTodoItems, todoTool } from '../tools/todo.js'
 import { parallelAgentTool } from '../tools/parallel.js'
+import { GoalController, describeGoal, parseGoalCommand } from '../agent/goal.js'
+import { buildOrchestrationCommand } from '../agent/orchestration.js'
 import { banner, error, toolEnd, toolStart } from './renderer.js'
 import { loadCustomAgents, loadCustomCommands } from '../agent/custom.js'
 import { loadInstalledPluginComponents } from '../plugins/components.js'
@@ -629,7 +631,7 @@ export async function start(cwd=process.cwd(),resume?:string){
     if(input==='/quit'||input==='/exit') return true
     ui?.setInput('', 0)
     ui?.addUser(input)
-    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /clear  /quit');return false}
+    if(input==='/help'){output('/help  /mcp [list|add <name> <json-config>|connect|disconnect|reconnect|auth|remove]  /telegram [status|setup|pair|poll|verify|test [msg]|dispatch|revoke|token clear|webhook clear]  /notify [list|prefs|audit|recover]  /theme  /effect  /banner  /animations  /model  /models  /provider  /connect [profile] [oauth|device-code|command|cloud-identity]  /agent [build|plan|explore|custom]  /agents  /commands  /skill <id> [args]  /<skill-name> [args]  /variants\n/plugins  /marketplace  /marketplace-auto-update <name> [on|off]  /skills [query|install|uninstall|installed|registries]  /skill-registry [list|add|remove|refresh|search|install|installed|uninstall]\n/plan  /build  /explore  /sessions  /resume <id>  /fork [message-count|checkpoint <id>]  /branch <checkpoint-id> [--restore]  /history [query]  /doctor  /context  /usage\n/permissions  /compact  /thinking  /undo  /redo  /diff  /details  /repomap [--tokens N] [--focus PATH] [--focus-symbols NAME] [--stats|--invalidate]\n/editor  /export  /vim  /stash [list|clear]  /queue [prompt|clear]  /tasks  /task-log <id>  /checkpoints  /checkpoint  /restore <id>  /cancel <id>  /auto <task>  /goal <objective|pause|resume|clear>  /swarm [--agents 2-4] <task>  /teamwork [--plan-only] <task>  /review [target]  /init [focus]  /clear  /quit');return false}
     if(input==='/telegram' || input.startsWith('/telegram ')){
       const parts=input.slice('/telegram'.length).trim().split(/\s+/).filter(Boolean)
       const sub=(parts[0]||'').toLowerCase()
@@ -1379,7 +1381,7 @@ available: showcase, split, signal, minimal`);return false}
     if(input==='/checkpoint'){const cp=await store.checkpoint(session.id,messages,{agent:agentMode,provider:provider.id,model:provider.model});output(`checkpoint saved: ${cp.id}`);return false}
     if(input.startsWith('/resume ')){await resumeSession(input.slice(8).trim());return false}
     if(input.startsWith('/restore ')){const parts=input.slice(9).trim().split(/\s+/);const checkpointId=parts[0];if(!checkpointId)throw new Error('Usage: /restore <checkpoint-id>');const restored=await store.restoreCheckpoint(session.id,checkpointId);messages=restored.messages;ui?.clearConversation();ui?.hydrate(messages);output(`restored checkpoint ${restored.checkpoint.id} · workspace restored`);return false}
-    if(input.startsWith('/') && !input.startsWith('/auto ')){
+    if(input.startsWith('/') && !/^\/(?:auto|goal|swarm|teamwork|review|init)(?:\s|$)/.test(input)){
       const commandText=input.slice(1)
       const commandMatch=/^(\S+)(?:\s+([\s\S]*))?$/.exec(commandText)
       const commandName=commandMatch?.[1]?.toLowerCase()
@@ -1389,6 +1391,59 @@ available: showcase, split, signal, minimal`);return false}
       if(cmd){
         if(cmd.skillId){await executeExplicitSkill(cmd.skillId,rawCommandArgs);return false}
         clearCompletedTodoState();ui?.setStatus('working…');let rendered:string;if(cmd.mcpPrompt){const definition=cmd.mcpPrompt.arguments; if(commandArgs.length>definition.length)throw new Error(`Usage: /${cmd.name}${cmd.argumentHint?` ${cmd.argumentHint}`:''}`);const promptArgs:Record<string,string>=Object.create(null);for(let index=0;index<definition.length;index++){const argument=definition[index]!;const value=commandArgs[index];if(value===undefined){if(argument.required)throw new Error(`Missing required MCP prompt argument: ${argument.name}`);continue}promptArgs[argument.name]=value}rendered=await mcp.executePromptCommand(cmd.mcpPrompt.server,cmd.mcpPrompt.promptName,promptArgs)}else{rendered=await interpolateCommandTemplate(cmd.template,commandArgs,cwd,cfg.maxOutputBytes||12000,cmd.baseDir,async(command)=>{const shellContext={sessionID:session.id,agent:agentMode,cwd,abort:new AbortController().signal,toolCallId:crypto.randomUUID()};const result=await registry.execute('bash',{command},shellContext);return result.output})}const agentName=cmd.agent||agentMode;const custom=customAgents.find(a=>a.name===agentName);const prompt=custom?`${custom.prompt}\n\nUSER COMMAND:\n${rendered}`:rendered;const mode=custom?.mode==='subagent'?'build':(['build','plan','explore'].includes(agentName)?agentName:'build');const requestProvider=selectRequestProvider(custom,prompt,mode,cmd.model);const requestRole=mode==='plan'?'planning':mode==='build'?'building':'default';const commandRepoBudget=repositoryBudgetFor(requestProvider,cfg,requestRole,repositoryMap.files.length,prompt,messages.length+1);await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,formatRepositoryMap(repositoryMap,commandRepoBudget.mapPaths,commandRepoBudget.mapTokens),prompt,cfg,'(automatic skill discovery is performed by the agent)',false,mode,custom,ui,requestQuestion,undefined,cmd.allowedTools,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false}
+    }
+    if(input==='/goal' || input.startsWith('/goal ')){
+      const goalController=new GoalController(store)
+      const parsed=parseGoalCommand(input.slice(5).trim())
+      if(parsed.action==='status'){ output(describeGoal(await goalController.get(session.id))); return false }
+      if(parsed.action==='pause'){ const g=await goalController.pause(session.id); output(describeGoal(g)); return false }
+      if(parsed.action==='clear'){ await goalController.clear(session.id); output('Goal cleared.'); return false }
+      clearCompletedTodoState(); ui?.setStatus('goal starting…')
+      const goalLabel=parsed.action==='start'?parsed.objective:'resume goal'
+      const requestProvider=selectRequestProvider(undefined,goalLabel,'build',undefined,false)
+      const goalRepoBudget=repositoryBudgetFor(requestProvider,cfg,'building',repositoryMap.files.length,goalLabel,messages.length+1)
+      const repositoryOverview=formatRepositoryMap(repositoryMap,goalRepoBudget.mapPaths,goalRepoBudget.mapTokens)
+      const retrieved=await retrieveContext(repositoryMap,goalLabel,{maxFiles:goalRepoBudget.retrievalFiles,maxBytes:goalRepoBudget.retrievalBytes,maxTokens:goalRepoBudget.retrievalTokens,maxFileBytes:goalRepoBudget.retrievalFileBytes,lspEvidence:lspRuntime?.documents?.retrievalEvidence(),sessionEvidence:await loadRetrievalSessionEvidence()})
+      await store.checkpoint(session.id,messages,{label:'goal-start',agent:'build',provider:requestProvider.id,model:requestProvider.model}).catch(()=>{})
+      const goalAbort=new AbortController()
+      const goalResult=await goalController.run({
+        sessionId:session.id,
+        action:parsed.action,
+        objective:parsed.action==='start'?parsed.objective:undefined,
+        maxRounds:parsed.action==='start'?parsed.maxRounds:undefined,
+        messages,
+        signal:goalAbort.signal,
+        provider:requestProvider,
+        runTurn:async(turnPrompt)=>{
+          const out=await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,turnPrompt,cfg,'(automatic skill discovery is performed by the agent)',false,'build',undefined,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry,tasks,lspRuntime?.documents)
+          if(out===undefined){ goalAbort.abort(new Error('Interrupted by user')); return '' }
+          return out
+        },
+        listBackgroundTasks:async(sid)=>{
+          const active=await tasks.childTasks(sid,undefined,{includePreviousTurns:true,limit:20})
+          return active.filter(task=>task.status==='queued'||task.status==='running').map(task=>`${task.id} (${task.kind}: ${task.status})`)
+        },
+        onStatus:(status)=>{ ui?.setStatus(status); if(!ui) output(`[${status}]`) },
+        onText:(delta)=>{ ui?.appendAssistant(delta); if(!ui) process.stdout.write(delta) },
+      })
+      ui?.clearStatus()
+      if(goalResult.goal && goalResult.goal.status!=='active') output(describeGoal(goalResult.goal))
+      repositoryMap=await buildRepositoryMap(cwd)
+      return false
+    }
+    const orchMatch=/^\/(swarm|teamwork|review|init)(?:\s+([\s\S]*))?$/.exec(input)
+    if(orchMatch){
+      const orchKind=orchMatch[1] as 'swarm'|'teamwork'|'review'|'init'
+      const cmd=buildOrchestrationCommand(orchKind,orchMatch[2]||'')
+      clearCompletedTodoState(); ui?.setStatus(`${cmd.label}…`)
+      const requestProvider=selectRequestProvider(undefined,cmd.prompt,cmd.mode,undefined,cmd.autonomous)
+      const role=cmd.autonomous?'planning':cmd.mode==='plan'?'planning':cmd.mode==='build'?'building':'default'
+      const orchBudget=repositoryBudgetFor(requestProvider,cfg,role,repositoryMap.files.length,cmd.prompt,messages.length+1)
+      const repositoryOverview=formatRepositoryMap(repositoryMap,orchBudget.mapPaths,orchBudget.mapTokens)
+      const retrieved=await retrieveContext(repositoryMap,cmd.prompt,{maxFiles:orchBudget.retrievalFiles,maxBytes:orchBudget.retrievalBytes,maxTokens:orchBudget.retrievalTokens,maxFileBytes:orchBudget.retrievalFileBytes,lspEvidence:lspRuntime?.documents?.retrievalEvidence(),sessionEvidence:await loadRetrievalSessionEvidence()})
+      await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,cmd.prompt,cfg,'(automatic skill discovery is performed by the agent)',cmd.autonomous,cmd.mode,undefined,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry,tasks,lspRuntime?.documents)
+      repositoryMap=await buildRepositoryMap(cwd)
+      return false
     }
     if(input==='/auto' || input.startsWith('/auto ')){const taskPrompt=input.slice(5).trim();if(!taskPrompt){output('Usage: /auto <task>');return false}clearCompletedTodoState();ui?.setStatus('working…');const requestProvider=selectRequestProvider(undefined,taskPrompt,'build',undefined,true);const taskRepoBudget=repositoryBudgetFor(requestProvider,cfg,'planning',repositoryMap.files.length,taskPrompt,messages.length+1);const repositoryOverview=formatRepositoryMap(repositoryMap,taskRepoBudget.mapPaths,taskRepoBudget.mapTokens);const retrieved=await retrieveContext(repositoryMap,taskPrompt,{maxFiles:taskRepoBudget.retrievalFiles,maxBytes:taskRepoBudget.retrievalBytes,maxTokens:taskRepoBudget.retrievalTokens,maxFileBytes:taskRepoBudget.retrievalFileBytes,lspEvidence:lspRuntime?.documents?.retrievalEvidence(),sessionEvidence:await loadRetrievalSessionEvidence()});await providerRun(requestProvider,registry,store,session,messages,cwd,instructions,`${repositoryOverview}\n\n${retrieved}`,taskPrompt,cfg,'(automatic skill discovery is performed by the agent)',true,'build',undefined,ui,requestQuestion,undefined,undefined,hookManager,usageTelemetry,tasks,lspRuntime?.documents);repositoryMap=await buildRepositoryMap(cwd);return false}
     clearCompletedTodoState()
@@ -1500,10 +1555,11 @@ async function providerRun(provider:any,registry:any,store:any,session:any,messa
    let explorationSnapshot:any
    let explorationTelemetry:any
    const publishExploration=()=>ui?.setExploration(explorationSnapshot,explorationTelemetry)
-   await agent.run({sessionId:session.id,messages,cwd,instructions,repositoryContext,skillsContext,prompt:input,onReasoning:(s:string)=>{ui?.appendReasoning(s)},onText:(s:string)=>{ui?.appendAssistant(s);if(!ui)process.stdout.write(s)},onTool:(n:string,a:any)=>{ui?.startTool(n,a);if(ui&&lspDocuments)ui.setLspStatus(projectUiLspStatus({documents:lspDocuments,trust:{serverIds:lspDocuments.manager.list().map(s=>s.id),projectConfigIgnored:false}}));if(!ui)toolStart(n,a)},onToolResult:(n:string,o:string,m:any)=>{ui?.endTool(n,o,m);if(ui&&lspDocuments)ui.setLspStatus(projectUiLspStatus({documents:lspDocuments,trust:{serverIds:lspDocuments.manager.list().map(s=>s.id),projectConfigIgnored:false}}));if(!ui)toolEnd(n,o)},onQuestion,onTodo:(items:any[])=>ui?.setTodos(items),onUsage:(usage:ProviderUsageReport)=>{if(usageTelemetry)usageTelemetry.latest=usage;ui?.setContextUsage(usage.contextTokens??usage.inputTokens,usage.contextWindow||cfg.maxContextTokens||128000,false)},onContextEstimate:(tokens:number,limit:number)=>ui?.setContextUsage(tokens,limit,true),onExplorationState:(snapshot:any)=>{explorationSnapshot=snapshot;publishExploration()},onExplorationTelemetry:(snapshot:any)=>{explorationTelemetry=snapshot;publishExploration()},autonomous,mode,customAgent,signal:controller.signal,skillDiscoverySuppressed:Boolean(explicitSkill),explicitSkill,allowedTools,lspDocuments}  as any)
+   const out=await agent.run({sessionId:session.id,messages,cwd,instructions,repositoryContext,skillsContext,prompt:input,onReasoning:(s:string)=>{ui?.appendReasoning(s)},onText:(s:string)=>{ui?.appendAssistant(s);if(!ui)process.stdout.write(s)},onTool:(n:string,a:any)=>{ui?.startTool(n,a);if(ui&&lspDocuments)ui.setLspStatus(projectUiLspStatus({documents:lspDocuments,trust:{serverIds:lspDocuments.manager.list().map(s=>s.id),projectConfigIgnored:false}}));if(!ui)toolStart(n,a)},onToolResult:(n:string,o:string,m:any)=>{ui?.endTool(n,o,m);if(ui&&lspDocuments)ui.setLspStatus(projectUiLspStatus({documents:lspDocuments,trust:{serverIds:lspDocuments.manager.list().map(s=>s.id),projectConfigIgnored:false}}));if(!ui)toolEnd(n,o)},onQuestion,onTodo:(items:any[])=>ui?.setTodos(items),onUsage:(usage:ProviderUsageReport)=>{if(usageTelemetry)usageTelemetry.latest=usage;ui?.setContextUsage(usage.contextTokens??usage.inputTokens,usage.contextWindow||cfg.maxContextTokens||128000,false)},onContextEstimate:(tokens:number,limit:number)=>ui?.setContextUsage(tokens,limit,true),onExplorationState:(snapshot:any)=>{explorationSnapshot=snapshot;publishExploration()},onExplorationTelemetry:(snapshot:any)=>{explorationTelemetry=snapshot;publishExploration()},autonomous,mode,customAgent,signal:controller.signal,skillDiscoverySuppressed:Boolean(explicitSkill),explicitSkill,allowedTools,lspDocuments}  as any)
    ui?.clearStatus()
+   return typeof out==='string'?out:''
  } catch(e){
-   if(controller.signal.aborted){ ui?.system('interrupted','warn'); return }
+   if(controller.signal.aborted){ ui?.system('interrupted','warn'); return undefined }
    throw e
  } finally {
    if(interactive && ui){

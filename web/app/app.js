@@ -1329,6 +1329,11 @@ input.addEventListener('keydown', (event) => {
 
 const SLASH_COMMANDS = [
   { command: '/auto', label: 'Autonomous run', desc: 'Run a task through plan → build → verify → iterate' },
+  { command: '/goal', label: 'Goal loop', desc: 'Keep working until an objective is judged met (pause|resume|clear)' },
+  { command: '/swarm', label: 'Parallel swarm', desc: 'Coordinate 2–4 non-overlapping parallel worker agents' },
+  { command: '/teamwork', label: 'Team pipeline', desc: 'Run researcher/planner → coder → reviewer → tester' },
+  { command: '/review', label: 'Code review', desc: 'Read-only bug-focused review of diff, commit, branch, or PR' },
+  { command: '/init', label: 'Init AGENTS.md', desc: 'Investigate the repo and create or update AGENTS.md' },
   { command: '/compact', label: 'Compact context', desc: 'Summarize older conversation context' },
   { command: '/undo', label: 'Undo last turn', desc: 'Restore the previous workspace snapshot' },
   { command: '/redo', label: 'Redo last turn', desc: 'Reapply the reverted turn' },
@@ -1457,16 +1462,25 @@ async function submitPrompt() {
   }
   const effectiveMode = override?.mode || (state.mode === 'Ask' ? 'explore' : state.mode.toLowerCase());
   const isAutonomous = Boolean(override?.autonomous);
+  const orchestration = override?.orchestration;
+  const goal = override?.goal;
   const wasBusy = Boolean(state.status?.running || state.localRunning || state.runState === 'running');
   if (wasBusy && hasAttachments) {
     toast('Attachments cannot be queued yet. Wait for the active run to finish, then send them.');
     return;
   }
+  if (wasBusy && goal) {
+    toast('A run is already active. Wait or interrupt before starting or resuming a goal.');
+    return;
+  }
   input.value = ''; sendButton.disabled = true; resizeInput();
   if (wasBusy) {
     try {
-      await state.client.enqueue(state.activeId, prompt, isAutonomous ? { mode: effectiveMode, autonomous: true } : undefined);
-      toast(isAutonomous ? 'Autonomous task added to the session queue' : 'Added to the session queue');
+      const queueOpts = (isAutonomous || orchestration)
+        ? { mode: effectiveMode, autonomous: isAutonomous, ...(orchestration ? { orchestration } : {}) }
+        : undefined;
+      await state.client.enqueue(state.activeId, prompt, queueOpts);
+      toast(orchestration ? `/${orchestration} task added to the session queue` : (isAutonomous ? 'Autonomous task added to the session queue' : 'Added to the session queue'));
       await refreshCurrent();
     } catch (error) { toast(error.message || 'Could not queue prompt'); input.value = prompt; sendButton.disabled = false; resizeInput(); }
     return;
@@ -1477,8 +1491,8 @@ async function submitPrompt() {
   };
   state.promptAttachments = [];
   renderPromptAttachments();
-  state.pendingPrompt = prompt;
-  state.lastPrompt = prompt;
+  state.pendingPrompt = override?.displayPrompt || prompt;
+  state.lastPrompt = override?.displayPrompt || prompt;
   state.stopRequested = false;
   state.localRunning = true;
   state.runHasState = true;
@@ -1486,7 +1500,11 @@ async function submitPrompt() {
   state.runError = '';
   state.runStartedAt = Date.now();
   state.runEndedAt = 0;
-  state.runLabel = isAutonomous ? 'Autonomous run · planning' : 'Preparing workspace context';
+  state.runLabel = goal
+    ? (goal.action === 'resume' ? 'Goal loop · resuming' : 'Goal loop · round 1')
+    : orchestration
+      ? `/${orchestration} · coordinating`
+      : (isAutonomous ? 'Autonomous run · planning' : 'Preparing workspace context');
   state.liveBlocks = [];
   state.liveToolCalls = new Map();
   state.liveStreamId = '';
@@ -1495,7 +1513,14 @@ async function submitPrompt() {
   let receivedDone = false;
   state.promptStreamActive = true;
   try {
-    for await (const frame of state.client.streamPrompt(promptSessionId, prompt, { mode: effectiveMode, autonomous: isAutonomous, ...mediaPayload })) {
+    const streamOpts = {
+      mode: effectiveMode,
+      autonomous: isAutonomous,
+      ...(orchestration ? { orchestration } : {}),
+      ...(goal ? { goal } : {}),
+      ...mediaPayload,
+    };
+    for await (const frame of state.client.streamPrompt(promptSessionId, prompt, streamOpts)) {
       handlePromptStreamFrame(frame, promptSessionId);
       if (frame.event === 'done') receivedDone = true;
     }
@@ -1506,13 +1531,16 @@ async function submitPrompt() {
     state.pendingPrompt = '';
     await refreshCurrent();
   } catch (error) {
-    if (error instanceof TermAgentError && error.status === 409) {
+    if (error instanceof TermAgentError && error.status === 409 && !goal) {
       try {
-        await state.client.enqueue(state.activeId, prompt, isAutonomous ? { mode: effectiveMode, autonomous: true } : undefined);
+        const queueOpts = (isAutonomous || orchestration)
+          ? { mode: effectiveMode, autonomous: isAutonomous, ...(orchestration ? { orchestration } : {}) }
+          : undefined;
+        await state.client.enqueue(state.activeId, prompt, queueOpts);
         state.localRunning = false;
         state.runState = 'running';
         state.pendingPrompt = '';
-        toast(isAutonomous ? 'Session is busy. Autonomous task queued instead.' : 'Session is already working. Prompt queued instead.');
+        toast(orchestration ? `Session is busy. /${orchestration} task queued instead.` : (isAutonomous ? 'Session is busy. Autonomous task queued instead.' : 'Session is already working. Prompt queued instead.'));
         await refreshCurrent();
         return;
       } catch (queueError) { error = queueError; }
@@ -1546,6 +1574,78 @@ async function executeSlash(value) {
         const task = trimmed.slice('/auto'.length).trim();
         if (!task) { input.value = '/auto '; sendButton.disabled = true; resizeInput(); input.focus(); toast('Usage: /auto <task>'); return; }
         state.nextPromptOverride = { prompt: task, mode: 'build', autonomous: true };
+        await submitPrompt();
+        break;
+      }
+      case '/goal': {
+        const rawArg = trimmed.slice('/goal'.length).trim();
+        const lower = rawArg.toLowerCase();
+        if (!rawArg || lower === 'status') {
+          const { goal } = await state.client.getGoal(state.activeId);
+          toast(goal ? `Goal ${goal.status} (${goal.rounds}/${goal.maxRounds}): ${goal.objective}${goal.reason ? ` — ${goal.reason}` : ''}` : 'No goal set. Usage: /goal <objective> [--max-rounds N] | pause | resume | clear');
+          break;
+        }
+        if (lower === 'pause') {
+          const { goal } = await state.client.pauseGoal(state.activeId);
+          toast(`Goal paused (${goal.rounds}/${goal.maxRounds})`);
+          break;
+        }
+        if (lower === 'clear') {
+          await state.client.clearGoal(state.activeId);
+          toast('Goal cleared');
+          break;
+        }
+        if (lower === 'resume') {
+          state.nextPromptOverride = { prompt: 'Resume goal', displayPrompt: '/goal resume', mode: 'build', autonomous: false, goal: { action: 'resume' } };
+          await submitPrompt();
+          break;
+        }
+        let maxRounds;
+        let objective = rawArg;
+        const lead = /^--max-rounds(?:=|\s+)(\S+)(?:\s+([\s\S]*))?$/i.exec(objective);
+        const trail = !lead ? /^([\s\S]+?)\s+--max-rounds(?:=|\s+)(\S+)$/i.exec(objective) : null;
+        if (lead) { maxRounds = Number(lead[1]); objective = (lead[2] || '').trim(); }
+        else if (trail) { maxRounds = Number(trail[2]); objective = (trail[1] || '').trim(); }
+        if (!objective) { toast('Usage: /goal <objective> [--max-rounds N] | pause | resume | clear'); break; }
+        if (maxRounds !== undefined && (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 100)) {
+          toast('Goal --max-rounds must be an integer between 1 and 100'); break;
+        }
+        state.nextPromptOverride = {
+          prompt: objective,
+          displayPrompt: `/goal ${rawArg}`,
+          mode: 'build',
+          autonomous: false,
+          goal: { action: 'start', ...(maxRounds !== undefined ? { maxRounds } : {}) },
+        };
+        await submitPrompt();
+        break;
+      }
+      case '/swarm': {
+        const rawArg = trimmed.slice('/swarm'.length).trim();
+        const taskOnly = rawArg.replace(/^--agents(?:=|\s+)\S+\s*/i, '').trim();
+        if (!taskOnly) { input.value = '/swarm '; sendButton.disabled = true; resizeInput(); input.focus(); toast('Usage: /swarm [--agents 2-4] <task>'); return; }
+        state.nextPromptOverride = { prompt: rawArg, displayPrompt: `/swarm ${rawArg}`, mode: 'build', autonomous: true, orchestration: 'swarm' };
+        await submitPrompt();
+        break;
+      }
+      case '/teamwork': {
+        const rawArg = trimmed.slice('/teamwork'.length).trim();
+        const planOnly = /^--plan-only(?:\s+|$)/i.test(rawArg);
+        const taskOnly = rawArg.replace(/^--plan-only\s*/i, '').trim();
+        if (!taskOnly) { input.value = '/teamwork '; sendButton.disabled = true; resizeInput(); input.focus(); toast('Usage: /teamwork [--plan-only] <task>'); return; }
+        state.nextPromptOverride = { prompt: rawArg, displayPrompt: `/teamwork ${rawArg}`, mode: planOnly ? 'plan' : 'build', autonomous: !planOnly, orchestration: 'teamwork' };
+        await submitPrompt();
+        break;
+      }
+      case '/review': {
+        const target = trimmed.slice('/review'.length).trim();
+        state.nextPromptOverride = { prompt: target || 'working tree', displayPrompt: target ? `/review ${target}` : '/review', mode: 'explore', autonomous: false, orchestration: 'review' };
+        await submitPrompt();
+        break;
+      }
+      case '/init': {
+        const focus = trimmed.slice('/init'.length).trim();
+        state.nextPromptOverride = { prompt: focus || 'repository defaults', displayPrompt: focus ? `/init ${focus}` : '/init', mode: 'build', autonomous: false, orchestration: 'init' };
         await submitPrompt();
         break;
       }

@@ -38,6 +38,8 @@ import { agentModeTool } from '../tools/agent-mode.js'
 import { sessionTodoTool } from '../tools/session-todo.js'
 import { parallelAgentTool } from '../tools/parallel.js'
 import { loadCustomAgents, loadCustomCommands } from '../agent/custom.js'
+import { GoalController } from '../agent/goal.js'
+import { buildOrchestrationCommand, type OrchestrationKind } from '../agent/orchestration.js'
 import { loadInstalledPluginComponents } from '../plugins/components.js'
 import { PluginHookManager } from '../plugins/hooks.js'
 import { SessionEventBus } from '../session/event-bus.js'
@@ -184,9 +186,13 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
   const queueWorkers=new Map<string,Promise<void>>()
   let shuttingDown=false
   let kickQueue:(sessionId:string)=>Promise<void> = async()=>{}
+  const goalController=new GoalController(store)
   let repositoryMap=await buildRepositoryMap(cwd)
   const runtime:any = {
-    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,notificationOutbox,telegramCompanion,telegramService,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
+    cwd,cfg,store,events,registry,tasks,mcp,lsp:lspRuntime.trust,instructions,skills,customAgents,customCommands,ledger,queue,credentials,oauth,commandAuth,notificationOutbox,telegramCompanion,telegramService,goalController,getDaemonInfo:()=>daemonInfo?.(),getProvider:()=>provider,getProviderCfg:()=>providerCfg,
+    async getGoal(sessionId:string){ return await goalController.get(sessionId) },
+    async pauseGoal(sessionId:string,reason?:string){ return await goalController.pause(sessionId,reason) },
+    async clearGoal(sessionId:string){ await goalController.clear(sessionId); return { goal: null } },
     async reloadProviderConfiguration(){
       // Build and validate the replacement completely before publishing it. Any
       // invalid routing target or unavailable credential leaves the live router
@@ -204,7 +210,7 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
     getMode:()=>agentMode,setMode:(m:string)=>{agentMode=m;selectedCustom=undefined},getCustom:()=>selectedCustom,
     setCustom:(a:any)=>{selectedCustom=a},getRepository:()=>repositoryMap,
     async refresh(){ repositoryMap=await buildRepositoryMap(cwd); return repositoryMap },
-    async runPrompt(sessionId:string,messages:any[],prompt:string,opts:{mode?:string;customAgent?:any;autonomous?:boolean;skill?:string;images?:ChatImageAttachment[];documents?:ChatDocumentAttachment[];signal?:AbortSignal;onText?:(s:string)=>void;onReasoning?:(s:string)=>void;onTool?:(n:string,a:any,callId?:string)=>void;onToolResult?:(n:string,o:string,m?:any)=>void;onQuestion?:(questions:any[],signal?:AbortSignal)=>Promise<string[][]|import('../tools/types.js').QuestionResponse>;onStatus?:(s:string)=>void;allowedTools?:string[]}={}){
+    async runPrompt(sessionId:string,messages:any[],prompt:string,opts:{mode?:string;customAgent?:any;autonomous?:boolean;orchestration?:OrchestrationKind;goal?:{action:'start'|'resume';maxRounds?:number};skill?:string;images?:ChatImageAttachment[];documents?:ChatDocumentAttachment[];signal?:AbortSignal;onText?:(s:string)=>void;onReasoning?:(s:string)=>void;onTool?:(n:string,a:any,callId?:string)=>void;onToolResult?:(n:string,o:string,m?:any)=>void;onQuestion?:(questions:any[],signal?:AbortSignal)=>Promise<string[][]|import('../tools/types.js').QuestionResponse>;onStatus?:(s:string)=>void;allowedTools?:string[]}={}){
       // Register ownership before any asynchronous context retrieval. Shutdown
       // must be able to abort every accepted run, not only runs that have
       // reached Agent.run() already.
@@ -254,36 +260,76 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
       emitLive('runtime.activity.changed',{state:'preparing',phase:'context',message:'Preparing workspace context',activityLabel:'Preparing workspace context'})
       opts.onStatus?.('Preparing workspace context')
       try {
+        const expandedOrchestration = opts.orchestration ? buildOrchestrationCommand(opts.orchestration, prompt) : undefined
+        const effectivePrompt = expandedOrchestration ? expandedOrchestration.prompt : prompt
+        const effectiveAutonomous = opts.goal ? false : (expandedOrchestration ? expandedOrchestration.autonomous : opts.autonomous)
         const explicitSkillInvocation = opts.skill
           ? await loadSkill(cwd, opts.skill, { requireUserInvocable: true })
           : undefined
         const explicitSkill = explicitSkillInvocation
-          ? { id: explicitSkillInvocation.descriptor.id, content: await renderSkillInvocationContent(explicitSkillInvocation, prompt), sha256: explicitSkillInvocation.sha256 }
+          ? { id: explicitSkillInvocation.descriptor.id, content: await renderSkillInvocationContent(explicitSkillInvocation, effectivePrompt), sha256: explicitSkillInvocation.sha256 }
           : undefined
         if (explicitSkillInvocation) {
           await store.append(sessionId, { type: 'skill.load', ts: Date.now(), data: { action: 'load', id: explicitSkillInvocation.descriptor.id, source: 'slash', sha256: explicitSkillInvocation.sha256 } } as any)
         }
-        const mode=opts.autonomous && !opts.customAgent ? 'build' : (opts.mode||agentMode)
+        const mode = opts.goal
+          ? 'build'
+          : expandedOrchestration
+            ? expandedOrchestration.mode
+            : (effectiveAutonomous && !opts.customAgent ? 'build' : (opts.mode||agentMode))
         const custom=opts.customAgent
         const explicitProvider=custom?.model ? requireProviderTarget(cfg,custom.model,`custom agent ${String(custom.name||'').trim()||'(unnamed)'}`) : undefined
-        const enforcedAutonomous=Boolean(opts.autonomous)&&Boolean(registry.get('todo'))&&Boolean(registry.get('verify_project'))
+        const enforcedAutonomous=Boolean(effectiveAutonomous)&&Boolean(registry.get('todo'))&&Boolean(registry.get('verify_project'))
         const role=enforcedAutonomous?'planning':mode==='plan'?'planning':mode==='build'?'building':mode
-        const selectedProvider=routeAuthority.createExecution({role,userText:prompt,turnNumber:messages.length+1,hasNonTextContent:Boolean(opts.images?.length||opts.documents?.length),hasImageContent:Boolean(opts.images?.length),hasDocumentContent:Boolean(opts.documents?.length),explicitProvider})
-        const repoBudget=repositoryBudgetFor(selectedProvider,cfg,role,repositoryMap.files.length,prompt,messages.length+1)
+        const selectedProvider=routeAuthority.createExecution({role,userText:effectivePrompt,turnNumber:messages.length+1,hasNonTextContent:Boolean(opts.images?.length||opts.documents?.length),hasImageContent:Boolean(opts.images?.length),hasDocumentContent:Boolean(opts.documents?.length),explicitProvider})
+        const repoBudget=repositoryBudgetFor(selectedProvider,cfg,role,repositoryMap.files.length,effectivePrompt,messages.length+1)
         const repositoryOverview=formatRepositoryMap(repositoryMap,repoBudget.mapPaths,repoBudget.mapTokens)
         const retrievalCheckpoint=await store.latestContextCheckpoint(sessionId)
         const retrievalSessionEvidence=retrievalSessionEvidenceFromMachineState(retrievalCheckpoint?.machineState)
-        const retrieved=await retrieveContext(repositoryMap,prompt,{maxFiles:repoBudget.retrievalFiles,maxBytes:repoBudget.retrievalBytes,maxTokens:repoBudget.retrievalTokens,maxFileBytes:repoBudget.retrievalFileBytes,lspEvidence:lspRuntime.documents?.retrievalEvidence(),sessionEvidence:retrievalSessionEvidence})
+        const retrieved=await retrieveContext(repositoryMap,effectivePrompt,{maxFiles:repoBudget.retrievalFiles,maxBytes:repoBudget.retrievalBytes,maxTokens:repoBudget.retrievalTokens,maxFileBytes:repoBudget.retrievalFileBytes,lspEvidence:lspRuntime.documents?.retrievalEvidence(),sessionEvidence:retrievalSessionEvidence})
         if(controller.signal.aborted) throw controller.signal.reason || new Error('Prompt interrupted')
-        if(opts.autonomous){
+        if(effectiveAutonomous || opts.goal){
           try {
-            await store.checkpoint(sessionId,messages,{label:'auto-start',agent:mode,provider:selectedProvider.id,model:selectedProvider.model})
+            await store.checkpoint(sessionId,messages,{label:opts.goal?'goal-start':'auto-start',agent:mode,provider:selectedProvider.id,model:selectedProvider.model})
           } catch(cpError) {
-            onStatus(`auto-start checkpoint skipped: ${cpError instanceof Error?cpError.message:String(cpError)}`)
+            onStatus(`${opts.goal?'goal-start':'auto-start'} checkpoint skipped: ${cpError instanceof Error?cpError.message:String(cpError)}`)
           }
         }
         const agent=new Agent(selectedProvider,registry,store,cfg.maxToolRounds,cfg.maxContextTokens||0,cfg.retryMax||4,onStatus,skills,{threshold:cfg.compactionThreshold,reserveTokens:cfg.contextReserveTokens,recentTokens:cfg.contextRecentTokens},hookManager,{maxLines:cfg.toolOutputMaxLines,maxBytes:cfg.toolOutputMaxBytes,retentionDays:cfg.toolOutputRetentionDays},cfg.postEditVerification,tasks)
-        const result = await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:opts.autonomous,mode,customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
+        let result: string
+        if(opts.goal){
+          const goalResult = await goalController.run({
+            sessionId,
+            action: opts.goal.action,
+            objective: opts.goal.action === 'start' ? prompt : undefined,
+            maxRounds: opts.goal.maxRounds,
+            messages,
+            signal: controller.signal,
+            provider: selectedProvider,
+            runTurn: async (turnPrompt) => {
+              return await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt:turnPrompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:false,mode:'build',customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
+            },
+            listBackgroundTasks: async (sid) => {
+              const active = await tasks.childTasks(sid, undefined, { includePreviousTurns: true, limit: 20 })
+              return active
+                .filter(task => task.status === 'queued' || task.status === 'running')
+                .map(task => `${task.id} (${task.kind}: ${task.status})`)
+            },
+            compactMessages: async () => {
+              const compacted = await runtime.compactSession(sessionId)
+              if (compacted.removed && Array.isArray(compacted.messages)) {
+                messages.splice(0, messages.length, ...compacted.messages)
+                return true
+              }
+              return false
+            },
+            onStatus,
+            onText,
+          })
+          result = goalResult.text
+        } else {
+          result = await agent.run({sessionId,messages,cwd,instructions,repositoryContext:`${repositoryOverview}\n\n${retrieved}`,skillsContext:'(automatic skill discovery is performed by the agent)',prompt:effectivePrompt,lspDocuments:lspRuntime.documents,onText,onReasoning,onTool,onToolResult,onQuestion:opts.onQuestion,images:opts.images,documents:opts.documents,autonomous:effectiveAutonomous,mode,customAgent:opts.customAgent,explicitSkill,signal:controller.signal,allowedTools:opts.allowedTools ?? explicitSkillInvocation?.descriptor.allowedTools} as any)
+        }
         void (async()=>{
           if(!(await telegramCompanion.isOwnerPaired())) return
           const prefs=await notificationOutbox.getPreferences()
@@ -389,9 +435,11 @@ export async function createRuntime(cwd:string, daemonInfo?:()=>DaemonOwnerPubli
         if(!next) break
         try{
           const loaded=await store.load(sessionId)
+          const validOrchestrations = new Set(['swarm', 'teamwork', 'review', 'init'])
           await runtime.runPrompt(sessionId,loaded.messages,next.content,{
             mode:typeof next.metadata?.mode==='string'?next.metadata.mode:agentMode,
             autonomous:Boolean(next.metadata?.autonomous),
+            orchestration:typeof next.metadata?.orchestration==='string'&&validOrchestrations.has(next.metadata.orchestration)?next.metadata.orchestration as OrchestrationKind:undefined,
             customAgent:typeof next.metadata?.agent==='string'?customAgents.find((item:any)=>item.name===next.metadata!.agent):undefined,
             skill:typeof next.metadata?.skill==='string'?next.metadata.skill:undefined,
             onQuestion:async(questions:QuestionPrompt[],signal?:AbortSignal):Promise<QuestionResponse>=>{

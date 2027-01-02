@@ -39,6 +39,8 @@ export type ApiQuestionAsked = (request: Awaited<ReturnType<ReturnType<typeof cr
 export type ApiPromptOptions = {
   mode?: string
   autonomous?: boolean
+  orchestration?: import('../agent/orchestration.js').OrchestrationKind
+  goal?: { action: 'start' | 'resume'; maxRounds?: number }
   agent?: string
   skill?: string
   images?: ChatImageAttachment[]
@@ -417,10 +419,12 @@ export function createApi(runtime: Runtime) {
     const execution = await runtime.ledger.execute(validated, async () => {
       switch (validated.kind) {
         case 'session.queue': {
+          const validOrchestrations = new Set(['swarm', 'teamwork', 'review', 'init'])
           const metadata = {
             ...(typeof payload.mode === 'string' ? { mode: payload.mode } : {}),
             ...(typeof payload.agent === 'string' ? { agent: payload.agent } : {}),
             ...(typeof payload.autonomous === 'boolean' ? { autonomous: payload.autonomous } : {}),
+            ...(typeof payload.orchestration === 'string' && validOrchestrations.has(payload.orchestration) ? { orchestration: payload.orchestration } : {}),
             ...(typeof payload.skill === 'string' ? { skill: payload.skill } : {}),
           }
           const result = await runtime.queue.enqueue(validated.sessionId, String(payload.prompt ?? ''), {
@@ -857,6 +861,8 @@ export function createApi(runtime: Runtime) {
       const result = await runtime.runPrompt(id, x.messages, prompt, {
         mode: options.mode,
         autonomous: options.autonomous,
+        orchestration: options.orchestration,
+        goal: options.goal,
         customAgent: typeof options.agent === 'string' ? runtime.customAgents.find((item: any) => item.name === options.agent) : undefined,
         skill: typeof options.skill === 'string' ? options.skill : undefined,
         images: options.images,
@@ -870,6 +876,18 @@ export function createApi(runtime: Runtime) {
         onQuestion: (questions: unknown[], signal?: AbortSignal) => waitForQuestion(id, questions, signal, options.onQuestionAsked),
       })
       return { sessionId: id, text: result }
+    },
+    goal: async (id: string) => {
+      await assertSessionScope(id)
+      return { goal: (await runtime.getGoal?.(id)) ?? null }
+    },
+    pauseGoal: async (id: string, reason?: string) => {
+      await assertSessionScope(id)
+      return { goal: await runtime.pauseGoal(id, reason) }
+    },
+    clearGoal: async (id: string) => {
+      await assertSessionScope(id)
+      return await runtime.clearGoal(id)
     },
     findQuestion,
     executeCommand,

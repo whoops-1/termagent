@@ -155,6 +155,7 @@ The main execution limits are opt-in or deliberately more tolerant defaults:
 | `TERMAGENT_WORKFLOW_EMPTY_ROUNDS` | `3` | Maximum consecutive text-only autonomous rounds without tool calls before blocking; accepted range 1–20. |
 | `TERMAGENT_WORKFLOW_REPEAT_TOOL_CALLS` | `32` | Autonomous workflow exact-call protection; accepted range 2–64. |
 | `TERMAGENT_VERIFY_MAX_ITERATIONS` | `3` | Maximum failed verification attempts before autonomous workflow blocks; accepted range 1–20. |
+| `TERMAGENT_GOAL_MAX_ROUNDS` | `50` | Maximum `/goal` continuation rounds before pausing automatically; accepted range 1–100. |
 
 Set an optional limit only when a particular environment or agent needs bounded execution. A round/step cap causes a text-only finalization request when reached; the normal default does not inject that ceiling. Semantic and exact-call protection remains active to catch clearly repetitive behavior, but read-only or write-only activity by itself is not treated as proof of a loop.
 
