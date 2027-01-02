@@ -1,0 +1,4364 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TermAgent Web View — Mobile-First Redesign Prototype</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101110'/%3E%3Crect x='2' y='2' width='28' height='28' rx='5' fill='none' stroke='%23cf9448' stroke-width='2'/%3E%3Ctext x='16' y='21' text-anchor='middle' fill='%23cf9448' font-family='monospace' font-size='14' font-weight='700'%3E%3E_%3C/text%3E%3C/svg%3E">
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+    /* Strict 4px spacing scale */
+    --s-1: 4px;
+    --s-2: 8px;
+    --s-3: 12px;
+    --s-4: 16px;
+    --s-5: 20px;
+    --s-6: 24px;
+    --s-8: 32px;
+
+    /* Nested radii */
+    --r-xs: 4px;
+    --r-sm: 6px;
+    --r-md: 10px;
+    --r-lg: 14px;
+
+    /* Motion */
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --t-fast: 120ms;
+    --t-med: 180ms;
+
+    /* Prototype wrapper chrome height */
+    --proto-h: 40px;
+  }
+
+  /* Tactile Matte Graphite (Dark default) */
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #101110;
+    --bg-panel: #151615;
+    --bg-surface: #1b1c1b;
+    --bg-raised: #222422;
+    --bg-hover: #282a28;
+    --bg-user: #222420;
+    --bg-scrim: rgba(8, 9, 8, 0.68);
+    --line: rgba(240, 238, 231, 0.08);
+    --line-strong: rgba(240, 238, 231, 0.15);
+    --ink: #eae8e1;
+    --ink-2: #a9a79f;
+    --ink-3: #838178;
+    --accent: #cf9448;
+    --accent-ink: #14110b;
+    --accent-soft: rgba(207, 148, 72, 0.13);
+    --accent-line: rgba(207, 148, 72, 0.34);
+    --ok: #5db07a;
+    --ok-soft: rgba(93, 176, 122, 0.11);
+    --err: #db7167;
+    --err-soft: rgba(219, 113, 103, 0.11);
+    --warn: #d4a44d;
+    --warn-soft: rgba(212, 164, 77, 0.12);
+    --shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.52);
+  }
+
+  /* Warm Cotton Paper (Light) */
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f2ed;
+    --bg-panel: #ece9e2;
+    --bg-surface: #ffffff;
+    --bg-raised: #f0eee8;
+    --bg-hover: #e5e2da;
+    --bg-user: #e7e3d9;
+    --bg-scrim: rgba(24, 24, 21, 0.34);
+    --line: rgba(24, 24, 21, 0.09);
+    --line-strong: rgba(24, 24, 21, 0.16);
+    --ink: #181815;
+    --ink-2: #525049;
+    --ink-3: #6c6a62;
+    --accent: #9a6118;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(154, 97, 24, 0.10);
+    --accent-line: rgba(154, 97, 24, 0.28);
+    --ok: #267346;
+    --ok-soft: rgba(38, 115, 70, 0.09);
+    --err: #b13a32;
+    --err-soft: rgba(177, 58, 50, 0.09);
+    --warn: #8f6211;
+    --warn-soft: rgba(143, 98, 17, 0.10);
+    --shadow-pop: 0 16px 40px rgba(24, 24, 21, 0.14);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--ink);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 3px; }
+  button, input, textarea, select {
+    font: inherit;
+    color: inherit;
+  }
+  button {
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: 0.44; cursor: not-allowed; }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .tnum { font-variant-numeric: tabular-nums; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0;
+  }
+
+  /* Icon baseline */
+  .ic {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    display: inline-block;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .ic-sm { width: 14px; height: 14px; }
+  .ic-lg { width: 18px; height: 18px; }
+  .ic-box {
+    width: 20px;
+    height: 20px;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+  }
+
+  /* Subtle prototype reviewer toolbar (outside app shell) */
+  .proto-bar {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: var(--proto-h);
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+    padding: 0 var(--s-3);
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .proto-bar::-webkit-scrollbar { display: none; }
+  .proto-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ink-2);
+    font-weight: 500;
+    white-space: nowrap;
+    flex: none;
+  }
+  .proto-brand-dot {
+    width: 7px; height: 7px; border-radius: 2px; background: var(--accent);
+  }
+  @media (max-width: 639px) {
+    .proto-brand span:last-child { display: none; }
+    .proto-bar { padding: 0 8px; gap: 6px; }
+    .proto-btn { padding: 0 6px; font-size: 11px; }
+  }
+  .proto-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    flex: none;
+  }
+  .proto-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 4px;
+    color: var(--ink-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .proto-btn:hover { color: var(--ink); background: var(--bg-hover); }
+  .proto-btn[aria-pressed="true"] {
+    background: var(--bg-raised);
+    color: var(--ink);
+  }
+  .proto-right {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s-2);
+    flex: none;
+  }
+  .proto-frame-toggle { display: none; }
+  @media (min-width: 900px) {
+    .proto-frame-toggle { display: inline-flex; }
+  }
+
+  /* Viewport container (lets desktop reviewers toggle a 390px phone frame) */
+  .stage {
+    position: fixed;
+    top: var(--proto-h); left: 0; right: 0; bottom: 0;
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+    background: var(--bg);
+    overflow: hidden;
+  }
+  .stage.is-phone {
+    padding: var(--s-4);
+    background: var(--bg-panel);
+  }
+  .stage.is-phone .shell {
+    width: 390px;
+    max-width: 100%;
+    height: 100%;
+    max-height: 844px;
+    align-self: center;
+    border: 1px solid var(--line-strong);
+    border-radius: 20px;
+    overflow: hidden;
+    box-shadow: var(--shadow-pop);
+  }
+
+  /* Main application shell — Mobile-first single column */
+  .shell {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    background: var(--bg);
+    overflow: hidden;
+  }
+
+  /* Left rail (drawer on mobile, persistent column on desktop) */
+  .rail {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: min(304px, 86vw);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-panel);
+    border-right: 1px solid var(--line);
+    transform: translateX(-102%);
+    visibility: hidden;
+    transition: transform var(--t-med) var(--ease), visibility 0s linear var(--t-med);
+  }
+  .rail.is-open { transform: translateX(0); visibility: visible; transition: transform var(--t-med) var(--ease), visibility 0s linear 0s; }
+
+  .rail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+    height: 52px;
+    padding: 0 var(--s-3) 0 var(--s-4);
+    border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+  .wordmark {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+  .wordmark-mark {
+    width: 18px; height: 18px; border-radius: 4px;
+    border: 1.5px solid var(--accent);
+    display: inline-grid; place-items: center;
+    color: var(--accent);
+    font: 600 11px/1 var(--font-mono);
+  }
+  .rail-new {
+    margin: var(--s-3) var(--s-3) var(--s-2);
+    height: 36px;
+    padding: 0 var(--s-3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg-surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s-2);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .rail-new:hover { background: var(--bg-hover); }
+  .rail-search {
+    margin: 0 var(--s-3) var(--s-2);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    color: var(--ink-3);
+  }
+  .rail-search input {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    outline: 0;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .rail-search input::placeholder { color: var(--ink-3); }
+  .rail-scroll {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: var(--s-1) var(--s-2) var(--s-3);
+    scrollbar-width: thin;
+  }
+  .rail-label {
+    padding: var(--s-2) var(--s-2) var(--s-1);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+  .session-item {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
+    color: var(--ink-2);
+  }
+  .session-item:hover { background: var(--bg-hover); color: var(--ink); }
+  .session-item[aria-current="true"] {
+    background: var(--bg-raised);
+    color: var(--ink);
+  }
+  .session-item-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .session-item-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .session-item-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-left: 14px;
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .state-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--ink-3);
+  }
+  .state-dot[data-s="running"] { background: var(--accent); }
+  .state-dot[data-s="waiting"] { background: var(--warn); }
+  .state-dot[data-s="done"] { background: var(--ok); }
+  .state-dot[data-s="error"] { background: var(--err); }
+
+  .rail-foot {
+    border-top: 1px solid var(--line);
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: none;
+  }
+  .rail-foot-label {
+    padding: 0 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+  .rail-foot-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px;
+  }
+  .rail-nav-btn {
+    height: 32px;
+    padding: 0 8px;
+    border-radius: var(--r-sm);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-2);
+    text-align: left;
+    min-width: 0;
+  }
+  .rail-nav-btn > span:first-of-type {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rail-nav-btn:hover { background: var(--bg-hover); color: var(--ink); }
+  .rail-nav-btn .pill-num {
+    margin-left: auto;
+    font: 400 11px/1 var(--font-mono);
+    color: var(--ink-3);
+  }
+
+  /* Main center workspace */
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    background: var(--bg);
+  }
+
+  /* Minimal single-row header */
+  .topbar {
+    flex: none;
+    height: 52px;
+    padding: 0 var(--s-2) 0 var(--s-2);
+    display: flex;
+    align-items: center;
+    gap: var(--s-2);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-panel);
+  }
+  .icon-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: var(--r-sm);
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-2);
+    flex: none;
+    position: relative;
+  }
+  .icon-btn:hover { background: var(--bg-hover); color: var(--ink); }
+  .icon-btn[aria-expanded="true"] { background: var(--bg-raised); color: var(--ink); }
+  .icon-btn-badge {
+    position: absolute;
+    top: 7px; right: 7px;
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .topbar-title-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .topbar-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.25;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-sub {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    line-height: 1.2;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-sub .sep { opacity: 0.45; }
+  .topbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+
+  /* Persistent compact Run & Plan progress strip (Antigravity/Cline/Kilo synthesis) */
+  .runstrip {
+    flex: none;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-panel);
+  }
+  .runstrip-head {
+    width: 100%;
+    min-height: 40px;
+    padding: 6px var(--s-3);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+  }
+  .runstrip-head:hover { background: var(--bg-hover); }
+  .runstrip-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 1.6px solid var(--line-strong);
+    border-top-color: var(--accent);
+    flex: none;
+    animation: ta-spin 0.9s linear infinite;
+  }
+  .runstrip[data-state="waiting"] .runstrip-spinner {
+    animation: none; border-color: var(--warn); background: var(--warn-soft);
+  }
+  .runstrip[data-state="done"] .runstrip-spinner {
+    animation: none; border-color: var(--ok); background: var(--ok-soft);
+  }
+  .runstrip[data-state="idle"] .runstrip-spinner {
+    animation: none; border-color: var(--line-strong);
+  }
+  @keyframes ta-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .runstrip-spinner { animation: none; border-top-color: var(--accent); }
+    * { transition-duration: 0.01ms !important; }
+  }
+  .runstrip-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 2px 0;
+  }
+  .runstrip-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .runstrip-count {
+    font: 500 11.5px/1 var(--font-mono);
+    color: var(--ink-2);
+    flex: none;
+  }
+  .runstrip-step {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .runstrip-timer {
+    font: 400 11.5px/1 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+  .seg-bar {
+    display: flex;
+    gap: 3px;
+    width: 100%;
+    height: 2px;
+  }
+  .seg-bar span {
+    flex: 1 1 0;
+    border-radius: 1px;
+    background: var(--line-strong);
+  }
+  .seg-bar span[data-s="done"] { background: var(--ok); }
+  .seg-bar span[data-s="in_progress"] { background: var(--accent); }
+  .seg-bar span[data-s="waiting"] { background: var(--warn); }
+  .runstrip-stop {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink);
+    background: var(--bg-surface);
+    flex: none;
+  }
+  .runstrip-stop:hover { border-color: var(--err); color: var(--err); background: var(--err-soft); }
+  .runstrip-drawer {
+    display: none;
+    padding: 4px var(--s-3) var(--s-3);
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .runstrip.is-expanded .runstrip-drawer { display: block; }
+  .plan-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .plan-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 6px 4px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+  .plan-item[data-s="in_progress"] { color: var(--ink); font-weight: 500; }
+  .plan-item[data-s="done"] { color: var(--ink-3); }
+  .plan-item-mark {
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    border-radius: 50%;
+    border: 1.4px solid var(--line-strong);
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    color: var(--ok);
+  }
+  .plan-item[data-s="done"] .plan-item-mark { border-color: var(--ok); background: var(--ok-soft); }
+  .plan-item[data-s="in_progress"] .plan-item-mark { border-color: var(--accent); background: var(--accent-soft); }
+  .plan-item[data-s="waiting"] .plan-item-mark { border-color: var(--warn); background: var(--warn-soft); }
+  .plan-item-note {
+    margin-left: auto;
+    font: 400 11px/1.3 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+
+  /* Scrollable transcript */
+  .transcript-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .transcript {
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: var(--s-4) var(--s-4) 56px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-4);
+    animation: ta-fade 160ms var(--ease);
+  }
+  @keyframes ta-fade {
+    from { opacity: 0.4; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Turn blocks */
+  .msg-user {
+    align-self: flex-end;
+    max-width: min(86%, 540px);
+    padding: 10px 14px;
+    border-radius: var(--r-md) var(--r-md) var(--r-xs) var(--r-md);
+    background: var(--bg-user);
+    border: 1px solid var(--line);
+    color: var(--ink);
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+  .msg-user-meta {
+    margin-top: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+  .msg-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: var(--r-xs);
+    background: var(--bg-surface);
+    border: 1px solid var(--line);
+    font: 400 11px/1.2 var(--font-mono);
+    color: var(--ink-2);
+  }
+
+  /* Assistant prose block */
+  .prose {
+    max-width: 68ch;
+    font-size: 14px;
+    line-height: 1.62;
+    color: var(--ink);
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+  }
+  .prose p { margin: 0; }
+  .prose code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    padding: 1px 5px;
+    border-radius: var(--r-xs);
+    background: var(--bg-raised);
+    border: 1px solid var(--line);
+    color: var(--ink);
+  }
+  .prose ul {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .prose-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-bottom: -2px;
+  }
+  .prose-agent {
+    font-weight: 500;
+    color: var(--ink-2);
+  }
+
+  /* 1. Hairline reasoning trace (no heavy box!) */
+  .trace {
+    display: flex;
+    flex-direction: column;
+  }
+  .trace > summary {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    cursor: pointer;
+    color: var(--ink-3);
+    font-size: 12.5px;
+    user-select: none;
+    border-radius: var(--r-sm);
+    padding: 2px 4px 2px 0;
+    width: fit-content;
+    max-width: 100%;
+  }
+  .trace > summary::-webkit-details-marker { display: none; }
+  .trace > summary:hover { color: var(--ink-2); }
+  .trace-label { color: var(--ink-2); font-weight: 500; }
+  .trace-meta { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-3); }
+  .trace-chev {
+    transition: transform var(--t-fast) var(--ease);
+    color: var(--ink-3);
+  }
+  .trace[open] .trace-chev { transform: rotate(90deg); }
+  .trace-body {
+    margin: 4px 0 2px 7px;
+    padding: 2px 0 2px 14px;
+    border-left: 1.5px solid var(--line-strong);
+    max-width: 64ch;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-2);
+  }
+
+  /* 2. Grouped exploration cluster (Antigravity / Cline style) */
+  .cluster {
+    border-left: 1.5px solid var(--line);
+    margin-left: 7px;
+    padding-left: 12px;
+  }
+  .cluster > summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 30px;
+    cursor: pointer;
+    color: var(--ink-2);
+    font-size: 12.5px;
+    padding: 2px 0;
+  }
+  .cluster > summary::-webkit-details-marker { display: none; }
+  .cluster > summary:hover { color: var(--ink); }
+  .cluster-summary-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cluster-summary-text strong { font-weight: 500; color: var(--ink); }
+  .cluster-time {
+    margin-left: auto;
+    font: 400 11.5px/1 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+  .cluster[open] .trace-chev { transform: rotate(90deg); }
+  .cluster-rows {
+    margin-top: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .tool-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    padding: 3px 8px;
+    border-radius: var(--r-sm);
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .tool-line:hover { background: var(--bg-surface); }
+  .tool-verb { color: var(--ink-3); width: 46px; flex: none; font-size: 11.5px; }
+  .tool-arg {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tool-stat {
+    flex: none;
+    font: 400 11px/1 var(--font-mono);
+    color: var(--ink-3);
+  }
+
+  /* 3. Distinct action cards: File Edit / Diff, Shell, Subagents, Notify */
+  .card {
+    flex: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 38px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    min-width: 0;
+  }
+  .card-head-btn {
+    width: 100%;
+    text-align: left;
+  }
+  .card-head-btn:hover { background: var(--bg-raised); }
+  .card-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-title-sans {
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+  }
+  .diff-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font: 500 11.5px/1 var(--font-mono);
+    flex: none;
+  }
+  .diff-stat .add { color: var(--ok); }
+  .diff-stat .del { color: var(--err); }
+  .status-text {
+    font: 500 11.5px/1 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+  .status-text[data-t="ok"] { color: var(--ok); }
+  .status-text[data-t="err"] { color: var(--err); }
+  .status-text[data-t="run"] { color: var(--accent); }
+  .status-text[data-t="warn"] { color: var(--warn); }
+
+  /* Inline diff view */
+  .diff-body {
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+    overflow-x: auto;
+    font: 11.5px/1.6 var(--font-mono);
+    padding: 4px 0;
+  }
+  .dline {
+    display: grid;
+    grid-template-columns: 36px 14px minmax(0, 1fr);
+    padding: 0 16px 0 0;
+    white-space: pre;
+    min-width: max-content;
+    width: 100%;
+  }
+  .inspector .diff-body { font-size: 11px; }
+  .inspector .split-only-desk { display: none !important; }
+  .inspector .card-foot { flex-wrap: wrap; justify-content: flex-end; }
+  .inspector .card-foot > .mono { margin-right: auto; font-size: 11px; }
+  .dline-ln {
+    text-align: right;
+    padding-right: 10px;
+    color: var(--ink-3);
+    user-select: none;
+  }
+  .dline-sg { color: var(--ink-3); user-select: none; }
+  .dline.is-add { background: var(--ok-soft); color: var(--ok); }
+  .dline.is-add .dline-sg { color: var(--ok); }
+  .dline.is-del { background: var(--err-soft); color: var(--err); }
+  .dline.is-del .dline-sg { color: var(--err); }
+  .dline.is-hunk { color: var(--ink-3); background: var(--bg-panel); }
+  .card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px 6px 12px;
+    border-top: 1px solid var(--line);
+    background: var(--bg-panel);
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+  .card-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--line-strong);
+    background: var(--bg-surface);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-hover); }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+  }
+  .btn-primary:hover:not(:disabled) { opacity: 0.92; background: var(--accent); }
+  .btn-danger {
+    color: var(--err);
+    border-color: var(--line-strong);
+  }
+  .btn-danger:hover:not(:disabled) { background: var(--err-soft); border-color: var(--err); }
+  .btn-ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-2);
+  }
+  .btn-ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--ink); }
+  .btn-sm { height: 26px; padding: 0 8px; font-size: 11.5px; }
+
+  /* Shell command card */
+  .term-out {
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+    padding: 10px 12px;
+    margin: 0;
+    font: 11.5px/1.55 var(--font-mono);
+    color: var(--ink-2);
+    overflow-x: auto;
+    max-height: 180px;
+    white-space: pre;
+  }
+
+  /* Inline Subagent orchestration tree */
+  .agent-lane {
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+  }
+  .agent-row {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+  }
+  .agent-row + .agent-row { border-top: 1px solid var(--line); }
+  .agent-row:hover { background: var(--bg-raised); }
+  .agent-row-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .agent-row-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .agent-role {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .agent-scope {
+    font: 400 11.5px/1 var(--font-mono);
+    color: var(--ink-3);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .agent-step {
+    font-size: 12px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .agent-row-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    flex: none;
+  }
+
+  /* Approval / Question high-trust dock */
+  .gate {
+    border: 1px solid var(--accent-line);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .gate[data-kind="question"] {
+    border-color: var(--line-strong);
+  }
+  .gate-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .gate-head .ic { color: var(--accent); }
+  .gate-cmd {
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    font: 12px/1.5 var(--font-mono);
+    color: var(--ink);
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .gate-note {
+    font-size: 12px;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+  .gate-actions {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .gate-actions .btn { height: 36px; justify-content: center; }
+  @media (min-width: 520px) {
+    .gate-actions { grid-template-columns: auto auto 1fr; }
+    .gate-actions .btn-reject { justify-self: end; }
+  }
+  .stage.is-phone .gate-actions { grid-template-columns: 1fr; }
+  .stage.is-phone .gate-actions .btn-reject { justify-self: stretch; }
+
+  .q-options {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .q-opt {
+    width: 100%;
+    text-align: left;
+    padding: 9px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .q-opt:hover { background: var(--bg-raised); border-color: var(--accent-line); }
+  .q-opt[aria-checked="true"] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .q-opt strong { font-size: 13px; font-weight: 500; color: var(--ink); }
+  .q-opt span { font-size: 12px; color: var(--ink-2); }
+
+  /* Telegram delivery row */
+  .notify-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+    font-size: 12.5px;
+    color: var(--ink-2);
+  }
+  .notify-row strong { font-weight: 500; color: var(--ink); }
+  .notify-meta {
+    margin-left: auto;
+    font: 400 11.5px/1 var(--font-mono);
+    color: var(--ok);
+    flex: none;
+  }
+
+  /* Empty / Idle screen */
+  .idle-wrap {
+    margin: auto 0;
+    padding: var(--s-6) 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-4);
+    max-width: 520px;
+  }
+  .idle-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .idle-sub {
+    margin: -8px 0 0;
+    font-size: 13.5px;
+    color: var(--ink-2);
+  }
+  .idle-actions {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    overflow: hidden;
+    background: var(--bg-surface);
+  }
+  .idle-action {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 12px;
+    font-size: 13px;
+    color: var(--ink);
+  }
+  .idle-action + .idle-action { border-top: 1px solid var(--line); }
+  .idle-action:hover { background: var(--bg-raised); }
+  .idle-action span:last-child { margin-left: auto; font: 400 11px/1 var(--font-mono); color: var(--ink-3); }
+
+  /* Bottom thumb-zone composer */
+  .composer-dock {
+    position: relative;
+    flex: none;
+    padding: 8px var(--s-3) calc(10px + env(safe-area-inset-bottom, 0px));
+    background: var(--bg);
+    border-top: 1px solid var(--line);
+  }
+  .composer-inner {
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  /* Floating popover above composer (/ slash commands & @ files) */
+  .palette {
+    display: none;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-pop);
+    overflow: hidden;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .palette.is-open { display: block; }
+  .palette-row {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .palette-row + .palette-row { border-top: 1px solid var(--line); }
+  .palette-row:hover { background: var(--bg-raised); }
+  .palette-key {
+    font-family: var(--font-mono);
+    font-weight: 500;
+    color: var(--accent);
+    flex: none;
+  }
+  .palette-desc {
+    color: var(--ink-3);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Queue / Steer strip */
+  .queue-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--bg-panel);
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .queue-bar-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--ink);
+  }
+  .queue-bar-tag {
+    font: 500 11px/1 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+
+  .composer {
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-lg);
+    background: var(--bg-surface);
+    padding: 8px 8px 6px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color var(--t-fast) var(--ease);
+  }
+  .composer:focus-within { border-color: var(--accent-line); }
+  .composer textarea {
+    width: 100%;
+    min-height: 24px;
+    max-height: 128px;
+    border: 0;
+    background: transparent;
+    outline: 0;
+    resize: none;
+    font-size: 14px;
+    line-height: 1.45;
+    color: var(--ink);
+    padding: 2px 0;
+  }
+  .composer textarea::placeholder { color: var(--ink-3); }
+  .composer-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .composer-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .composer-left::-webkit-scrollbar { display: none; }
+  .chip {
+    height: 30px;
+    padding: 0 9px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--line);
+    background: var(--bg-panel);
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    flex: none;
+  }
+  .chip:hover { color: var(--ink); border-color: var(--line-strong); background: var(--bg-raised); }
+  .chip-model { max-width: 210px; }
+  .chip-model span { overflow: hidden; text-overflow: ellipsis; }
+  .ctx-meter {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 4px;
+    font: 400 11px/1 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+  @media (max-width: 479px) {
+    .chip-model { max-width: 122px; }
+    .ctx-track { display: none; }
+    .ctx-meter { padding: 0 2px 0 4px; }
+  }
+  .stage.is-phone .chip-model { max-width: 122px; }
+  .stage.is-phone .ctx-track { display: none; }
+  .stage.is-phone .ctx-meter { padding: 0 2px 0 4px; }
+  .ctx-track {
+    width: 28px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--line-strong);
+    overflow: hidden;
+  }
+  .ctx-track i {
+    display: block;
+    height: 100%;
+    width: 42%;
+    background: var(--accent);
+  }
+  .send-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--r-sm);
+    background: var(--accent);
+    color: var(--accent-ink);
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+  }
+  .send-btn:hover:not(:disabled) { opacity: 0.9; }
+  .send-btn[data-mode="stop"] {
+    background: var(--bg-raised);
+    color: var(--ink);
+    border: 1px solid var(--line-strong);
+  }
+  .send-btn[data-mode="stop"]:hover {
+    color: var(--err);
+    border-color: var(--err);
+    background: var(--err-soft);
+  }
+  .composer-hint {
+    display: none;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--ink-3);
+    padding: 0 2px;
+  }
+  @media (min-width: 720px) {
+    .composer-hint { display: flex; }
+  }
+  .stage.is-phone .composer-hint { display: none; }
+  kbd {
+    font: 400 10.5px/1 var(--font-mono);
+    padding: 2px 4px;
+    border-radius: 3px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-panel);
+    color: var(--ink-2);
+  }
+
+  /* Contextual right inspector (bottom sheet on mobile, roomy 360px column on desktop) */
+  .inspector {
+    position: absolute;
+    inset: auto 0 0 0;
+    height: min(78%, 620px);
+    z-index: 65;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--line-strong);
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+    box-shadow: var(--shadow-pop);
+    transform: translateY(104%);
+    visibility: hidden;
+    transition: transform var(--t-med) var(--ease), visibility 0s linear var(--t-med);
+  }
+  .inspector.is-open { transform: translateY(0); visibility: visible; transition: transform var(--t-med) var(--ease), visibility 0s linear 0s; }
+  .sheet-grab {
+    width: 36px; height: 4px; border-radius: 2px;
+    background: var(--line-strong);
+    margin: 8px auto 0;
+    flex: none;
+  }
+  .insp-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px 8px 12px;
+    border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+  .seg-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    flex: 1 1 auto;
+  }
+  .seg-tab {
+    height: 28px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .seg-tab:hover { color: var(--ink); }
+  .seg-tab[aria-selected="true"] {
+    background: var(--bg-raised);
+    color: var(--ink);
+  }
+  .insp-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: var(--s-3) var(--s-4) var(--s-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-3);
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+  }
+  .insp-section {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .insp-title {
+    flex: none;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+  .kv-list {
+    flex: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+  .kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 12px;
+    font-size: 12.5px;
+  }
+  .kv-row + .kv-row { border-top: 1px solid var(--line); }
+  .kv-row span:first-child { color: var(--ink-2); }
+  .kv-row span:last-child { font-family: var(--font-mono); color: var(--ink); font-size: 12px; }
+
+  /* Collapsible diff cards */
+  .diff-card > summary {
+    list-style: none;
+    cursor: pointer;
+  }
+  .diff-card > summary::-webkit-details-marker { display: none; }
+  .diff-card > summary:hover { background: var(--bg-raised); }
+  .diff-card .trace-chev { flex: none; }
+  .diff-card[open] > summary .trace-chev { transform: rotate(90deg); }
+
+  /* Reusable compact sheet inputs, segmented tabs & filter pills */
+  .sheet-tabs {
+    flex: none;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    border: 1px solid var(--line);
+  }
+  .sheet-tabs.is-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sheet-tabs button {
+    height: 28px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .sheet-tabs button:hover { color: var(--ink); }
+  .sheet-tabs button[aria-selected="true"] { background: var(--bg-raised); color: var(--ink); }
+
+  .sheet-search {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .sheet-input {
+    width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 12.5px;
+    outline: 0;
+  }
+  .sheet-input:focus { border-color: var(--accent-line); }
+  .sheet-select {
+    height: 34px;
+    padding: 0 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 12.5px;
+    outline: 0;
+  }
+  .filter-row {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .filter-chip {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--line);
+    background: var(--bg-surface);
+    color: var(--ink-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    flex: none;
+  }
+  .filter-chip:hover { color: var(--ink); border-color: var(--line-strong); }
+  .filter-chip[aria-pressed="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--ink);
+  }
+  .item-card {
+    flex: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .item-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .item-card-head strong {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .item-card p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--ink-2);
+  }
+  .item-card small {
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .item-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+  .file-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .file-row + .file-row { border-top: 1px solid var(--line); }
+  .file-row span:nth-child(2) {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* === 10 Frontend-Only UI Ideas === */
+
+  /* #3 Transcript Filter Chips + #2 Turn Jump Trigger */
+  .filterbar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px var(--s-3);
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .filterbar::-webkit-scrollbar { display: none; }
+  .filterbar[hidden] { display: none; }
+  .fchip {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--r-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .fchip:hover { color: var(--ink); background: var(--bg-surface); }
+  .fchip[aria-pressed="true"] {
+    color: var(--ink);
+    background: var(--bg-raised);
+    border-color: var(--line-strong);
+  }
+  .fchip-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--err); }
+  .filterbar-right {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+
+  /* #2 Turn Jump Popover & Subtle Tick Rail */
+  .turn-wrap { position: relative; flex: none; }
+  .turn-pop {
+    position: absolute;
+    top: 8px;
+    right: var(--s-3);
+    width: min(290px, calc(100vw - 24px));
+    z-index: 70;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-pop);
+    padding: 6px;
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .turn-pop.is-open { display: flex; }
+  .turn-pop-title {
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+  .turn-pop-row {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: var(--r-sm);
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .turn-pop-row:hover { background: var(--bg-raised); color: var(--ink); }
+  .turn-pop-row span:nth-child(2) {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .turn-tick-rail {
+    display: none;
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 12;
+    flex-direction: column;
+    gap: 10px;
+    padding: 8px 4px;
+  }
+  @media (min-width: 1200px) {
+    .stage:not(.is-phone) .turn-tick-rail { display: flex; }
+  }
+  .turn-tick {
+    width: 14px;
+    height: 10px;
+    display: grid;
+    place-items: center;
+    border-radius: 3px;
+  }
+  .turn-tick i {
+    display: block;
+    width: 10px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--line-strong);
+    transition: width var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+  }
+  .turn-tick[data-err="true"] i { background: var(--err); }
+  .turn-tick[data-edit="true"] i { background: var(--accent); }
+  .turn-tick:hover i { width: 14px; background: var(--ink); }
+
+  /* #10 Copy / Quote Micro-Actions on Prose & Cards */
+  .copy-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .micro-btn {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--r-xs);
+    color: var(--ink-3);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .micro-btn:hover { background: var(--bg-surface); color: var(--ink); }
+
+  /* #6 Smart Error Recovery Strip */
+  .card.is-error { border-color: color-mix(in srgb, var(--err) 38%, var(--line)); }
+  .err-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    border-top: 1px solid var(--line);
+    background: var(--err-soft);
+    font-size: 12px;
+    color: var(--err);
+  }
+
+  /* #7 Side-by-Side Split Diff (desktop >= 1024px) */
+  .diff-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+    font: 11px/1.55 var(--font-mono);
+    overflow-x: auto;
+  }
+  .diff-split-col { min-width: 0; }
+  .diff-split-col + .diff-split-col { border-left: 1px solid var(--line); }
+  .dsplit-line {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr);
+    padding: 0 8px 0 0;
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dsplit-line .dline-ln { padding-right: 6px; }
+  .dsplit-line.is-add { background: var(--ok-soft); color: var(--ok); }
+  .dsplit-line.is-del { background: var(--err-soft); color: var(--err); }
+  .dsplit-line.is-empty { color: transparent; background: color-mix(in srgb, var(--bg-panel) 50%, transparent); }
+  .split-only-desk { display: none; }
+  @media (min-width: 1024px) {
+    .stage:not(.is-phone) .split-only-desk { display: inline-flex; }
+  }
+
+  /* #5 Rail Pin & Grouping */
+  .rail-tools-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 8px 4px;
+  }
+  .rail-group-seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    gap: 1px;
+  }
+  .rail-group-seg button {
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+  .rail-group-seg button[aria-pressed="true"] {
+    background: var(--bg-raised);
+    color: var(--ink);
+  }
+  .session-row-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .session-row-wrap .session-item { padding-right: 28px; }
+  .pin-btn {
+    position: absolute;
+    right: 6px;
+    top: 8px;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    display: inline-grid;
+    place-items: center;
+    color: var(--ink-3);
+    opacity: 0;
+  }
+  .session-row-wrap:hover .pin-btn,
+  .pin-btn:focus-visible,
+  .pin-btn[aria-pressed="true"] { opacity: 1; }
+  .pin-btn[aria-pressed="true"] { color: var(--accent); }
+  .pin-btn:hover { background: var(--bg-hover); color: var(--ink); }
+
+  /* #8 Floating Jump-to-Latest Button */
+  .main { position: relative; }
+  .transcript-area {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .jump-latest {
+    position: absolute;
+    left: 50%;
+    bottom: 12px;
+    transform: translate(-50%, 6px);
+    z-index: 20;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-raised);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: var(--shadow-pop);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .jump-latest.is-open {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(-50%, 0);
+  }
+  .jump-count {
+    font: 500 10.5px/1 var(--font-mono);
+    color: var(--accent);
+  }
+
+  /* #9 Focus Mode (desktop collapses both rails cleanly) */
+  .stage:not(.is-phone) .shell.is-focus {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .stage:not(.is-phone) .shell.is-focus .rail,
+  .stage:not(.is-phone) .shell.is-focus .inspector {
+    display: none !important;
+  }
+  .stage:not(.is-phone) .shell.is-focus .transcript {
+    max-width: 940px;
+  }
+  .stage:not(.is-phone) .shell.is-focus .composer-inner {
+    max-width: 940px;
+  }
+
+  /* #1 Command Palette Modal */
+  .cmdk-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .cmdk-group {
+    padding: 8px 6px 3px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-3);
+  }
+  .cmdk-row {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .cmdk-row:hover, .cmdk-row.is-active { background: var(--bg-raised); color: var(--ink); }
+  .cmdk-row span:nth-child(2) {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cmdk-hint {
+    font: 400 11px/1 var(--font-mono);
+    color: var(--ink-3);
+    flex: none;
+  }
+
+  /* #4 Cost / Context Meter Button & Breakdown Bar */
+  .ctx-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 6px;
+    border-radius: var(--r-sm);
+    color: var(--ink-3);
+    flex: none;
+  }
+  .ctx-btn:hover { background: var(--bg-raised); color: var(--ink); }
+  .cost-btn {
+    color: var(--ink-3);
+    font: 400 11.5px/1.2 var(--font-mono);
+    border-radius: 3px;
+    padding: 1px 3px;
+  }
+  .cost-btn:hover { background: var(--bg-hover); color: var(--ink); }
+  .ctx-bar-lg {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bg-hover);
+    overflow: hidden;
+    display: flex;
+  }
+  .ctx-bar-lg i { display: block; height: 100%; }
+
+  /* Hide transcript blocks excluded by filter chip */
+  .transcript > [data-kind].is-filtered { display: none !important; }
+  .filter-empty {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--ink-3);
+    font-size: 13px;
+  }
+  .turn-highlight {
+    outline: 1.5px solid var(--accent-line);
+    outline-offset: 4px;
+    border-radius: var(--r-md);
+  }
+
+  /* Generic overlay modal/sheet (Child transcript, Model picker, Telegram setup) */
+  .scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 55;
+    background: var(--bg-scrim);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-med) var(--ease);
+  }
+  .scrim.is-open { opacity: 1; pointer-events: auto; }
+
+  .modal-sheet {
+    position: absolute;
+    inset: auto 0 0 0;
+    max-height: 82%;
+    z-index: 75;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--line-strong);
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+    box-shadow: var(--shadow-pop);
+    transform: translateY(104%);
+    visibility: hidden;
+    transition: transform var(--t-med) var(--ease), visibility 0s linear var(--t-med);
+  }
+  .modal-sheet.is-open { transform: translateY(0); visibility: visible; transition: transform var(--t-med) var(--ease), visibility 0s linear 0s; }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 10px 10px 16px;
+    border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+  .modal-head h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .modal-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: var(--s-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-3);
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+  }
+  .modal-foot {
+    flex: none;
+    padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--line);
+    display: flex;
+    gap: 8px;
+    background: var(--bg-panel);
+  }
+
+  /* Toast */
+  .toast {
+    position: absolute;
+    left: 50%;
+    bottom: 86px;
+    transform: translate(-50%, 8px);
+    z-index: 85;
+    padding: 8px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg-raised);
+    color: var(--ink);
+    font-size: 12.5px;
+    box-shadow: var(--shadow-pop);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+    white-space: nowrap;
+  }
+  .toast.is-open { opacity: 1; transform: translate(-50%, 0); }
+
+  /* Telegram sheet elements */
+  .tg-step {
+    flex: none;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tg-step-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .tg-num {
+    width: 20px; height: 20px; border-radius: 50%;
+    border: 1px solid var(--line-strong);
+    display: inline-grid; place-items: center;
+    font: 500 11px/1 var(--font-mono);
+    color: var(--ink-2);
+    flex: none;
+  }
+  .tg-num.is-done { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+  .tg-step p { margin: 0; font-size: 12.5px; color: var(--ink-2); line-height: 1.45; }
+  .tg-toggles {
+    flex: none;
+    display: grid;
+    grid-template-columns: 1fr;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+  .tg-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    font-size: 13px;
+    color: var(--ink);
+  }
+  .tg-toggle + .tg-toggle { border-top: 1px solid var(--line); }
+  .switch {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    border-radius: 10px;
+    background: var(--bg-hover);
+    border: 1px solid var(--line-strong);
+    flex: none;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 14px; height: 14px;
+    border-radius: 50%;
+    background: var(--ink-2);
+    transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+  }
+  .switch[aria-checked="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+  }
+  .switch[aria-checked="true"]::after {
+    transform: translateX(14px);
+    background: var(--accent);
+  }
+
+  /* Desktop 3-column workbench (unless phone frame forced) */
+  @media (min-width: 1024px) {
+    .stage:not(.is-phone) .shell {
+      grid-template-columns: 276px minmax(0, 1fr) 360px;
+    }
+    .stage:not(.is-phone) .shell.no-insp {
+      grid-template-columns: 276px minmax(0, 1fr);
+    }
+    .stage:not(.is-phone) .rail {
+      position: static;
+      width: auto;
+      transform: none;
+      visibility: visible;
+      z-index: 1;
+    }
+    .stage:not(.is-phone) .inspector {
+      position: static;
+      height: auto;
+      transform: none;
+      visibility: visible;
+      border-top: 0;
+      border-left: 1px solid var(--line);
+      border-radius: 0;
+      box-shadow: none;
+      z-index: 1;
+    }
+    .stage:not(.is-phone) .shell.no-insp .inspector { display: none; }
+    .stage:not(.is-phone) .sheet-grab { display: none; }
+    .stage:not(.is-phone) .only-mobile { display: none; }
+    .stage:not(.is-phone) .modal-sheet {
+      inset: 50% auto auto 50%;
+      width: min(480px, calc(100% - 32px));
+      max-height: min(82%, 640px);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r-lg);
+      transform: translate(-50%, -48%) scale(0.98);
+      opacity: 0;
+      pointer-events: none;
+    }
+    .stage:not(.is-phone) .modal-sheet {
+      width: min(520px, calc(100% - 32px));
+    }
+    .stage:not(.is-phone) .modal-sheet.is-open {
+      transform: translate(-50%, -50%) scale(1);
+      opacity: 1;
+      pointer-events: auto;
+      visibility: visible;
+    }
+  }
+  .stage.is-phone .only-desktop { display: none; }
+  @media (max-width: 1023px) { .only-desktop { display: none !important; } }
+</style>
+</head>
+<body>
+
+<!-- Subtle Reviewer Controls (outside the TermAgent UI shell) -->
+<div class="proto-bar" role="region" aria-label="Prototype controls">
+  <div class="proto-brand">
+    <span class="proto-brand-dot" aria-hidden="true"></span>
+    <span>TermAgent prototype</span>
+  </div>
+
+  <div class="proto-group" role="group" aria-label="Scenario">
+    <button class="proto-btn" data-scenario="live" aria-pressed="true">Live run</button>
+    <button class="proto-btn" data-scenario="approval" aria-pressed="false">Approval</button>
+    <button class="proto-btn" data-scenario="agents" aria-pressed="false">Subagents</button>
+    <button class="proto-btn" data-scenario="done" aria-pressed="false">Done</button>
+    <button class="proto-btn" data-scenario="idle" aria-pressed="false">Idle</button>
+  </div>
+
+  <div class="proto-right">
+    <div class="proto-group proto-frame-toggle" role="group" aria-label="Viewport frame">
+      <button class="proto-btn" id="framePhoneBtn" aria-pressed="false">390px</button>
+      <button class="proto-btn" id="frameFullBtn" aria-pressed="true">Full</button>
+    </div>
+    <button class="proto-btn" id="themeToggleBtn" aria-label="Toggle color theme" style="border:1px solid var(--line);height:28px;">Light</button>
+  </div>
+</div>
+
+<!-- Stage -->
+<div class="stage" id="stage">
+  <div class="shell" id="shell">
+
+    <!-- Left Navigation Rail / Mobile Drawer -->
+    <aside class="rail" id="rail" aria-label="Sessions and workspace">
+      <div class="rail-head">
+        <div class="wordmark">
+          <span class="wordmark-mark" aria-hidden="true">&gt;_</span>
+          <span>TermAgent</span>
+        </div>
+        <button class="icon-btn only-mobile" id="closeRailBtn" aria-label="Close menu">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <button class="rail-new" id="newSessionBtn">
+        <span style="display:inline-flex;align-items:center;gap:8px;">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          New session
+        </span>
+        <kbd>⌘K</kbd>
+      </button>
+
+      <label class="rail-search">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="sessionFilter" type="search" placeholder="Filter sessions" autocomplete="off">
+      </label>
+
+      <div class="rail-scroll" id="sessionList"></div>
+
+      <nav class="rail-foot" aria-label="Workspace sections">
+        <div class="rail-foot-label">Workspace</div>
+        <div class="rail-foot-grid">
+          <button class="rail-nav-btn" data-open-insp="agents">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="6" r="3"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 9v3m0 0-7 3.5M12 12l7 3.5"/></svg>
+            <span>Subagents</span>
+            <span class="pill-num">2</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="tasks">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8"/></svg>
+            <span>Tasks</span>
+            <span class="pill-num">3</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="checkpoints">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l4 2"/></svg>
+            <span>Checkpoints</span>
+            <span class="pill-num">4</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="memory">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            <span>Memory</span>
+            <span class="pill-num">5</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="extensions">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M19 11V9a2 2 0 0 0-2-2h-2V5a2 2 0 0 0-4 0v2H9a2 2 0 0 0-2 2v2H5a2 2 0 0 0 0 4h2v2a2 2 0 0 0 2 2h2v2a2 2 0 0 0 4 0v-2h2a2 2 0 0 0 2-2v-2h2a2 2 0 0 0 0-4h-2Z"/></svg>
+            <span>Extensions</span>
+            <span class="pill-num">8</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="providers">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3"/></svg>
+            <span>Providers</span>
+            <span class="pill-num">3</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="mcp">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4M17.5 10v4"/></svg>
+            <span>MCP</span>
+            <span class="pill-num">2</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="automations">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <span>Automations</span>
+            <span class="pill-num">2</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="telegram">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+            <span>Telegram</span>
+            <span class="pill-num" style="color:var(--ok);">on</span>
+          </button>
+          <button class="rail-nav-btn" data-open-modal="runtime">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>
+            <span>Runtime</span>
+            <span class="pill-num" style="color:var(--ok);">ok</span>
+          </button>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- Center Transcript + Composer -->
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn only-mobile" id="openRailBtn" aria-label="Open sessions">
+          <svg class="ic ic-lg" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+        </button>
+
+        <div class="topbar-title-wrap">
+          <h1 class="topbar-title" id="sessionTitle">Telegram setup &amp; redaction audit</h1>
+          <div class="topbar-sub">
+            <span class="mono" id="sessionBranch">main</span>
+            <span class="sep">·</span>
+            <span class="mono" id="sessionSeq">seq 418</span>
+            <span class="sep">·</span>
+            <button type="button" id="sessionCost" class="cost-btn" title="Cost and context breakdown">$0.18</button>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button class="icon-btn" id="openCmdkBtn" aria-label="Command palette" title="Search & jump (⌘K)">
+            <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+          <button class="icon-btn only-desktop" id="focusModeBtn" aria-label="Focus mode" aria-pressed="false" title="Collapse rails for reading">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          </button>
+          <button class="icon-btn" data-open-modal="telegram" aria-label="Telegram companion" title="Telegram companion">
+            <svg class="ic" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+          </button>
+          <button class="icon-btn" id="toggleInspBtn" aria-label="Toggle inspector" aria-expanded="false" title="Plan, agents, and changes">
+            <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+            <span class="icon-btn-badge" id="inspBadge" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Persistent inline Run & Plan strip -->
+      <section class="runstrip" id="runstrip" data-state="running" aria-label="Active plan and run progress">
+        <div class="runstrip-head" style="padding-right:8px;">
+          <button id="runstripToggle" aria-expanded="false" style="flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:10px;text-align:left;">
+            <span class="runstrip-spinner" aria-hidden="true"></span>
+            <span class="runstrip-main">
+              <span class="runstrip-row">
+                <span class="runstrip-count" id="runCount">3/5</span>
+                <span class="runstrip-step" id="runStep">Verifying masked owner status in API</span>
+                <span class="runstrip-timer" id="runTimer">01:42</span>
+              </span>
+              <span class="seg-bar" id="runSegs" aria-hidden="true"></span>
+            </span>
+          </button>
+          <button class="runstrip-stop" id="runStopBtn">Stop</button>
+        </div>
+        <div class="runstrip-drawer" id="runstripDrawer">
+          <ol class="plan-list" id="inlinePlanList"></ol>
+        </div>
+      </section>
+
+      <!-- #3 Transcript Filter Chips + #2 Turn Jump -->
+      <div class="filterbar" id="filterbar" role="toolbar" aria-label="Filter transcript">
+        <button type="button" class="fchip" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="fchip" data-filter="edit" aria-pressed="false">Edits</button>
+        <button type="button" class="fchip" data-filter="shell" aria-pressed="false">Shell</button>
+        <button type="button" class="fchip" data-filter="agent" aria-pressed="false">Agents</button>
+        <button type="button" class="fchip" data-filter="error" aria-pressed="false"><span class="fchip-dot" aria-hidden="true"></span>Errors</button>
+        <div class="filterbar-right">
+          <div class="turn-wrap">
+            <button type="button" class="fchip" id="turnJumpBtn" aria-expanded="false" aria-haspopup="menu">Turns</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Transcript -->
+      <div class="transcript-area">
+        <div class="turn-pop" id="turnPop" role="menu" aria-label="Jump to turn"></div>
+        <nav class="turn-tick-rail" id="turnTickRail" aria-label="Turn outline"></nav>
+        <div class="transcript-wrap" id="transcriptWrap">
+          <div class="transcript" id="transcript" role="log" aria-live="polite"></div>
+        </div>
+        <button type="button" class="jump-latest" id="jumpLatestBtn" aria-label="Jump to latest messages">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 5v14m7-7-7 7-7-7"/></svg>
+          <span>Latest</span>
+          <span class="jump-count" id="jumpCount">2 new</span>
+        </button>
+      </div>
+
+      <!-- Bottom Thumb-Zone Composer -->
+      <div class="composer-dock">
+        <div class="composer-inner">
+          <!-- / and @ palette -->
+          <div class="palette" id="palette" role="listbox" aria-label="Suggestions"></div>
+
+          <!-- Queued / Steer banner (shown when busy) -->
+          <div class="queue-bar" id="queueBar" hidden>
+            <span class="queue-bar-tag" id="queueTag">Queued</span>
+            <span class="queue-bar-text" id="queueText">Check narrow sheet padding at 390px too</span>
+            <button class="btn btn-sm" id="steerNowBtn">Steer now</button>
+            <button class="icon-btn" id="queueDropBtn" aria-label="Remove queued prompt" style="width:26px;height:26px;">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+
+          <form class="composer" id="composerForm">
+            <textarea id="promptInput" rows="1" placeholder="Ask, steer, or type / for commands" aria-label="Message TermAgent"></textarea>
+            <div class="composer-bar">
+              <div class="composer-left">
+                <button type="button" class="icon-btn" id="attachBtn" aria-label="Add context or file" style="width:30px;height:30px;">
+                  <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+                <button type="button" class="chip" id="modeBtn" title="Execution mode">
+                  <span id="modeLabel">Build</span>
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <button type="button" class="chip chip-model" id="modelBtn" title="Select model">
+                  <span id="modelLabel">claude-sonnet-4.5</span>
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <button type="button" class="ctx-btn" id="ctxBtn" title="Context and cost breakdown" aria-label="Context and cost breakdown">
+                  <span class="ctx-meter" id="ctxMeter">
+                    <span class="ctx-track"><i id="ctxFill"></i></span>
+                    <span id="ctxPct">42%</span>
+                  </span>
+                </button>
+              </div>
+              <button type="submit" class="send-btn" id="sendBtn" data-mode="send" aria-label="Send message">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              </button>
+            </div>
+          </form>
+
+          <div class="composer-hint">
+            <span><kbd>⌘K</kbd> palette · <kbd>Enter</kbd> send · <kbd>/</kbd> commands · <kbd>@</kbd> files</span>
+            <span id="composerHintRight" class="mono">queue on busy</span>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Contextual Inspector (Bottom sheet on mobile, 360px column on desktop) -->
+    <aside class="inspector" id="inspector" aria-label="Session inspector">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <div class="insp-head">
+        <div class="seg-tabs" role="tablist" aria-label="Inspector views">
+          <button class="seg-tab" role="tab" data-tab="plan" aria-selected="true">Plan</button>
+          <button class="seg-tab" role="tab" data-tab="agents" aria-selected="false">Agents</button>
+          <button class="seg-tab" role="tab" data-tab="changes" aria-selected="false">Changes</button>
+          <button class="seg-tab" role="tab" data-tab="details" aria-selected="false">Details</button>
+        </div>
+        <button class="icon-btn" id="closeInspBtn" aria-label="Close inspector" style="width:32px;height:32px;">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="insp-body" id="inspBody"></div>
+    </aside>
+
+    <!-- Shared Scrim -->
+    <div class="scrim" id="scrim"></div>
+
+    <!-- Modal / Bottom Sheet (Child Transcript, Telegram, Model, MCP) -->
+    <section class="modal-sheet" id="modalSheet" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <div class="modal-head">
+        <h2 id="modalTitle">Details</h2>
+        <button class="icon-btn" id="closeModalBtn" aria-label="Close dialog" style="width:32px;height:32px;">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot" hidden></div>
+    </section>
+
+    <!-- Toast -->
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* ---------- Realistic TermAgent Data ---------- */
+  const SESSIONS = [
+    { id: 's1', title: 'Telegram setup & redaction audit', branch: 'main', seq: 418, cost: '$0.18', time: '2m', state: 'running', active: true },
+    { id: 's2', title: 'Bench harness & P1 cold start', branch: 'main', seq: 392, cost: '$0.11', time: '1h', state: 'done', active: false },
+    { id: 's3', title: 'Prompt queue steer semantics', branch: 'feat/steer', seq: 341, cost: '$0.09', time: '3h', state: 'done', active: false },
+    { id: 's4', title: 'Fix unanchored release/ ignore', branch: 'main', seq: 288, cost: '$0.04', time: '1d', state: 'done', active: false }
+  ];
+
+  const PLAN = [
+    { text: 'Audit Telegram status payload and token deletion CSRF', status: 'done', note: '18s' },
+    { text: 'Remove raw owner.userId from API response', status: 'done', note: '24s' },
+    { text: 'Verify masked owner status in API and Web UI', status: 'in_progress', note: 'live' },
+    { text: 'Run focused Telegram and UI test suite', status: 'pending', note: 'queued' },
+    { text: 'Send redacted notify_owner check', status: 'pending', note: 'queued' }
+  ];
+
+  const AGENTS = [
+    {
+      id: 'a-verifier',
+      role: 'Test verifier',
+      scope: 'tests/notifications/',
+      state: 'running',
+      elapsed: '00:42',
+      tokens: '4.1k',
+      step: 'Running telegram-setup-and-agent.test.mjs',
+      transcript: [
+        { role: 'sys', text: 'Scope locked to tests/notifications/ with read-only access to src/.' },
+        { role: 'tool', text: 'read_file tests/notifications/telegram-setup-and-agent.test.mjs (184 lines)' },
+        { role: 'tool', text: 'bash node --test tests/notifications/telegram-setup-and-agent.test.mjs' },
+        { role: 'out', text: 'Assertion 4/6 passed: owner.userId omitted from GET /api/v1/telegram/status' }
+      ]
+    },
+    {
+      id: 'a-auditor',
+      role: 'Privacy auditor',
+      scope: 'src/server/api.ts',
+      state: 'done',
+      elapsed: '00:19',
+      tokens: '2.8k',
+      step: 'Verified DELETE token route uses CSRF helper',
+      transcript: [
+        { role: 'sys', text: 'Inspecting notification and pairing endpoints for token/ID leaks.' },
+        { role: 'tool', text: 'grep owner\\.userId src/ web/app/' },
+        { role: 'out', text: '0 hits in HTTP response builders. chatIdMasked retains last 4 digits only.' }
+      ]
+    }
+  ];
+
+  const CHANGES = [
+    {
+      path: 'src/notifications/telegram.ts',
+      add: 4,
+      del: 3,
+      hunk: '@@ -214,9 +214,10 @@ public getStatus(): TelegramStatus {',
+      lines: [
+        { ln: '214', t: 'ctx', s: '  const owner = this.state.owner;' },
+        { ln: '215', t: 'ctx', s: '  return {' },
+        { ln: '216', t: 'del', s: '    owner: owner ? { userId: owner.userId, username: owner.username } : null,' },
+        { ln: '216', t: 'add', s: '    owner: owner ? { username: owner.username, chatIdMasked: maskChatId(owner.chatId) } : null,' },
+        { ln: '217', t: 'ctx', s: '    bot: this.botSummary,' },
+        { ln: '218', t: 'add', s: '    lastDeliveredId: this.state.lastDeliveredId ?? null,' },
+        { ln: '219', t: 'ctx', s: '  };' }
+      ]
+    },
+    {
+      path: 'src/notifications/tool.ts',
+      add: 2,
+      del: 0,
+      hunk: '@@ -88,6 +88,8 @@ if (!this.allowed()) {',
+      lines: [
+        { ln: '88', t: 'ctx', s: '  return {' },
+        { ln: '89', t: 'ctx', s: '    ok: false,' },
+        { ln: '90', t: 'add', s: '    delivered: false,' },
+        { ln: '91', t: 'add', s: '    reason: "owner_not_paired",' },
+        { ln: '92', t: 'ctx', s: '  };' }
+      ]
+    },
+    {
+      path: 'web/app/styles.css',
+      add: 8,
+      del: 4,
+      hunk: '@@ -1220,8 +1220,12 @@ .tg-prefs-grid {',
+      lines: [
+        { ln: '1220', t: 'del', s: '  grid-template-columns: repeat(2, minmax(0, 1fr));' },
+        { ln: '1220', t: 'add', s: '  grid-template-columns: minmax(0, 1fr);' },
+        { ln: '1221', t: 'ctx', s: '  gap: 8px;' }
+      ]
+    }
+  ];
+
+  const SLASH_CMDS = [
+    { cmd: '/plan', desc: 'Switch to Plan mode and outline steps first' },
+    { cmd: '/agents', desc: 'Open active subagent tree and transcripts' },
+    { cmd: '/diff', desc: 'Inspect pending file changes in this session' },
+    { cmd: '/telegram', desc: 'Configure bot token, pairing, and alerts' },
+    { cmd: '/checkpoint', desc: 'Save a rollback snapshot before edits' }
+  ];
+
+  const FILES = [
+    { path: '@src/notifications/telegram.ts', desc: 'Bot client, pairing, masked status' },
+    { path: '@src/notifications/tool.ts', desc: 'notify_owner tool & redaction guard' },
+    { path: '@src/server/api.ts', desc: 'REST endpoints & CSRF enforcement' },
+    { path: '@web/app/tool-transcript.js', desc: 'Transcript rendering module' }
+  ];
+
+  const MODELS = [
+    { id: 'claude-sonnet-4.5', note: 'Balanced coding and tool speed' },
+    { id: 'claude-opus-4.1', note: 'Deep refactors and architecture' },
+    { id: 'gemini-2.5-pro', note: 'Large context repository sweeps' },
+    { id: 'gpt-5-codex', note: 'Autonomous patch verification' }
+  ];
+
+  const MODES = ['Build', 'Plan', 'Explore'];
+
+  const READ_FILES = [
+    { path: 'src/notifications/telegram.ts', note: '190–260' },
+    { path: 'src/notifications/tool.ts', note: '60–120' },
+    { path: 'src/server/api.ts', note: '402–468' },
+    { path: 'tests/notifications/telegram-setup-and-agent.test.mjs', note: '184 lines' }
+  ];
+
+  const TASKS = [
+    { id: 't1', title: 'telegram-setup-and-agent.test.mjs', state: 'running', elapsed: '00:42', note: 'child verifier · 4/6 passing' },
+    { id: 't2', title: 'bench cold-start snapshot', state: 'done', elapsed: '00:08', note: 'exit 0 · baseline saved' },
+    { id: 't3', title: 'security audit: DELETE /telegram/token', state: 'done', elapsed: '00:19', note: 'exit 0 · CSRF header verified' }
+  ];
+
+  const CHECKPOINTS = [
+    { id: '#14', label: 'Before telegram redaction patch', files: 3, time: '2m ago', active: true },
+    { id: '#13', label: 'After CSRF delete route fix', files: 2, time: '14m ago', active: false },
+    { id: '#12', label: 'Pre-audit clean HEAD (c42b3df)', files: 0, time: '28m ago', active: false },
+    { id: '#11', label: 'Bench harness baseline', files: 1, time: '1h ago', active: false }
+  ];
+
+  const MEMORY_ENTRIES = [
+    { id: 'm1', kind: 'decision', key: 'telegram.privacy', val: 'Never expose raw owner.userId in GET /api/v1/telegram/status; return chatIdMasked only.', derived: false, invalidated: false },
+    { id: 'm2', kind: 'convention', key: 'ui.zero_deps', val: 'web/app/ stays vanilla HTML/CSS/JS ES modules with zero runtime build step.', derived: false, invalidated: false },
+    { id: 'm3', kind: 'note', key: 'repo.gitignore', val: 'Root-anchor /release/ so src/release/targets.mjs stays tracked.', derived: true, invalidated: false },
+    { id: 'm4', kind: 'decision', key: 'auth.csrf', val: 'DELETE /api/v1/telegram/token must use this.remove() CSRF helper.', derived: true, invalidated: false },
+    { id: 'm5', kind: 'legacy', key: 'telegram.old_grid', val: 'Use 2-column preferences grid inside 340px sheet.', derived: false, invalidated: true }
+  ];
+
+  const SKILLS = [
+    { id: 'frontend-design', cmd: '/frontend-design', desc: 'Two-pass token & layout guidance with restrained typography and screenshot critique.', scope: 'user & model' },
+    { id: 'unslop', cmd: '/unslop', desc: '9-axis de-slop checklist across spacing, color, icons, copy, type, and motion.', scope: 'user & model' },
+    { id: 'anti-slop-design', cmd: '/anti-slop-design', desc: '12 banned tropes, 1-to-3 UX discipline, 8-state controls, and 7-axis quality gate.', scope: 'user & model' },
+    { id: 'anti-algorithm', cmd: '/anti-algorithm', desc: 'Reject the obvious AI design default and derive distinct product-grounded directions.', scope: 'model-only' }
+  ];
+
+  const MARKETPLACE_SKILLS = [
+    { id: 'web-perf', source: 'vercel-labs/skills', installs: '48.2k', desc: 'Core Web Vitals profiling, bundle trimming, and rendering bottleneck checks.' },
+    { id: 'playwright-qa', source: 'microsoft/skills', installs: '31.7k', desc: 'Cross-viewport visual regression and keyboard accessibility sweeps.' },
+    { id: 'sqlite-tuning', source: 'community/db-skills', installs: '14.9k', desc: 'WAL mode diagnostics, index analysis, and query plan review.' },
+    { id: 'commit-hygiene', source: 'termagent/skills', installs: '9.4k', desc: 'Conventional commit staging, secret scanning, and focused diff checks.' }
+  ];
+
+  const PLUGINS = [
+    { name: 'telegram-companion', version: '1.2.0', source: '.termagent/plugins/', desc: 'Owner pairing, redacted alerts, and remote approval bridge.', enabled: true },
+    { name: 'bench-reporter', version: '0.4.1', source: 'local', desc: 'Captures startup timing and token latency metrics into tools/bench.mjs.', enabled: true }
+  ];
+
+  const INSTALLED_MARKETPLACE_PLUGINS = [
+    { key: 'git-safety@official', version: '2.1.0' },
+    { key: 'secret-guard@official', version: '1.5.2' }
+  ];
+
+  const CONFIGURED_MARKETPLACES = [
+    { name: 'official', source: 'github:whoops-1/termagent-plugins' },
+    { name: 'skills.sh', source: 'https://skills.sh/catalog' }
+  ];
+
+  const PROVIDER_PROFILES = [
+    { name: 'anthropic-main', provider: 'anthropic', model: 'claude-sonnet-4.5', active: true, vertex: false, auth: 'env ANTHROPIC_API_KEY' },
+    { name: 'gcp-vertex-prod', provider: 'google-vertex', model: 'gemini-2.5-pro', active: false, vertex: true, auth: 'ADC · us-east1' },
+    { name: 'openai-codex', provider: 'openai', model: 'gpt-5-codex', active: false, vertex: false, auth: 'OAuth · @xirvy' }
+  ];
+
+  const PROVIDER_CATALOG = [
+    { id: 'claude-sonnet-4.5', provider: 'anthropic', ctx: '200k', note: 'Balanced coding and tool latency' },
+    { id: 'claude-opus-4.1', provider: 'anthropic', ctx: '200k', note: 'Deep refactors and architecture reviews' },
+    { id: 'gemini-2.5-pro', provider: 'google-vertex', ctx: '1M', note: 'Full-repository sweeps and audits' },
+    { id: 'gemini-2.5-flash', provider: 'google-vertex', ctx: '1M', note: 'Fast exploration and subagent tasks' },
+    { id: 'gpt-5-codex', provider: 'openai', ctx: '200k', note: 'Autonomous patch and test verification' }
+  ];
+
+  const PROVIDER_ACCOUNTS = [
+    { label: 'Anthropic key', status: 'configured', detail: 'sk-ant-***9c4 · rotated 12d ago' },
+    { label: 'Google Vertex ADC', status: 'ready', detail: 'project termagent-dev · us-east1' },
+    { label: 'OpenAI OAuth', status: 'expired', detail: 'Re-authenticate to refresh token' }
+  ];
+
+  const SCHEDULES = [
+    { id: 'sc1', name: 'Nightly repo health check', cron: '0 2 * * *', next: 'in 19h', enabled: true },
+    { id: 'sc2', name: 'Weekly dependency audit', cron: '0 9 * * 1', next: 'Mon 09:00', enabled: false }
+  ];
+
+  const MCP_SERVERS = [
+    { name: 'github-local', transport: 'stdio', tools: 14, status: 'connected' },
+    { name: 'sqlite-bench', transport: 'http', tools: 5, status: 'connected' }
+  ];
+
+  /* ---------- Mutable Prototype State ---------- */
+  const state = {
+    scenario: 'live',
+    theme: 'dark',
+    phoneFrame: false,
+    inspOpen: false,
+    inspTab: 'plan',
+    modeIdx: 0,
+    model: 'claude-sonnet-4.5',
+    queued: 'Check narrow sheet padding at 390px too',
+    approved: null,
+    chosenOpt: 0,
+    undoneFiles: new Set(),
+    tgPrefs: {
+      paired: true,
+      approvalAlerts: true,
+      doneSummary: true,
+      errorAlerts: true,
+      redactSecrets: true
+    },
+    extraMessages: [],
+    extTab: 'skills',
+    mktQuery: '',
+    installedSkills: new Set(),
+    pluginEnabled: { 'telegram-companion': true, 'bench-reporter': true },
+    provTab: 'profiles',
+    activeProfile: 'anthropic-main',
+    catQuery: '',
+    catProvider: 'all',
+    memTab: 'entries',
+    memQuery: '',
+    memShowInvalid: false,
+    autoTab: 'schedules',
+    schedEnabled: { sc1: true, sc2: false },
+    mcpShowAdd: false,
+    allDiffsOpen: false,
+    openDiffs: new Set(['src/notifications/telegram.ts']),
+    feedFilter: 'all',
+    diffView: 'unified',
+    focusMode: false,
+    groupBy: (()=>{ try { return localStorage.getItem('ta-proto-group') || 'recent'; } catch { return 'recent'; } })(),
+    pinnedSessions: (()=>{ try { return new Set(JSON.parse(localStorage.getItem('ta-proto-pins') || '["s1"]')); } catch { return new Set(['s1']); } })(),
+    unreadCount: 2,
+    cmdkQuery: '',
+    cmdkIdx: 0
+  };
+
+  /* ---------- DOM Shortcuts ---------- */
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+  const stage = $('#stage');
+  const shell = $('#shell');
+  const rail = $('#rail');
+  const inspector = $('#inspector');
+  const scrim = $('#scrim');
+  const modalSheet = $('#modalSheet');
+  const transcript = $('#transcript');
+  const runstrip = $('#runstrip');
+  const palette = $('#palette');
+  const promptInput = $('#promptInput');
+  const toastEl = $('#toast');
+
+  let toastTimer = null;
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('is-open');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('is-open'), 2100);
+  }
+
+  function esc(str) {
+    return String(str).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  /* ---------- SVG Icons (16px, 1.6 stroke, zero emojis) ---------- */
+  const IC = {
+    chev: '<svg class="ic ic-sm trace-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    check: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></svg>',
+    file: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>',
+    term: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M11 16h8"/></svg>',
+    agents: '<svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="8" cy="7" r="3"/><circle cx="17" cy="10" r="2.5"/><path d="M3 19a5 5 0 0 1 10 0M13 19a4 4 0 0 1 8 0"/></svg>',
+    shield: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6Z"/></svg>',
+    send: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+    think: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5c.6.5 1 1.2 1 2V17h6v-1.5c0-.8.4-1.5 1-2A6 6 0 0 0 12 3Z"/><path d="M10 20h4"/></svg>',
+    search: '<svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    undo: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 1 1 0 12h-2"/></svg>',
+    copy: '<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
+    up: '<svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
+    stop: '<svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/></svg>',
+    pin: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 17v5M9 10.8V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4.8l2 2.2v1H7v-1l2-2.2Z"/></svg>',
+    quote: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M7 11H4V7h4v4a4 4 0 0 1-4 4M18 11h-3V7h4v4a4 4 0 0 1-4 4"/></svg>',
+    alert: '<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="m12 3 9 16H3Z"/><path d="M12 9v4M12 16h.01"/></svg>'
+  };
+
+  /* ---------- Render Sessions Rail ---------- */
+  function savePins() {
+    try { localStorage.setItem('ta-proto-pins', JSON.stringify(Array.from(state.pinnedSessions))); } catch {}
+  }
+  function sessionRowHtml(s) {
+    const pinned = state.pinnedSessions.has(s.id);
+    return `
+      <div class="session-row-wrap">
+        <button class="session-item" aria-current="${s.active ? 'true' : 'false'}" data-session-id="${s.id}">
+          <span class="session-item-top">
+            <span class="state-dot" data-s="${s.id === 's1' ? scenarioMeta().dot : s.state}" aria-hidden="true"></span>
+            <span class="session-item-title">${esc(s.title)}</span>
+          </span>
+          <span class="session-item-meta">
+            <span class="mono">${esc(s.branch)} · ${s.seq}</span>
+            <span class="mono">${esc(s.time)}</span>
+          </span>
+        </button>
+        <button type="button" class="pin-btn" data-pin-session="${s.id}" aria-pressed="${pinned}" aria-label="${pinned ? 'Unpin' : 'Pin'} session" title="${pinned ? 'Unpin' : 'Pin'}">${IC.pin}</button>
+      </div>
+    `;
+  }
+  function renderSessions(filter = '') {
+    const q = filter.trim().toLowerCase();
+    const list = SESSIONS.filter(s => !q || s.title.toLowerCase().includes(q) || s.branch.toLowerCase().includes(q));
+    const tools = `<div class="rail-tools-row">
+      <span style="font-size:11px;font-weight:500;color:var(--ink-3);">Sessions</span>
+      <div class="rail-group-seg" role="group" aria-label="Group sessions">
+        <button type="button" data-group-by="recent" aria-pressed="${state.groupBy === 'recent'}">Recent</button>
+        <button type="button" data-group-by="branch" aria-pressed="${state.groupBy === 'branch'}">Branch</button>
+      </div>
+    </div>`;
+    if (!list.length) {
+      $('#sessionList').innerHTML = tools + `<div style="padding:12px 10px;font-size:12.5px;color:var(--ink-3);">No matching sessions</div>`;
+      return;
+    }
+    if (state.groupBy === 'branch') {
+      const byBranch = new Map();
+      list.forEach(s => {
+        if (!byBranch.has(s.branch)) byBranch.set(s.branch, []);
+        byBranch.get(s.branch).push(s);
+      });
+      $('#sessionList').innerHTML = tools + Array.from(byBranch.entries()).map(([br, rows]) =>
+        `<div class="rail-label mono">${esc(br)} (${rows.length})</div>` + rows.map(sessionRowHtml).join('')
+      ).join('');
+      return;
+    }
+    const pinned = list.filter(s => state.pinnedSessions.has(s.id));
+    const rest = list.filter(s => !state.pinnedSessions.has(s.id));
+    $('#sessionList').innerHTML = tools +
+      (pinned.length ? `<div class="rail-label">Pinned</div>` + pinned.map(sessionRowHtml).join('') : '') +
+      (rest.length ? `<div class="rail-label">Recent</div>` + rest.map(sessionRowHtml).join('') : '');
+  }
+
+  /* ---------- Scenario Helpers ---------- */
+  function scenarioMeta() {
+    switch (state.scenario) {
+      case 'live':
+        return { state: 'running', dot: 'running', count: '3/5', step: 'Verifying masked owner status in API', timer: '01:42', stopLabel: 'Stop', seq: 'seq 418', cost: '$0.18', busy: true, ctx: 42 };
+      case 'approval':
+        return { state: 'waiting', dot: 'waiting', count: '3/5', step: 'Waiting for approval to run tests', timer: '01:58', stopLabel: 'Cancel', seq: 'seq 421', cost: '$0.19', busy: true, ctx: 46 };
+      case 'agents':
+        return { state: 'running', dot: 'running', count: '2/5', step: '2 subagents working in parallel', timer: '00:54', stopLabel: 'Stop all', seq: 'seq 415', cost: '$0.24', busy: true, ctx: 58 };
+      case 'done':
+        return { state: 'done', dot: 'done', count: '5/5', step: 'Completed · 6 tests passed, alert delivered', timer: '02:31', stopLabel: 'Plan', seq: 'seq 429', cost: '$0.21', busy: false, ctx: 49 };
+      case 'idle':
+        return { state: 'idle', dot: 'done', count: '0/0', step: 'Ready for a new task', timer: '', stopLabel: '', seq: 'seq 0', cost: '$0.00', busy: false, ctx: 4 };
+    }
+  }
+
+  function renderPlanItems(compact = false) {
+    const sc = state.scenario;
+    return PLAN.map((p, i) => {
+      let s = p.status;
+      if (sc === 'done') s = 'done';
+      if (sc === 'approval' && i === 2) s = 'waiting';
+      if (sc === 'agents' && i === 2) s = 'in_progress';
+      if (sc === 'agents' && i === 3) s = 'in_progress';
+      return `
+        <li class="plan-item" data-s="${s}">
+          <span class="plan-item-mark" aria-hidden="true">${s === 'done' ? IC.check : ''}</span>
+          <span>${esc(p.text)}</span>
+          ${compact ? '' : `<span class="plan-item-note">${s === 'done' ? p.note : s === 'waiting' ? 'approval' : s === 'in_progress' ? 'active' : 'queued'}</span>`}
+        </li>
+      `;
+    }).join('');
+  }
+
+  function renderRunstrip() {
+    const m = scenarioMeta();
+    const isIdle = state.scenario === 'idle';
+    runstrip.hidden = isIdle;
+    runstrip.dataset.state = m.state;
+    $('#runCount').textContent = m.count;
+    $('#runStep').textContent = m.step;
+    $('#runTimer').textContent = m.timer;
+    $('#runStopBtn').textContent = m.stopLabel;
+    $('#sessionSeq').textContent = m.seq;
+    $('#sessionCost').textContent = m.cost;
+    $('#sessionTitle').textContent = isIdle ? 'New session' : 'Telegram setup & redaction audit';
+    $('#ctxPct').textContent = `${m.ctx}%`;
+    $('#ctxFill').style.width = `${m.ctx}%`;
+
+    const segs = PLAN.map((p, i) => {
+      let s = p.status;
+      if (state.scenario === 'done') s = 'done';
+      if (state.scenario === 'approval' && i === 2) s = 'waiting';
+      if (state.scenario === 'agents' && i === 3) s = 'in_progress';
+      return `<span data-s="${s}"></span>`;
+    }).join('');
+    $('#runSegs').innerHTML = segs;
+    $('#inlinePlanList').innerHTML = renderPlanItems(false);
+
+    // Composer busy state
+    const sendBtn = $('#sendBtn');
+    if (m.busy) {
+      sendBtn.dataset.mode = 'stop';
+      sendBtn.setAttribute('aria-label', 'Stop current run');
+      sendBtn.innerHTML = IC.stop;
+      $('#queueBar').hidden = !state.queued;
+      $('#queueText').textContent = state.queued || '';
+    } else {
+      sendBtn.dataset.mode = 'send';
+      sendBtn.setAttribute('aria-label', 'Send message');
+      sendBtn.innerHTML = IC.up;
+      $('#queueBar').hidden = true;
+    }
+  }
+
+  /* ---------- Reusable Block Builders ---------- */
+  function diffCardHtml(c, scope = 'feed') {
+    const isUndone = state.undoneFiles.has(c.path);
+    const isOpen = !isUndone && (state.openDiffs.has(c.path) || (scope === 'insp' && state.allDiffsOpen));
+    const linesHtml = c.lines.map(l => `
+      <div class="dline ${l.t === 'add' ? 'is-add' : l.t === 'del' ? 'is-del' : ''}">
+        <span class="dline-ln">${l.ln}</span>
+        <span class="dline-sg">${l.t === 'add' ? '+' : l.t === 'del' ? '-' : ' '}</span>
+        <span>${esc(l.s)}</span>
+      </div>
+    `).join('');
+    if (isUndone) {
+      return `
+        <article class="card">
+          <div class="card-head">
+            <span class="ic-box" style="color:var(--ink-3);">${IC.file}</span>
+            <span class="card-title">${esc(c.path)}</span>
+            <span class="diff-stat"><span style="color:var(--ink-3);">reverted</span></span>
+          </div>
+          <div class="card-foot">
+            <span class="mono">reverted to checkpoint #14</span>
+            <button class="btn btn-sm" data-undo-file="${esc(c.path)}">Restore</button>
+          </div>
+        </article>
+      `;
+    }
+    return `
+      <details class="card diff-card" data-kind="edit" data-diff-key="${esc(c.path)}" ${isOpen ? 'open' : ''}>
+        <summary class="card-head">
+          ${IC.chev}
+          <span class="ic-box" style="color:var(--ink-3);">${IC.file}</span>
+          <span class="card-title">${esc(c.path)}</span>
+          <span class="diff-stat">
+            <span class="add">+${c.add}</span><span class="del">-${c.del}</span>
+          </span>
+        </summary>
+        ${scope === 'feed' && state.diffView === 'split' && window.innerWidth >= 1024 && !state.phoneFrame ? (() => {
+          const left = [], right = [];
+          c.lines.forEach(l => {
+            if (l.t === 'ctx') { left.push({ ln: l.ln, t: 'ctx', s: l.s }); right.push({ ln: l.ln, t: 'ctx', s: l.s }); }
+            else if (l.t === 'del') { left.push({ ln: l.ln, t: 'del', s: l.s }); }
+            else if (l.t === 'add') { right.push({ ln: l.ln, t: 'add', s: l.s }); }
+          });
+          const maxLen = Math.max(left.length, right.length);
+          const col = arr => Array.from({ length: maxLen }, (_, i) => {
+            const x = arr[i];
+            if (!x) return `<div class="dsplit-line is-empty"><span class="dline-ln"></span><span> </span></div>`;
+            return `<div class="dsplit-line ${x.t === 'add' ? 'is-add' : x.t === 'del' ? 'is-del' : ''}"><span class="dline-ln">${x.ln}</span><span>${esc(x.s)}</span></div>`;
+          }).join('');
+          return `<div class="diff-split" role="region" aria-label="Split diff for ${esc(c.path)}"><div class="diff-split-col">${col(left)}</div><div class="diff-split-col">${col(right)}</div></div>`;
+        })() : `
+          <div class="diff-body" role="region" aria-label="Unified diff for ${esc(c.path)}">
+            <div class="dline is-hunk"><span class="dline-ln"></span><span class="dline-sg"></span><span>${esc(c.hunk)}</span></div>
+            ${linesHtml}
+          </div>
+        `}
+        <div class="card-foot">
+          <span class="mono">checkpoint #14</span>
+          <span class="card-actions">
+            <button type="button" class="btn btn-sm btn-ghost split-only-desk" data-toggle-split="1">${state.diffView === 'split' ? 'Unified' : 'Split'}</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-copy="${esc(c.path + ':' + c.lines[0].ln)}" title="Copy path:line">Copy path</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-quote="${esc(c.path + '\n' + c.lines.filter(l => l.t !== 'ctx').map(l => (l.t === 'add' ? '+' : '-') + l.s).join('\n'))}" title="Quote in composer">Quote</button>
+            ${scope === 'feed' ? `<button type="button" class="btn btn-sm" data-open-insp="changes">All</button>` : ''}
+            <button type="button" class="btn btn-sm btn-ghost" data-undo-file="${esc(c.path)}">${IC.undo} Undo</button>
+          </span>
+        </div>
+      </details>
+    `;
+  }
+
+  function agentsCardHtml() {
+    const runningCount = AGENTS.filter(a => a.state === 'running').length;
+    return `
+      <article class="card" data-kind="agent">
+        <div class="card-head">
+          <span class="ic-box" style="color:var(--ink-2);">${IC.agents}</span>
+          <span class="card-title card-title-sans">Subagents · ${AGENTS.length} delegated</span>
+          <span class="status-text" data-t="${state.scenario === 'done' ? 'ok' : 'run'}">${state.scenario === 'done' ? 'all done' : `${runningCount} active`}</span>
+        </div>
+        <div class="agent-lane">
+          ${AGENTS.map(a => {
+            const st = state.scenario === 'done' ? 'done' : a.state;
+            return `
+              <button class="agent-row" data-open-agent="${a.id}">
+                <span class="state-dot" data-s="${st}" style="margin-top:6px;" aria-hidden="true"></span>
+                <span class="agent-row-body">
+                  <span class="agent-row-top">
+                    <span class="agent-role">${esc(a.role)}</span>
+                    <span class="agent-scope">${esc(a.scope)}</span>
+                  </span>
+                  <span class="agent-step">${esc(st === 'done' && a.id === 'a-verifier' ? '6/6 tests passed in telegram-setup-and-agent.test.mjs' : a.step)}</span>
+                </span>
+                <span class="agent-row-right">
+                  <span class="status-text" data-t="${st === 'done' ? 'ok' : 'run'}">${esc(a.elapsed)}</span>
+                  <span class="mono" style="font-size:11px;color:var(--ink-3);">${esc(a.tokens)}</span>
+                </span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </article>
+    `;
+  }
+
+  function userMsgHtml(text, time = '05:51', chips = []) {
+    return `
+      <div class="msg-user">
+        <div>${esc(text)}</div>
+        <div class="msg-user-meta">
+          ${chips.map(ch => `<span class="msg-chip">${esc(ch)}</span>`).join('')}
+          <span class="mono">${esc(time)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function extraMsgsHtml() {
+    return state.extraMessages.map(m => userMsgHtml(m.text, m.time, m.chips || [])).join('');
+  }
+
+  /* ---------- Render Main Transcript per Scenario ---------- */
+  function renderTranscript() {
+    const sc = state.scenario;
+
+    if (sc === 'idle') {
+      transcript.innerHTML = `
+        <section class="idle-wrap">
+          <h2 class="idle-title">What are we working on?</h2>
+          <p class="idle-sub">Working directory <span class="mono">whoops-1/termagent</span> on <span class="mono">main</span>. Changes stay checkpointed before edits run.</p>
+          <div class="idle-actions">
+            <button class="idle-action" data-starter="Audit src/notifications/telegram.ts for raw ID leaks and missing error states">
+              <span class="ic-box" style="color:var(--ink-2);">${IC.shield}</span>
+              <span>Audit Telegram notification privacy</span>
+              <span>prompt</span>
+            </button>
+            <button class="idle-action" data-starter="Inspect the last benchmark run and compare cold start vs OpenCode">
+              <span class="ic-box" style="color:var(--ink-2);">${IC.term}</span>
+              <span>Compare cold start benchmark</span>
+              <span>prompt</span>
+            </button>
+            <button class="idle-action" data-open-modal="telegram">
+              <span class="ic-box" style="color:var(--ink-2);">${IC.send}</span>
+              <span>Review @TermAgentBot pairing and alerts</span>
+              <span>companion</span>
+            </button>
+          </div>
+        </section>
+        ${extraMsgsHtml()}
+      `;
+      return;
+    }
+
+    const intro = `
+      <div id="turn-1" data-kind="msg" data-turn-label="Audit Telegram endpoints &amp; owner ID redaction" data-turn-edit="true" data-turn-err="true">${userMsgHtml('Audit the Telegram setup endpoints, make sure raw owner IDs never leak, and verify notify_owner before pushing.', '05:51', ['@src/notifications'])}</div>
+
+      <details class="trace" data-kind="trace">
+        <summary>
+          ${IC.chev}
+          <span class="ic-box" style="color:var(--ink-3);">${IC.think}</span>
+          <span class="trace-label">Thought</span>
+          <span class="trace-meta">3.4s · 182 tok</span>
+        </summary>
+        <div class="trace-body">
+          Inspect <code>getStatus()</code> in <code>telegram.ts</code>, the HTTP handler in <code>api.ts</code>, and the blocked return path in <code>notify_owner</code>. Keep the masked chat suffix only, ensure token deletion passes the CSRF header, and run the focused notification tests after patching.
+        </div>
+      </details>
+
+      <details class="cluster" data-kind="explore">
+        <summary>
+          ${IC.chev}
+          <span class="ic-box" style="color:var(--ink-3);">${IC.search}</span>
+          <span class="cluster-summary-text"><strong>Explored 4 files, 2 searches</strong> · telegram.ts, tool.ts, api.ts</span>
+          <span class="cluster-time">1.2s</span>
+        </summary>
+        <div class="cluster-rows">
+          <div class="tool-line"><span class="tool-verb">grep</span><span class="tool-arg">owner\.userId src/ web/app/</span><span class="tool-stat">3 hits</span></div>
+          <div class="tool-line"><span class="tool-verb">read</span><span class="tool-arg">src/notifications/telegram.ts:190-260</span><span class="tool-stat">71 lines</span></div>
+          <div class="tool-line"><span class="tool-verb">read</span><span class="tool-arg">src/notifications/tool.ts:60-120</span><span class="tool-stat">61 lines</span></div>
+          <div class="tool-line"><span class="tool-verb">read</span><span class="tool-arg">src/server/api.ts:402-468</span><span class="tool-stat">67 lines</span></div>
+          <div class="tool-line"><span class="tool-verb">grep</span><span class="tool-arg">DELETE.*telegram/token web/app/</span><span class="tool-stat">1 hit</span></div>
+          <div class="tool-line"><span class="tool-verb">read</span><span class="tool-arg">tests/notifications/telegram-setup-and-agent.test.mjs</span><span class="tool-stat">184 lines</span></div>
+        </div>
+      </details>
+
+      <div class="prose" data-kind="prose">
+        <div class="prose-head">
+          <span class="prose-agent">TermAgent</span>
+          <span class="mono">05:52</span>
+        </div>
+        <p>Found two concrete gaps before running tests: <code>getStatus()</code> still returned the raw <code>owner.userId</code> alongside <code>chatIdMasked</code>, and the unpaired return path in <code>notify_owner</code> omitted <code>delivered: false</code>. I patched both and kept the mobile preferences grid single-column.</p>
+        <div class="copy-bar">
+          <button type="button" class="micro-btn" data-copy="Found two concrete gaps: getStatus() returned raw owner.userId and notify_owner omitted delivered: false. Patched both.">Copy markdown</button>
+          <button type="button" class="micro-btn" data-quote="Found two concrete gaps: getStatus() returned raw owner.userId and notify_owner omitted delivered: false.">${IC.quote} Quote</button>
+        </div>
+      </div>
+
+      ${diffCardHtml(CHANGES[0], "feed")}
+    `;
+
+    if (sc === 'live') {
+      transcript.innerHTML = `
+        ${intro}
+        ${agentsCardHtml()}
+        <article class="card is-error" data-kind="shell error">
+          <div class="card-head">
+            <span class="ic-box" style="color:var(--err);">${IC.alert}</span>
+            <span class="card-title">npm run typecheck</span>
+            <span class="status-text" data-t="err">exit 1 · 1.4s</span>
+          </div>
+          <pre class="term-out">src/notifications/telegram.ts:219:5 - error TS2339: Property 'unref' does not exist on type 'number'.</pre>
+          <div class="err-strip">
+            <span>Type check failed on 1 line</span>
+            <span class="card-actions">
+              <button type="button" class="btn btn-sm" data-retry-cmd="npm run typecheck">Retry</button>
+              <button type="button" class="btn btn-sm btn-primary" data-fix-error="Fix TS2339 on src/notifications/telegram.ts:219 (cast timer.unref safely)">Ask agent to fix</button>
+              <button type="button" class="btn btn-sm btn-ghost" data-quote="TS2339 src/notifications/telegram.ts:219: Property 'unref' does not exist on type 'number'.">Quote</button>
+            </span>
+          </div>
+        </article>
+        <article class="card" data-kind="shell">
+          <div class="card-head">
+            <span class="ic-box" style="color:var(--accent);">${IC.term}</span>
+            <span class="card-title">node --test tests/notifications/telegram-setup-and-agent.test.mjs</span>
+            <span class="status-text" data-t="run">running</span>
+          </div>
+          <pre class="term-out">✔ masks owner chat ID and omits raw userId (14.2ms)
+✔ sets delivered: false when owner is not paired (6.8ms)
+✔ rejects DELETE /api/v1/telegram/token without CSRF header (11.1ms)
+…</pre>
+        </article>
+        <div id="turn-2" data-kind="msg" data-turn-label="Verify narrow mobile sheet padding">${userMsgHtml('Keep checking narrow sheet padding once typecheck is green.', '05:54', ['@web/app/styles.css'])}</div>
+        ${extraMsgsHtml()}
+      `;
+      return;
+    }
+
+    if (sc === 'agents') {
+      transcript.innerHTML = `
+        ${intro}
+        <div class="prose" data-kind="prose">
+          <p>Split verification across two scoped subagents so the privacy audit and test suite finish without blocking each other. Tap either row to inspect its live transcript or send a follow-up instruction.</p>
+        </div>
+        ${agentsCardHtml()}
+        <div class="notify-row" data-kind="agent">
+          <span class="ic-box" style="color:var(--ink-2);">${IC.send}</span>
+          <span>Queued <strong>notify_owner</strong> summary until both subagents settle</span>
+          <span class="mono" style="margin-left:auto;font-size:11px;color:var(--ink-3);">pending</span>
+        </div>
+        ${extraMsgsHtml()}
+      `;
+      return;
+    }
+
+    if (sc === 'approval') {
+      transcript.innerHTML = `
+        ${intro}
+        <section class="gate" aria-label="Approval required">
+          <div class="gate-head">
+            ${IC.shield}
+            <span>Permission required · shell command</span>
+          </div>
+          <div class="gate-cmd">node --test tests/notifications/telegram-setup-and-agent.test.mjs</div>
+          <div class="gate-note">Runs the focused notification test suite against the local repository. No network requests or external tokens are used.</div>
+          ${state.approved ? `
+            <div class="status-text" data-t="${state.approved === 'reject' ? 'err' : 'ok'}" style="font-size:12px;">
+              ${state.approved === 'once' ? 'Allowed once — queued to run' : state.approved === 'always' ? 'Allowed for this exact command in session' : 'Rejected — waiting for alternative instruction'}
+            </div>
+          ` : `
+            <div class="gate-actions">
+              <button class="btn btn-primary" data-approve="once">Allow once</button>
+              <button class="btn" data-approve="always">Always allow exact</button>
+              <button class="btn btn-danger btn-reject" data-approve="reject">Reject</button>
+            </div>
+          `}
+        </section>
+
+        <section class="gate" data-kind="question" aria-label="Question from TermAgent">
+          <div class="gate-head">
+            <span>After tests pass, how should I handle the Telegram check?</span>
+          </div>
+          <div class="q-options" role="radiogroup" aria-label="Follow-up action">
+            <button class="q-opt" role="radio" aria-checked="${state.chosenOpt === 0}" data-qopt="0">
+              <strong>Send one redacted check message</strong>
+              <span>Uses paired @TermAgentBot and masks tokens in payload</span>
+            </button>
+            <button class="q-opt" role="radio" aria-checked="${state.chosenOpt === 1}" data-qopt="1">
+              <strong>Skip live send and stop at tests</strong>
+              <span>Keeps this run strictly offline</span>
+            </button>
+          </div>
+        </section>
+        ${extraMsgsHtml()}
+      `;
+      return;
+    }
+
+    // Done scenario
+    transcript.innerHTML = `
+      ${intro}
+      ${agentsCardHtml()}
+      <article class="card" data-kind="shell">
+        <div class="card-head">
+          <span class="ic-box" style="color:var(--ok);">${IC.term}</span>
+          <span class="card-title">node --test tests/notifications/telegram-setup-and-agent.test.mjs</span>
+          <span class="status-text" data-t="ok">exit 0 · 0.6s</span>
+          <button class="icon-btn" data-copy="node --test tests/notifications/telegram-setup-and-agent.test.mjs" aria-label="Copy command" style="width:28px;height:28px;">${IC.copy}</button>
+        </div>
+        <pre class="term-out">tests 6 · pass 6 · fail 0 · cancelled 0 · duration 584ms</pre>
+      </article>
+      <div class="notify-row" data-kind="notify">
+        <span class="ic-box" style="color:var(--ok);">${IC.send}</span>
+        <span><strong>notify_owner</strong> sent via @TermAgentBot · secrets redacted</span>
+        <span class="notify-meta">delivered · tg:6</span>
+      </div>
+      <div class="prose" data-kind="prose">
+        <p>All three edits are verified and the privacy audit found zero remaining raw <code>owner.userId</code> fields in HTTP responses. Ready to commit when you confirm.</p>
+      </div>
+      ${extraMsgsHtml()}
+    `;
+  }
+
+  /* ---------- Render Right Contextual Inspector ---------- */
+  function renderInspector() {
+    $$('.seg-tab').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === state.inspTab ? 'true' : 'false'));
+    const body = $('#inspBody');
+    const m = scenarioMeta();
+
+    if (state.inspTab === 'plan') {
+      body.innerHTML = `
+        <div class="insp-section">
+          <div class="insp-title">Execution plan · ${m.count}</div>
+          <div class="card" style="padding:8px 10px;">
+            <ol class="plan-list">${renderPlanItems(false)}</ol>
+          </div>
+        </div>
+        <div class="insp-section">
+          <div class="insp-title">Run checkpoint</div>
+          <div class="kv-list">
+            <div class="kv-row"><span>Checkpoint</span><span>#14 · clean before edits</span></div>
+            <div class="kv-row"><span>Mode</span><span>${MODES[state.modeIdx]}</span></div>
+            <div class="kv-row"><span>Elapsed</span><span>${m.timer || '—'}</span></div>
+          </div>
+          <button class="btn" id="rollbackBtn">${IC.undo} Rollback to checkpoint #14</button>
+        </div>
+      `;
+      return;
+    }
+
+    if (state.inspTab === 'agents') {
+      body.innerHTML = `
+        <div class="insp-section">
+          <div class="insp-title">Delegation tree</div>
+          ${agentsCardHtml()}
+        </div>
+        <div class="insp-section">
+          <div class="insp-title">Guidance</div>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-2);line-height:1.5;">Each subagent runs with an explicit file scope so edits stay isolated. Select any row above to inspect its full log or send a steering note.</p>
+        </div>
+      `;
+      return;
+    }
+
+    if (state.inspTab === 'changes') {
+      const totalAdd = CHANGES.reduce((a, c) => a + (state.undoneFiles.has(c.path) ? 0 : c.add), 0);
+      const totalDel = CHANGES.reduce((a, c) => a + (state.undoneFiles.has(c.path) ? 0 : c.del), 0);
+      body.innerHTML = `
+        <div class="insp-section">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="insp-title">Modified · ${CHANGES.length}</span>
+            <span style="display:inline-flex;align-items:center;gap:8px;">
+              <span class="diff-stat"><span class="add">+${totalAdd}</span><span class="del">-${totalDel}</span></span>
+              <button type="button" class="btn btn-sm btn-ghost" id="toggleAllDiffsBtn">${state.openDiffs.size > 0 || state.allDiffsOpen ? 'Collapse all' : 'Expand all'}</button>
+            </span>
+          </div>
+          ${CHANGES.map(c => diffCardHtml(c, 'insp')).join('')}
+        </div>
+        <div class="insp-section">
+          <div class="insp-title">Files in this run · ${READ_FILES.length}</div>
+          <div class="card">
+            ${READ_FILES.map(f => `<div class="file-row"><span class="ic-box" style="color:var(--ink-3);">${IC.file}</span><span>${esc(f.path)}</span><span class="mono" style="font-size:11px;color:var(--ink-3);white-space:nowrap;flex:none;">${esc(f.note)}</span></div>`).join('')}
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    // Details
+    body.innerHTML = `
+      <div class="insp-section">
+        <div class="insp-title">Session</div>
+        <div class="kv-list">
+          <div class="kv-row"><span>Workspace</span><span>whoops-1/termagent</span></div>
+          <div class="kv-row"><span>Branch</span><span>main</span></div>
+          <div class="kv-row"><span>Event cursor</span><span>${m.seq}</span></div>
+          <div class="kv-row"><span>Model</span><span>${esc(state.model)}</span></div>
+          <div class="kv-row"><span>Context</span><span>${m.ctx}% · ${Math.round(m.ctx * 2)}k / 200k</span></div>
+          <div class="kv-row"><span>Session cost</span><span>${m.cost}</span></div>
+        </div>
+      </div>
+      <div class="insp-section">
+        <div class="insp-title">Permissions</div>
+        <div class="kv-list">
+          <div class="kv-row"><span>File edits</span><span>Auto in workspace</span></div>
+          <div class="kv-row"><span>Shell commands</span><span>Ask before run</span></div>
+          <div class="kv-row"><span>Telegram send</span><span>Redacted · paired</span></div>
+        </div>
+      </div>
+    `;
+  }
+
+  /* ---------- Modals / Sheets ---------- */
+  function openModal(kind, payload) {
+    closeRail();
+    const title = $('#modalTitle');
+    const body = $('#modalBody');
+    const foot = $('#modalFoot');
+    foot.hidden = true;
+    foot.innerHTML = '';
+
+    if (kind === 'agent') {
+      const a = AGENTS.find(x => x.id === payload) || AGENTS[0];
+      title.textContent = a.role;
+      body.innerHTML = `
+        <div class="kv-list">
+          <div class="kv-row"><span>Scope</span><span>${esc(a.scope)}</span></div>
+          <div class="kv-row"><span>Status</span><span>${esc(state.scenario === 'done' ? 'done' : a.state)}</span></div>
+          <div class="kv-row"><span>Elapsed / tokens</span><span>${esc(a.elapsed)} · ${esc(a.tokens)}</span></div>
+        </div>
+        <div class="insp-title">Child transcript</div>
+        <div class="card">
+          <div class="agent-lane" style="border-top:0;">
+            ${a.transcript.map(row => `
+              <div style="padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px;line-height:1.45;">
+                <span class="mono" style="color:var(--ink-3);display:block;margin-bottom:2px;">${esc(row.role)}</span>
+                <span class="${row.role === 'tool' || row.role === 'out' ? 'mono' : ''}" style="color:var(--ink);overflow-wrap:anywhere;">${esc(row.text)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+      foot.hidden = false;
+      foot.innerHTML = `
+        <input id="steerAgentInput" type="text" placeholder="Send follow-up to ${esc(a.role)}" style="flex:1;height:36px;padding:0 10px;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--bg);font-size:13px;">
+        <button class="btn btn-primary" id="steerAgentBtn" style="height:36px;">Send</button>
+      `;
+    } else if (kind === 'telegram') {
+      title.textContent = 'Telegram companion';
+      body.innerHTML = `
+        <div class="kv-list">
+          <div class="kv-row"><span>Bot</span><span>@TermAgentBot</span></div>
+          <div class="kv-row"><span>Owner</span><span>@xirvy · chat ******6052</span></div>
+          <div class="kv-row"><span>Last delivery</span><span style="color:var(--ok);">delivered · tg:6</span></div>
+        </div>
+        <div class="insp-title">Setup checklist</div>
+        <div class="tg-step">
+          <div class="tg-step-top"><span class="tg-num is-done">${IC.check}</span><span>Token saved and verified</span></div>
+          <p>Stored locally in daemon environment. Raw tokens are never exposed in Web View responses.</p>
+        </div>
+        <div class="tg-step">
+          <div class="tg-step-top"><span class="tg-num is-done">${IC.check}</span><span>Owner paired</span></div>
+          <p>Only the paired chat receives alerts or can answer approvals.</p>
+        </div>
+        <div class="insp-title">Delivery rules</div>
+        <div class="tg-toggles">
+          ${[
+            ['approvalAlerts', 'Approval requests'],
+            ['doneSummary', 'Task completion summary'],
+            ['errorAlerts', 'Blocking errors'],
+            ['redactSecrets', 'Redact secrets before send']
+          ].map(([k, label]) => `
+            <div class="tg-toggle">
+              <span>${label}</span>
+              <button type="button" class="switch" role="switch" aria-checked="${state.tgPrefs[k]}" data-tg-pref="${k}" aria-label="${label}"></button>
+            </div>
+          `).join('')}
+        </div>
+      `;
+      foot.hidden = false;
+      foot.innerHTML = `
+        <button class="btn" id="tgTestBtn" style="flex:1;height:36px;">Send test alert</button>
+        <button class="btn btn-danger" id="tgUnpairBtn" style="height:36px;">Unpair</button>
+      `;
+    } else if (kind === 'model') {
+      title.textContent = 'Select model';
+      foot.hidden = false;
+      foot.innerHTML = `<button type="button" class="btn" style="flex:1;height:36px;" data-open-modal="providers">Manage providers &amp; catalog</button>`;
+      body.innerHTML = `<div class="idle-actions">` + MODELS.map(m => `
+        <button class="idle-action" data-pick-model="${m.id}">
+          <span style="display:flex;flex-direction:column;gap:2px;">
+            <strong style="font-weight:500;font-family:var(--font-mono);font-size:12.5px;">${m.id}</strong>
+            <small style="color:var(--ink-3);font-size:12px;">${m.note}</small>
+          </span>
+          <span>${m.id === state.model ? 'active' : ''}</span>
+        </button>
+      `).join('') + `</div>`;
+    } else if (kind === 'extensions') {
+      title.textContent = 'Extensions';
+      const tabs = `<div class="sheet-tabs" role="tablist">
+        <button type="button" role="tab" data-ext-tab="skills" aria-selected="${state.extTab === 'skills'}">Skills</button>
+        <button type="button" role="tab" data-ext-tab="discover" aria-selected="${state.extTab === 'discover'}">Marketplace</button>
+        <button type="button" role="tab" data-ext-tab="plugins" aria-selected="${state.extTab === 'plugins'}">Plugins</button>
+      </div>`;
+      let content = '';
+      if (state.extTab === 'skills') {
+        content = SKILLS.map(s => `
+          <div class="item-card">
+            <div class="item-card-head"><strong>${esc(s.id)}</strong><span class="mono" style="font-size:11px;color:var(--accent);">${esc(s.cmd)}</span></div>
+            <p>${esc(s.desc)}</p>
+            <small>${esc(s.scope)}</small>
+          </div>
+        `).join('');
+      } else if (state.extTab === 'discover') {
+        const q = state.mktQuery.trim().toLowerCase();
+        const items = MARKETPLACE_SKILLS.filter(s => !q || s.id.includes(q) || s.desc.toLowerCase().includes(q) || s.source.toLowerCase().includes(q));
+        content = `
+          <div class="sheet-search">
+            <input class="sheet-input" id="mktSearchInput" type="search" value="${esc(state.mktQuery)}" placeholder="Search skills.sh marketplace">
+            <button type="button" class="btn" id="mktRefreshBtn">Refresh</button>
+          </div>
+          <small style="color:var(--ink-3);font-size:11.5px;">skills.sh · ${items.length} shown · installs SKILL.md, references, and scripts</small>
+          ${items.map(it => {
+            const inst = state.installedSkills.has(it.id);
+            return `
+              <div class="item-card">
+                <div class="item-card-head"><strong>${esc(it.id)}</strong><span class="mono" style="font-size:11px;color:var(--ink-3);">${esc(it.installs)} installs</span></div>
+                <small class="mono">${esc(it.source)} / ${esc(it.id)}</small>
+                <p>${esc(it.desc)}</p>
+                <div class="item-actions">
+                  <button type="button" class="btn btn-sm ${inst ? '' : 'btn-primary'}" data-install-skill="${esc(it.id)}" data-scope="user">${inst ? 'Installed (User)' : 'Install (User)'}</button>
+                  <button type="button" class="btn btn-sm" data-install-skill="${esc(it.id)}" data-scope="project">Install (Project)</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        `;
+      } else {
+        content = `
+          <div class="insp-title">Local plugin packages (${PLUGINS.length})</div>
+          ${PLUGINS.map(pl => {
+            const on = !!state.pluginEnabled[pl.name];
+            return `
+              <div class="item-card">
+                <div class="item-card-head">
+                  <strong>${esc(pl.name)}</strong>
+                  <button type="button" class="switch" role="switch" aria-checked="${on}" data-plugin-toggle="${esc(pl.name)}" aria-label="Toggle ${esc(pl.name)}"></button>
+                </div>
+                <small class="mono">${esc(pl.version)} · ${esc(pl.source)}</small>
+                <p>${esc(pl.desc)}</p>
+              </div>
+            `;
+          }).join('')}
+          <div class="insp-title">Installed marketplace plugins</div>
+          <div class="kv-list">${INSTALLED_MARKETPLACE_PLUGINS.map(ip => `<div class="kv-row"><span>${esc(ip.key)}</span><span>${esc(ip.version)}</span></div>`).join('')}</div>
+          <div class="insp-title">Configured marketplaces</div>
+          <div class="kv-list">${CONFIGURED_MARKETPLACES.map(m => `<div class="kv-row"><span>${esc(m.name)}</span><span>${esc(m.source)}</span></div>`).join('')}</div>
+        `;
+      }
+      body.innerHTML = tabs + content;
+    } else if (kind === 'providers') {
+      title.textContent = 'Providers & models';
+      const tabs = `<div class="sheet-tabs" role="tablist">
+        <button type="button" role="tab" data-prov-tab="profiles" aria-selected="${state.provTab === 'profiles'}">Profiles</button>
+        <button type="button" role="tab" data-prov-tab="catalog" aria-selected="${state.provTab === 'catalog'}">Catalog</button>
+        <button type="button" role="tab" data-prov-tab="accounts" aria-selected="${state.provTab === 'accounts'}">Accounts</button>
+      </div>`;
+      let content = '';
+      if (state.provTab === 'profiles') {
+        content = PROVIDER_PROFILES.map(pr => {
+          const isAct = pr.name === state.activeProfile;
+          return `
+            <div class="item-card">
+              <div class="item-card-head">
+                <strong>${esc(pr.name)}</strong>
+                <span class="status-text" data-t="${isAct ? 'ok' : ''}">${isAct ? 'active' : esc(pr.provider)}</span>
+              </div>
+              <small class="mono">${esc(pr.model)} · ${esc(pr.auth)}</small>
+              <div class="item-actions">
+                <button type="button" class="btn btn-sm ${isAct ? '' : 'btn-primary'}" data-activate-profile="${esc(pr.name)}" ${isAct ? 'disabled' : ''}>${isAct ? 'Active' : 'Activate'}</button>
+                <button type="button" class="btn btn-sm" data-open-modal="model">Models</button>
+                ${pr.vertex ? `<button type="button" class="btn btn-sm" data-toast-msg="Vertex platform tools preview">Vertex tools</button>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+        foot.hidden = false;
+        foot.innerHTML = `<button type="button" class="btn" style="flex:1;height:36px;" data-toast-msg="Opens provider profile form">New profile</button>`;
+      } else if (state.provTab === 'catalog') {
+        const q = state.catQuery.trim().toLowerCase();
+        const items = PROVIDER_CATALOG.filter(m =>
+          (state.catProvider === 'all' || m.provider === state.catProvider) &&
+          (!q || m.id.toLowerCase().includes(q) || m.note.toLowerCase().includes(q))
+        );
+        content = `
+          <div class="sheet-search">
+            <input class="sheet-input" id="catSearchInput" type="search" value="${esc(state.catQuery)}" placeholder="Search public provider catalog">
+          </div>
+          <div class="filter-row">
+            ${['all', 'anthropic', 'google-vertex', 'openai'].map(pv => `<button type="button" class="filter-chip" data-cat-prov="${pv}" aria-pressed="${state.catProvider === pv}">${pv === 'all' ? 'All providers' : pv}</button>`).join('')}
+          </div>
+          ${items.map(m => `
+            <div class="item-card">
+              <div class="item-card-head"><strong class="mono">${esc(m.id)}</strong><span class="mono" style="font-size:11px;color:var(--ink-3);">${esc(m.ctx)}</span></div>
+              <small>${esc(m.provider)} · ${esc(m.note)}</small>
+              <div class="item-actions">
+                <button type="button" class="btn btn-sm ${m.id === state.model ? '' : 'btn-primary'}" data-pick-model="${esc(m.id)}" ${m.id === state.model ? 'disabled' : ''}>${m.id === state.model ? 'Selected' : 'Use model'}</button>
+              </div>
+            </div>
+          `).join('')}
+        `;
+      } else {
+        content = `
+          <div class="insp-title">Connected provider accounts</div>
+          ${PROVIDER_ACCOUNTS.map(ac => `
+            <div class="item-card">
+              <div class="item-card-head">
+                <strong>${esc(ac.label)}</strong>
+                <span class="status-text" data-t="${ac.status === 'expired' ? 'warn' : 'ok'}">${esc(ac.status)}</span>
+              </div>
+              <small class="mono">${esc(ac.detail)}</small>
+              ${ac.status === 'expired' ? `<div class="item-actions"><button type="button" class="btn btn-sm btn-primary" data-toast-msg="Starts OAuth refresh flow">Re-authenticate</button></div>` : ''}
+            </div>
+          `).join('')}
+          <div class="insp-title">Recent audit events</div>
+          <div class="kv-list">
+            <div class="kv-row"><span>anthropic-main used</span><span>2m ago</span></div>
+            <div class="kv-row"><span>catalog refreshed</span><span>41m ago</span></div>
+            <div class="kv-row"><span>gcp-vertex-prod checked</span><span>2h ago</span></div>
+          </div>
+        `;
+      }
+      body.innerHTML = tabs + content;
+    } else if (kind === 'memory') {
+      title.textContent = 'Memory';
+      const tabs = `<div class="sheet-tabs" role="tablist">
+        <button type="button" role="tab" data-mem-tab="entries" aria-selected="${state.memTab === 'entries'}">Entries</button>
+        <button type="button" role="tab" data-mem-tab="derived" aria-selected="${state.memTab === 'derived'}">Derived</button>
+        <button type="button" role="tab" data-mem-tab="backup" aria-selected="${state.memTab === 'backup'}">Export & backup</button>
+      </div>`;
+      let content = '';
+      if (state.memTab === 'entries' || state.memTab === 'derived') {
+        const q = state.memQuery.trim().toLowerCase();
+        const items = MEMORY_ENTRIES.filter(m =>
+          (state.memTab === 'derived' ? m.derived : true) &&
+          (state.memShowInvalid || !m.invalidated) &&
+          (!q || m.key.toLowerCase().includes(q) || m.val.toLowerCase().includes(q))
+        );
+        content = `
+          <div class="sheet-search">
+            <input class="sheet-input" id="memSearchInput" type="search" value="${esc(state.memQuery)}" placeholder="Search memory entries">
+            <button type="button" class="filter-chip" id="memInvalidToggle" aria-pressed="${state.memShowInvalid}">Invalidated</button>
+          </div>
+          ${items.map(m => `
+            <div class="item-card" style="${m.invalidated ? 'opacity:.6;' : ''}">
+              <div class="item-card-head"><strong class="mono">${esc(m.key)}</strong><span class="mono" style="font-size:11px;color:var(--ink-3);">${m.invalidated ? 'invalidated' : esc(m.kind)}</span></div>
+              <p>${esc(m.val)}</p>
+            </div>
+          `).join('')}
+        `;
+        foot.hidden = false;
+        foot.innerHTML = `<button type="button" class="btn btn-primary" style="flex:1;height:36px;" data-toast-msg="Opens memory create form">New memory entry</button>`;
+      } else {
+        content = `
+          <div class="kv-list">
+            <div class="kv-row"><span>Active entries</span><span>4</span></div>
+            <div class="kv-row"><span>Derived entries</span><span>2</span></div>
+            <div class="kv-row"><span>Last backup</span><span>Today 04:12</span></div>
+          </div>
+          <div class="item-actions">
+            <button type="button" class="btn" data-toast-msg="Copied memory JSON export">Export JSON</button>
+            <button type="button" class="btn" data-toast-msg="Opens import preview">Import</button>
+            <button type="button" class="btn" data-toast-msg="Lists saved backups">Backups</button>
+          </div>
+        `;
+      }
+      body.innerHTML = tabs + content;
+    } else if (kind === 'tasks') {
+      title.textContent = 'Background tasks';
+      body.innerHTML = TASKS.map(tk => `
+        <div class="item-card">
+          <div class="item-card-head">
+            <strong class="mono" style="font-size:12px;">${esc(tk.title)}</strong>
+            <span class="status-text" data-t="${tk.state === 'running' ? 'run' : 'ok'}">${esc(tk.state)} · ${esc(tk.elapsed)}</span>
+          </div>
+          <small>${esc(tk.note)}</small>
+          ${tk.state === 'running' ? `<div class="item-actions"><button type="button" class="btn btn-sm" data-open-agent="a-verifier">Inspect log</button><button type="button" class="btn btn-sm btn-danger" data-toast-msg="Stop task requested">Stop</button></div>` : ''}
+        </div>
+      `).join('');
+    } else if (kind === 'checkpoints') {
+      title.textContent = 'Checkpoints';
+      body.innerHTML = CHECKPOINTS.map(cp => `
+        <div class="item-card">
+          <div class="item-card-head">
+            <strong><span class="mono" style="color:var(--accent);margin-right:6px;">${esc(cp.id)}</span>${esc(cp.label)}</strong>
+            <span class="mono" style="font-size:11px;color:var(--ink-3);">${esc(cp.time)}</span>
+          </div>
+          <small>${cp.files} tracked file change${cp.files === 1 ? '' : 's'}</small>
+          <div class="item-actions">
+            <button type="button" class="btn btn-sm" data-toast-msg="Preview restore to ${esc(cp.id)}">${cp.active ? 'Current base' : 'Restore snapshot'}</button>
+          </div>
+        </div>
+      `).join('');
+    } else if (kind === 'automations') {
+      title.textContent = 'Automations & health';
+      const tabs = `<div class="sheet-tabs is-2" role="tablist">
+        <button type="button" role="tab" data-auto-tab="schedules" aria-selected="${state.autoTab === 'schedules'}">Schedules</button>
+        <button type="button" role="tab" data-auto-tab="health" aria-selected="${state.autoTab === 'health'}">Health</button>
+      </div>`;
+      const content = state.autoTab === 'schedules'
+        ? SCHEDULES.map(sc => {
+            const on = !!state.schedEnabled[sc.id];
+            return `
+              <div class="item-card">
+                <div class="item-card-head">
+                  <strong>${esc(sc.name)}</strong>
+                  <button type="button" class="switch" role="switch" aria-checked="${on}" data-sched-toggle="${sc.id}" aria-label="Toggle ${esc(sc.name)}"></button>
+                </div>
+                <small class="mono">${esc(sc.cron)} · next ${esc(sc.next)}</small>
+                <div class="item-actions"><button type="button" class="btn btn-sm" data-toast-msg="Triggered ${esc(sc.name)}">Run now</button></div>
+              </div>
+            `;
+          }).join('')
+        : `
+          <div class="kv-list">
+            <div class="kv-row"><span>Daemon runtime</span><span style="color:var(--ok);">healthy</span></div>
+            <div class="kv-row"><span>Active provider</span><span style="color:var(--ok);">anthropic-main</span></div>
+            <div class="kv-row"><span>MCP servers</span><span style="color:var(--ok);">2 / 2 connected</span></div>
+            <div class="kv-row"><span>Telegram</span><span style="color:var(--ok);">paired · @TermAgentBot</span></div>
+            <div class="kv-row"><span>Event stream</span><span>seq 418 · live</span></div>
+          </div>
+        `;
+      body.innerHTML = tabs + content;
+    } else if (kind === 'runtime') {
+      title.textContent = 'Runtime';
+      body.innerHTML = `
+        <div class="kv-list">
+          <div class="kv-row"><span>Connection</span><span style="color:var(--ok);">connected</span></div>
+          <div class="kv-row"><span>Version</span><span>1.18.0-dev</span></div>
+          <div class="kv-row"><span>Workspace</span><span>whoops-1/termagent</span></div>
+          <div class="kv-row"><span>Provider / model</span><span>${esc(state.activeProfile)} · ${esc(state.model)}</span></div>
+        </div>
+        <button type="button" class="btn" data-open-modal="providers" style="height:36px;justify-content:space-between;"><span>Provider profiles, catalog &amp; accounts</span>${IC.chev}</button>
+        <details class="item-card" style="padding:10px 12px;">
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:500;color:var(--ink-2);">Available protocol features (8)</summary>
+          <p style="margin-top:8px;font-family:var(--font-mono);font-size:11.5px;color:var(--ink-3);">streaming, prompt-queue-steer, checkpoints, subagents, mcp, extensions, telegram-companion, provider-catalog</p>
+        </details>
+      `;
+      foot.hidden = false;
+      foot.innerHTML = `
+        <button type="button" class="btn" style="flex:1;height:36px;" data-toast-msg="Reconnecting runtime stream">Reconnect</button>
+        <button type="button" class="btn btn-danger" style="height:36px;" data-toast-msg="Clears in-memory device token">Clear token</button>
+      `;
+    } else if (kind === 'context') {
+      const m = scenarioMeta();
+      const usedK = Math.round(m.ctx * 2);
+      title.textContent = 'Context & session cost';
+      body.innerHTML = `
+        <div class="item-card">
+          <div class="item-card-head"><strong>Context window</strong><span class="mono" style="font-size:12px;color:var(--ink);">${usedK}k / 200k (${m.ctx}%)</span></div>
+          <div class="ctx-bar-lg" aria-hidden="true">
+            <i style="width:${Math.round(m.ctx * 0.48)}%;background:var(--accent);"></i>
+            <i style="width:${Math.round(m.ctx * 0.34)}%;background:var(--ok);"></i>
+            <i style="width:${Math.round(m.ctx * 0.18)}%;background:var(--ink-3);"></i>
+          </div>
+          <small>Compaction triggers automatically at 85% (170k tokens).</small>
+        </div>
+        <div class="kv-list">
+          <div class="kv-row"><span>Input tokens (uncached)</span><span>${Math.round(usedK * 0.48)}k</span></div>
+          <div class="kv-row"><span>Prompt cache hits</span><span>${Math.round(usedK * 0.34)}k</span></div>
+          <div class="kv-row"><span>Assistant output</span><span>${Math.round(usedK * 0.18)}k</span></div>
+          <div class="kv-row"><span>Estimated session cost</span><span>${m.cost}</span></div>
+          <div class="kv-row"><span>Active model</span><span>${esc(state.model)}</span></div>
+        </div>
+        <div class="item-actions">
+          <button type="button" class="btn btn-primary" data-toast-msg="Preview: queued /compact">Compact context</button>
+          <button type="button" class="btn" data-open-modal="providers">Switch model</button>
+        </div>
+      `;
+    } else if (kind === 'cmdk') {
+      title.textContent = 'Command palette';
+      const q = state.cmdkQuery.trim().toLowerCase();
+      const entries = [
+        ...SESSIONS.map(s => ({ group: 'Sessions', label: s.title, hint: s.branch, action: `session:${s.id}` })),
+        { group: 'Workspace', label: 'Providers & catalog', hint: 'profiles', action: 'modal:providers' },
+        { group: 'Workspace', label: 'Extensions & Marketplace', hint: 'skills', action: 'modal:extensions' },
+        { group: 'Workspace', label: 'Memory', hint: '5 entries', action: 'modal:memory' },
+        { group: 'Workspace', label: 'Checkpoints', hint: '#14', action: 'modal:checkpoints' },
+        { group: 'Workspace', label: 'MCP servers', hint: '2 connected', action: 'modal:mcp' },
+        { group: 'Workspace', label: 'Automations & health', hint: 'schedules', action: 'modal:automations' },
+        { group: 'Workspace', label: 'Telegram companion', hint: '@TermAgentBot', action: 'modal:telegram' },
+        { group: 'Workspace', label: 'Runtime', hint: 'connected', action: 'modal:runtime' },
+        { group: 'Actions', label: 'Toggle Focus mode', hint: 'reading lane', action: 'focus:toggle' },
+        { group: 'Actions', label: 'Toggle Unified / Split diff', hint: 'desktop', action: 'diff:split' },
+        { group: 'Actions', label: 'Context & cost breakdown', hint: scenarioMeta().cost, action: 'modal:context' },
+        ...READ_FILES.map(f => ({ group: 'Files in run', label: f.path, hint: f.note, action: 'insp:changes' }))
+      ].filter(e => !q || e.label.toLowerCase().includes(q) || e.group.toLowerCase().includes(q) || e.hint.toLowerCase().includes(q));
+      const groups = [];
+      entries.forEach((e, i) => {
+        if (!groups.length || groups[groups.length - 1].name !== e.group) groups.push({ name: e.group, rows: [] });
+        groups[groups.length - 1].rows.push({ ...e, idx: i });
+      });
+      body.innerHTML = `
+        <input class="sheet-input" id="cmdkInput" type="search" value="${esc(state.cmdkQuery)}" placeholder="Jump to session, section, file, or action" autocomplete="off">
+        <div class="cmdk-list">
+          ${groups.length ? groups.map(g => `<div class="cmdk-group">${esc(g.name)}</div>` + g.rows.map(r => `
+            <button type="button" class="cmdk-row ${r.idx === state.cmdkIdx ? 'is-active' : ''}" data-cmdk-action="${esc(r.action)}">
+              <span class="state-dot" data-s="${r.group === 'Sessions' ? 'done' : ''}" style="opacity:${r.group === 'Sessions' ? 1 : 0.4};"></span>
+              <span>${esc(r.label)}</span>
+              <span class="cmdk-hint">${esc(r.hint)}</span>
+            </button>
+          `).join('')).join('') : `<div class="filter-empty">No matches for "${esc(state.cmdkQuery)}"</div>`}
+        </div>
+      `;
+    } else if (kind === 'mcp') {
+      title.textContent = 'MCP servers';
+      body.innerHTML = `
+        ${MCP_SERVERS.map(s => `
+          <div class="item-card">
+            <div class="item-card-head"><strong>${esc(s.name)}</strong><span class="status-text" data-t="ok">${esc(s.status)}</span></div>
+            <small class="mono">${esc(s.transport)} · ${s.tools} tools exposed</small>
+          </div>
+        `).join('')}
+        ${state.mcpShowAdd ? `
+          <div class="item-card">
+            <strong style="font-size:13px;">Add MCP server</strong>
+            <input class="sheet-input" placeholder="Server name (e.g. docs-mcp)">
+            <select class="sheet-select" aria-label="Transport">
+              <option>stdio</option>
+              <option>Streamable HTTP</option>
+            </select>
+            <input class="sheet-input" placeholder="Command or HTTP endpoint URL">
+            <div class="item-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-toast-msg="Preview: server saved">Save server</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="mcpCancelAddBtn">Cancel</button>
+            </div>
+          </div>
+        ` : `<button type="button" class="btn" id="mcpShowAddBtn" style="height:36px;">Add stdio or HTTP server</button>`}
+      `;
+    }
+
+    modalSheet.classList.add('is-open');
+    scrim.classList.add('is-open');
+  }
+
+  function closeModal() {
+    modalSheet.classList.remove('is-open');
+    updateScrim();
+  }
+  function openRail() {
+    rail.classList.add('is-open');
+    scrim.classList.add('is-open');
+  }
+  function closeRail() {
+    rail.classList.remove('is-open');
+    updateScrim();
+  }
+  function setInsp(open, tab) {
+    if (tab) state.inspTab = tab;
+    state.inspOpen = open;
+    const isDesktopFull = window.innerWidth >= 1024 && !state.phoneFrame;
+    if (isDesktopFull) {
+      shell.classList.toggle('no-insp', !open);
+      inspector.classList.remove('is-open');
+    } else {
+      inspector.classList.toggle('is-open', open);
+    }
+    $('#toggleInspBtn').setAttribute('aria-expanded', String(open));
+    renderInspector();
+    updateScrim();
+  }
+  function updateScrim() {
+    const isDesktopFull = window.innerWidth >= 1024 && !state.phoneFrame;
+    const needs = modalSheet.classList.contains('is-open')
+      || (!isDesktopFull && (rail.classList.contains('is-open') || inspector.classList.contains('is-open')));
+    scrim.classList.toggle('is-open', needs);
+  }
+
+  /* ---------- Full Sync ---------- */
+  function syncAll() {
+    renderSessions($('#sessionFilter').value);
+    renderRunstrip();
+    renderTranscript();
+    renderInspector();
+    $('#modeLabel').textContent = MODES[state.modeIdx];
+    $('#modelLabel').textContent = state.model;
+    $('#inspBadge').hidden = state.scenario === 'done' || state.scenario === 'idle';
+    $('#filterbar').hidden = state.scenario === 'idle';
+    applyFeedFilter();
+    renderTurnNav();
+  }
+
+  function applyFeedFilter() {
+    const f = state.feedFilter;
+    $$('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === f)));
+    let shown = 0;
+    const kids = Array.from(transcript.children).filter(el => !el.classList.contains('filter-empty'));
+    kids.forEach(el => {
+      if (f === 'all') { el.classList.remove('is-filtered'); shown++; return; }
+      const kinds = (el.dataset.kind || '').split(/\s+/);
+      const match = kinds.includes(f);
+      el.classList.toggle('is-filtered', !match);
+      if (match) shown++;
+    });
+    const oldEmpty = transcript.querySelector('.filter-empty');
+    if (oldEmpty) oldEmpty.remove();
+    if (f !== 'all' && shown === 0) {
+      const div = document.createElement('div');
+      div.className = 'filter-empty';
+      div.textContent = `No ${f} items in this scenario.`;
+      transcript.appendChild(div);
+    }
+  }
+
+  function renderTurnNav() {
+    const turns = $$('[id^="turn-"]', transcript);
+    const pop = $('#turnPop');
+    const railTicks = $('#turnTickRail');
+    const btn = $('#turnJumpBtn');
+    if (!turns.length || state.scenario === 'idle') {
+      pop.classList.remove('is-open');
+      railTicks.innerHTML = '';
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    btn.textContent = `Turns (${turns.length})`;
+    pop.innerHTML = `<div class="turn-pop-title">Jump to prompt</div>` + turns.map((el, i) => `
+      <button type="button" class="turn-pop-row" data-jump-turn="${el.id}">
+        <span class="mono" style="color:var(--ink-3);font-size:11px;">${i + 1}</span>
+        <span>${esc(el.dataset.turnLabel || 'Prompt ' + (i + 1))}</span>
+        ${el.dataset.turnErr ? '<span class="state-dot" data-s="error" title="Has error"></span>' : el.dataset.turnEdit ? '<span class="state-dot" data-s="running" title="Edited files"></span>' : ''}
+      </button>
+    `).join('');
+    railTicks.innerHTML = turns.map((el, i) => `
+      <button type="button" class="turn-tick" data-jump-turn="${el.id}" data-err="${el.dataset.turnErr || ''}" data-edit="${el.dataset.turnEdit || ''}" title="${esc(el.dataset.turnLabel || 'Prompt ' + (i + 1))}"><i></i></button>
+    `).join('');
+  }
+
+  function toggleFocusMode(force) {
+    state.focusMode = typeof force === 'boolean' ? force : !state.focusMode;
+    shell.classList.toggle('is-focus', state.focusMode);
+    const btn = $('#focusModeBtn');
+    if (btn) btn.setAttribute('aria-pressed', String(state.focusMode));
+    toast(state.focusMode ? 'Focus mode on · Esc to exit' : 'Focus mode off');
+  }
+
+  function quoteIntoComposer(snippet) {
+    const fenced = '```\n' + snippet.trim() + '\n```\n';
+    promptInput.value = (promptInput.value ? promptInput.value + '\n' : '') + fenced;
+    promptInput.style.height = 'auto';
+    promptInput.style.height = Math.min(promptInput.scrollHeight, 128) + 'px';
+    promptInput.focus();
+    toast('Quoted into composer');
+  }
+
+  function runCmdkAction(action) {
+    closeModal();
+    const [k, v] = action.split(':');
+    if (k === 'modal') openModal(v);
+    else if (k === 'insp') setInsp(true, v);
+    else if (k === 'session') {
+      SESSIONS.forEach(s => s.active = s.id === v);
+      renderSessions($('#sessionFilter').value);
+      toast('Switched session');
+    } else if (k === 'focus') toggleFocusMode();
+    else if (k === 'diff') {
+      state.diffView = state.diffView === 'split' ? 'unified' : 'split';
+      renderTranscript();
+      renderInspector();
+      toast(`Diff view: ${state.diffView}`);
+    }
+  }
+
+  /* ---------- Events ---------- */
+  // Reviewer toolbar
+  $$('[data-scenario]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.scenario = btn.dataset.scenario;
+      state.approved = null;
+      state.extraMessages = [];
+      if (state.scenario === 'live' && !state.queued) {
+        state.queued = 'Check narrow sheet padding at 390px too';
+      }
+      $$('[data-scenario]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      syncAll();
+    });
+  });
+
+  $('#themeToggleBtn').addEventListener('click', () => {
+    state.theme = state.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = state.theme;
+    $('#themeToggleBtn').textContent = state.theme === 'dark' ? 'Light' : 'Dark';
+  });
+
+  $('#framePhoneBtn').addEventListener('click', () => {
+    state.phoneFrame = true;
+    stage.classList.add('is-phone');
+    $('#framePhoneBtn').setAttribute('aria-pressed', 'true');
+    $('#frameFullBtn').setAttribute('aria-pressed', 'false');
+    setInsp(false);
+    renderTranscript();
+  });
+  $('#frameFullBtn').addEventListener('click', () => {
+    state.phoneFrame = false;
+    stage.classList.remove('is-phone');
+    $('#framePhoneBtn').setAttribute('aria-pressed', 'false');
+    $('#frameFullBtn').setAttribute('aria-pressed', 'true');
+    setInsp(window.innerWidth >= 1024);
+  });
+
+  // Header & drawer
+  $('#openRailBtn').addEventListener('click', openRail);
+  $('#closeRailBtn').addEventListener('click', closeRail);
+  $('#toggleInspBtn').addEventListener('click', () => setInsp(!state.inspOpen));
+  $('#closeInspBtn').addEventListener('click', () => setInsp(false));
+  $('#closeModalBtn').addEventListener('click', closeModal);
+  scrim.addEventListener('click', () => {
+    closeModal();
+    closeRail();
+    if (!(window.innerWidth >= 1024 && !state.phoneFrame)) setInsp(false);
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      state.cmdkQuery = '';
+      state.cmdkIdx = 0;
+      openModal('cmdk');
+      setTimeout(() => $('#cmdkInput')?.focus(), 40);
+      return;
+    }
+    if (e.key === 'Escape') {
+      $('#turnPop').classList.remove('is-open');
+      $('#turnJumpBtn').setAttribute('aria-expanded', 'false');
+      palette.classList.remove('is-open');
+      if (modalSheet.classList.contains('is-open')) { closeModal(); return; }
+      if (state.focusMode) { toggleFocusMode(false); return; }
+      closeRail();
+      if (!(window.innerWidth >= 1024 && !state.phoneFrame)) setInsp(false);
+    }
+  });
+
+  // Runstrip inline expand / stop
+  $('#runstripToggle').addEventListener('click', () => {
+    const exp = runstrip.classList.toggle('is-expanded');
+    $('#runstripToggle').setAttribute('aria-expanded', String(exp));
+  });
+  $('#runStopBtn').addEventListener('click', () => {
+    if (state.scenario === 'done') {
+      setInsp(true, 'plan');
+      return;
+    }
+    toast('Stopped active run');
+  });
+
+  // Inspector tabs
+  $$('.seg-tab').forEach(tab => tab.addEventListener('click', () => {
+    state.inspTab = tab.dataset.tab;
+    renderInspector();
+  }));
+
+  // Session filter & new session
+  try { const sf = localStorage.getItem('ta-proto-filter'); if (sf) $('#sessionFilter').value = sf; } catch {}
+  $('#sessionFilter').addEventListener('input', e => { try { localStorage.setItem('ta-proto-filter', e.target.value); } catch {} renderSessions(e.target.value); });
+  $('#newSessionBtn').addEventListener('click', () => {
+    state.scenario = 'idle';
+    state.extraMessages = [];
+    $$('[data-scenario]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.scenario === 'idle')));
+    closeRail();
+    syncAll();
+    promptInput.focus();
+  });
+
+  // Composer controls
+  $('#modeBtn').addEventListener('click', () => {
+    state.modeIdx = (state.modeIdx + 1) % MODES.length;
+    $('#modeLabel').textContent = MODES[state.modeIdx];
+    toast(`Switched to ${MODES[state.modeIdx]} mode`);
+  });
+  $('#modelBtn').addEventListener('click', () => openModal('model'));
+  $('#attachBtn').addEventListener('click', () => {
+    showPalette('@');
+    promptInput.focus();
+  });
+  $('#steerNowBtn').addEventListener('click', () => {
+    if (!state.queued) return;
+    state.extraMessages.push({ text: state.queued, time: '05:56', chips: ['steered'] });
+    state.queued = '';
+    renderRunstrip();
+    renderTranscript();
+    toast('Steered into active turn');
+    $('#transcriptWrap').scrollTop = $('#transcriptWrap').scrollHeight;
+  });
+  $('#queueDropBtn').addEventListener('click', () => {
+    state.queued = '';
+    renderRunstrip();
+    toast('Removed queued prompt');
+  });
+
+  function showPalette(prefix) {
+    const items = prefix === '/' ? SLASH_CMDS : FILES;
+    palette.innerHTML = items.map(it => prefix === '/'
+      ? `<button type="button" class="palette-row" data-insert="${esc(it.cmd + ' ')}"><span class="palette-key">${esc(it.cmd)}</span><span class="palette-desc">${esc(it.desc)}</span></button>`
+      : `<button type="button" class="palette-row" data-insert="${esc(it.path + ' ')}"><span class="palette-key">${esc(it.path)}</span><span class="palette-desc">${esc(it.desc)}</span></button>`
+    ).join('');
+    palette.classList.add('is-open');
+  }
+
+  promptInput.addEventListener('input', () => {
+    promptInput.style.height = 'auto';
+    promptInput.style.height = Math.min(promptInput.scrollHeight, 128) + 'px';
+    const v = promptInput.value;
+    if (v.startsWith('/') && !v.includes(' ')) showPalette('/');
+    else if (/(^|\s)@[\w./-]*$/.test(v)) showPalette('@');
+    else palette.classList.remove('is-open');
+  });
+  promptInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      $('#composerForm').requestSubmit();
+    }
+  });
+  $('#composerForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const m = scenarioMeta();
+    const text = promptInput.value.trim();
+    if (!text) {
+      if (m.busy) toast('Stopped active run');
+      return;
+    }
+    palette.classList.remove('is-open');
+    if (m.busy) {
+      state.queued = text;
+      toast('Added to prompt queue');
+    } else {
+      state.extraMessages.push({ text, time: '05:56' });
+      if (state.scenario === 'idle') toast('Started turn (prototype)');
+    }
+    promptInput.value = '';
+    promptInput.style.height = 'auto';
+    renderRunstrip();
+    renderTranscript();
+    $('#transcriptWrap').scrollTop = $('#transcriptWrap').scrollHeight;
+  });
+
+  // Delegated clicks across dynamic regions
+  document.addEventListener('click', e => {
+    const t = e.target;
+    const modalBtn = t.closest('[data-open-modal]');
+    if (modalBtn) return openModal(modalBtn.dataset.openModal);
+
+    const inspBtn = t.closest('[data-open-insp]');
+    if (inspBtn) { closeRail(); return setInsp(true, inspBtn.dataset.openInsp); }
+
+    const agentBtn = t.closest('[data-open-agent]');
+    if (agentBtn) return openModal('agent', agentBtn.dataset.openAgent);
+
+    const undoBtn = t.closest('[data-undo-file]');
+    if (undoBtn) {
+      const f = undoBtn.dataset.undoFile;
+      if (state.undoneFiles.has(f)) { state.undoneFiles.delete(f); toast(`Restored ${f}`); }
+      else { state.undoneFiles.add(f); toast(`Reverted ${f}`); }
+      renderTranscript();
+      renderInspector();
+      return;
+    }
+
+    const appBtn = t.closest('[data-approve]');
+    if (appBtn) {
+      state.approved = appBtn.dataset.approve;
+      renderTranscript();
+      toast(state.approved === 'reject' ? 'Command rejected' : 'Permission recorded');
+      return;
+    }
+
+    const qBtn = t.closest('[data-qopt]');
+    if (qBtn) {
+      state.chosenOpt = Number(qBtn.dataset.qopt);
+      renderTranscript();
+      return;
+    }
+
+    const insBtn = t.closest('[data-insert]');
+    if (insBtn) {
+      const val = insBtn.dataset.insert;
+      promptInput.value = val.startsWith('/') ? val : promptInput.value.replace(/@[\w./-]*$/, '') + val;
+      palette.classList.remove('is-open');
+      promptInput.focus();
+      return;
+    }
+
+    const starter = t.closest('[data-starter]');
+    if (starter) {
+      promptInput.value = starter.dataset.starter;
+      promptInput.focus();
+      return;
+    }
+
+    const copyBtn = t.closest('[data-copy]');
+    if (copyBtn) {
+      navigator.clipboard?.writeText(copyBtn.dataset.copy).catch(() => {});
+      toast('Command copied');
+      return;
+    }
+
+    const pickModel = t.closest('[data-pick-model]');
+    if (pickModel) {
+      state.model = pickModel.dataset.pickModel;
+      $('#modelLabel').textContent = state.model;
+      closeModal();
+      renderInspector();
+      toast(`Model set to ${state.model}`);
+      return;
+    }
+
+    const tgPref = t.closest('[data-tg-pref]');
+    if (tgPref) {
+      const k = tgPref.dataset.tgPref;
+      state.tgPrefs[k] = !state.tgPrefs[k];
+      tgPref.setAttribute('aria-checked', String(state.tgPrefs[k]));
+      return;
+    }
+
+    const extTab = t.closest('[data-ext-tab]');
+    if (extTab) { state.extTab = extTab.dataset.extTab; return openModal('extensions'); }
+    const instBtn = t.closest('[data-install-skill]');
+    if (instBtn) { state.installedSkills.add(instBtn.dataset.installSkill); toast(`Installed ${instBtn.dataset.installSkill} (${instBtn.dataset.scope})`); return openModal('extensions'); }
+    const plToggle = t.closest('[data-plugin-toggle]');
+    if (plToggle) { const n = plToggle.dataset.pluginToggle; state.pluginEnabled[n] = !state.pluginEnabled[n]; return openModal('extensions'); }
+    const provTab = t.closest('[data-prov-tab]');
+    if (provTab) { state.provTab = provTab.dataset.provTab; return openModal('providers'); }
+    const actProf = t.closest('[data-activate-profile]');
+    if (actProf) { state.activeProfile = actProf.dataset.activateProfile; toast(`Activated ${state.activeProfile}`); return openModal('providers'); }
+    const catProv = t.closest('[data-cat-prov]');
+    if (catProv) { state.catProvider = catProv.dataset.catProv; return openModal('providers'); }
+    const memTab = t.closest('[data-mem-tab]');
+    if (memTab) { state.memTab = memTab.dataset.memTab; return openModal('memory'); }
+    if (t.closest('#memInvalidToggle')) { state.memShowInvalid = !state.memShowInvalid; return openModal('memory'); }
+    const autoTab = t.closest('[data-auto-tab]');
+    if (autoTab) { state.autoTab = autoTab.dataset.autoTab; return openModal('automations'); }
+    const schedT = t.closest('[data-sched-toggle]');
+    if (schedT) { const id = schedT.dataset.schedToggle; state.schedEnabled[id] = !state.schedEnabled[id]; return openModal('automations'); }
+    if (t.closest('#mcpShowAddBtn')) { state.mcpShowAdd = true; return openModal('mcp'); }
+    if (t.closest('#mcpCancelAddBtn')) { state.mcpShowAdd = false; return openModal('mcp'); }
+    if (t.closest('#mktRefreshBtn')) return toast('Refreshed skills.sh catalog');
+    if (t.closest('#toggleAllDiffsBtn')) {
+      const anyOpen = state.openDiffs.size > 0 || state.allDiffsOpen;
+      if (anyOpen) { state.openDiffs.clear(); state.allDiffsOpen = false; }
+      else { CHANGES.forEach(c => state.openDiffs.add(c.path)); state.allDiffsOpen = true; }
+      renderTranscript();
+      return renderInspector();
+    }
+    const filterBtn = t.closest('[data-filter]');
+    if (filterBtn) { state.feedFilter = filterBtn.dataset.filter; return applyFeedFilter(); }
+    if (t.closest('#openCmdkBtn')) { state.cmdkQuery = ''; state.cmdkIdx = 0; openModal('cmdk'); setTimeout(() => $('#cmdkInput')?.focus(), 40); return; }
+    if (t.closest('#focusModeBtn')) return toggleFocusMode();
+    if (t.closest('#ctxBtn') || t.closest('#sessionCost')) return openModal('context');
+    if (t.closest('#turnJumpBtn')) {
+      const open = $('#turnPop').classList.toggle('is-open');
+      $('#turnJumpBtn').setAttribute('aria-expanded', String(open));
+      return;
+    }
+    const jt = t.closest('[data-jump-turn]');
+    if (jt) {
+      const target = document.getElementById(jt.dataset.jumpTurn);
+      $('#turnPop').classList.remove('is-open');
+      $('#turnJumpBtn').setAttribute('aria-expanded', 'false');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('turn-highlight');
+        setTimeout(() => target.classList.remove('turn-highlight'), 1400);
+      }
+      return;
+    }
+    const pinBtn = t.closest('[data-pin-session]');
+    if (pinBtn) {
+      const id = pinBtn.dataset.pinSession;
+      if (state.pinnedSessions.has(id)) state.pinnedSessions.delete(id);
+      else state.pinnedSessions.add(id);
+      savePins();
+      return renderSessions($('#sessionFilter').value);
+    }
+    const grpBtn = t.closest('[data-group-by]');
+    if (grpBtn) {
+      state.groupBy = grpBtn.dataset.groupBy;
+      try { localStorage.setItem('ta-proto-group', state.groupBy); } catch {}
+      return renderSessions($('#sessionFilter').value);
+    }
+    if (t.closest('[data-toggle-split]')) {
+      state.diffView = state.diffView === 'split' ? 'unified' : 'split';
+      renderTranscript();
+      return renderInspector();
+    }
+    const qBtn2 = t.closest('[data-quote]');
+    if (qBtn2) return quoteIntoComposer(qBtn2.dataset.quote);
+    const fixBtn = t.closest('[data-fix-error]');
+    if (fixBtn) {
+      promptInput.value = fixBtn.dataset.fixError;
+      promptInput.focus();
+      return toast('Loaded fix prompt into composer');
+    }
+    const retryBtn = t.closest('[data-retry-cmd]');
+    if (retryBtn) return toast(`Re-queued: ${retryBtn.dataset.retryCmd}`);
+    const cmdkRow = t.closest('[data-cmdk-action]');
+    if (cmdkRow) return runCmdkAction(cmdkRow.dataset.cmdkAction);
+    if (t.closest('#jumpLatestBtn')) {
+      const tw = $('#transcriptWrap');
+      tw.scrollTo({ top: tw.scrollHeight, behavior: 'smooth' });
+      state.unreadCount = 0;
+      $('#jumpLatestBtn').classList.remove('is-open');
+      return;
+    }
+    const toastBtn = t.closest('[data-toast-msg]');
+    if (toastBtn) return toast(toastBtn.dataset.toastMsg);
+    if (t.closest('#tgTestBtn')) return toast('Test alert queued for @TermAgentBot');
+    if (t.closest('#tgUnpairBtn')) { closeModal(); return toast('Unpair requires confirmation in production'); }
+    if (t.closest('#rollbackBtn')) return toast('Preview: workspace would restore to #14');
+    if (t.closest('#steerAgentBtn')) {
+      const v = $('#steerAgentInput')?.value.trim();
+      if (!v) return;
+      closeModal();
+      return toast('Follow-up sent to subagent');
+    }
+
+    const sessBtn = t.closest('[data-session-id]');
+    if (sessBtn) {
+      SESSIONS.forEach(s => s.active = s.id === sessBtn.dataset.sessionId);
+      renderSessions($('#sessionFilter').value);
+      closeRail();
+    }
+  });
+
+  // Initial responsive layout
+  window.addEventListener('resize', () => {
+    const isDesktopFull = window.innerWidth >= 1024 && !state.phoneFrame;
+    if (isDesktopFull && state.inspOpen) {
+      shell.classList.remove('no-insp');
+      inspector.classList.remove('is-open');
+    }
+    updateScrim();
+  });
+
+  document.addEventListener('toggle', e => {
+    const d = e.target;
+    if (d && d.matches && d.matches('.diff-card[data-diff-key]')) {
+      const k = d.dataset.diffKey;
+      if (d.open) state.openDiffs.add(k);
+      else state.openDiffs.delete(k);
+    }
+  }, true);
+
+  document.addEventListener('input', e => {
+    const el = e.target;
+    if (el.id === 'mktSearchInput') { state.mktQuery = el.value; const pos = el.selectionStart; openModal('extensions'); const n = $('#mktSearchInput'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }
+    if (el.id === 'catSearchInput') { state.catQuery = el.value; const pos = el.selectionStart; openModal('providers'); const n = $('#catSearchInput'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }
+    if (el.id === 'memSearchInput') { state.memQuery = el.value; const pos = el.selectionStart; openModal('memory'); const n = $('#memSearchInput'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }
+    if (el.id === 'cmdkInput') { state.cmdkQuery = el.value; state.cmdkIdx = 0; const pos = el.selectionStart; openModal('cmdk'); const n = $('#cmdkInput'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } }
+  });
+
+  // #8 Scroll-linked Jump-to-latest pill
+  const tWrap = $('#transcriptWrap');
+  tWrap.addEventListener('scroll', () => {
+    const dist = tWrap.scrollHeight - tWrap.scrollTop - tWrap.clientHeight;
+    const show = dist > 140;
+    $('#jumpLatestBtn').classList.toggle('is-open', show);
+    $('#jumpCount').textContent = state.unreadCount > 0 ? `${state.unreadCount} new` : '';
+  }, { passive: true });
+
+  // #8 Mobile edge swipe-right to open drawer, swipe-down on sheet grab handle to close
+  let touchX = 0, touchY = 0, touchTarget = null;
+  document.addEventListener('touchstart', e => {
+    const pt = e.touches[0];
+    if (!pt) return;
+    touchX = pt.clientX; touchY = pt.clientY; touchTarget = e.target;
+  }, { passive: true });
+  document.addEventListener('touchend', e => {
+    const pt = e.changedTouches[0];
+    if (!pt) return;
+    const dx = pt.clientX - touchX, dy = pt.clientY - touchY;
+    if (touchX < 28 && dx > 64 && Math.abs(dy) < 48 && window.innerWidth < 1024) openRail();
+    if (touchTarget && touchTarget.closest('.sheet-grab') && dy > 56) {
+      if (modalSheet.classList.contains('is-open')) closeModal();
+      else setInsp(false);
+    }
+  }, { passive: true });
+
+  syncAll();
+  if (window.innerWidth >= 1024) setInsp(true, 'plan');
+})();
+</script>
+</body>
+</html>
